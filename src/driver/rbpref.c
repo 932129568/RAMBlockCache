@@ -4,12 +4,15 @@
  *   · IRP/MDL 任何分配失败完整清理，杜绝 IoFreeIrp(NULL)/IoFreeMdl(NULL)；
  *   · 链式判定改为"上次结束地址==本次起始地址"（原版用起始地址比，Seq 恒 1，预取永不触发）；
  *   · 预读按 8MB 分片：配合在飞 8 个 -> 非分页突发 <=64MB；
- *   · 每卷策略 10s 缓存：原实现预取热路径每次 IO 做两次注册表查询。
+ *   · 每卷策略缓存：[FIX B2-P1-2] 本文件的 10s 时间窗缓存（原 [POL-1]）已删除，
+ *     改为下沉在 RbPolGetFor 内部的代戳缓存（REFRESH 后立即失效），与回写路径
+ *     共用同一份，语义唯一。
  * 回环防护：IRP 直接打 ext->LowerDevice，绕开本过滤设备顶层。
  *
  * 例程 IRQL 契约：RbPrefStream 由数据路径 worker（PASSIVE）调用；
  *   s_Lk 自旋锁只保护流跟踪表 s_St 的槽位查找/分配与字段更新，锁内绝不调用
- *   阻塞 API——注册表读取已按 [POL-1] 移出锁外并加 10s 缓存；扇出动作
+ *   阻塞 API——注册表读取已移出锁外，并由 RbPolGetFor 内部的代戳缓存承担
+ *   （[FIX B2-P1-2] 取代原 [POL-1] 的 10s 时间窗）；扇出动作
  *   （RbPrefIssue→Rb2PoolSubmit）在锁释放后执行。RbPrefGC 由 Rb2Tick 线程
  *   （PASSIVE）调用；RbPrefIssueJob 在线程池内同步等待 IRP 完成（PASSIVE，
  *   30s 步进取消后继续等，绝不弃单）。引用计数配对见 RbPrefIssue [PREF-1]。
@@ -47,25 +50,6 @@ ULONG RbPrefInFlightCount(VOID)
 {
     LONG n = InterlockedCompareExchange(&s_PrefInFlight, 0, 0);
     return (n > 0) ? (ULONG)n : 0UL;
-}
-
-/* [POL-1] 每卷策略 10s 缓存（无锁，良性竞态） */
-static struct { WCHAR Letter; ULONG RA; ULONG WI; LARGE_INTEGER At; } s_PolC[16];
-
-static VOID RbPolCached(WCHAR Letter, RB2_POL *pol)
-{
-    ULONG i; LARGE_INTEGER now; KeQuerySystemTimePrecise(&now);
-    for (i = 0; i < 16; i++)
-        if (s_PolC[i].Letter == Letter &&
-            now.QuadPart - s_PolC[i].At.QuadPart < 100000000LL) {   /* 10s */
-            pol->ReadAheadMB = s_PolC[i].RA; pol->MaxWriteIops = s_PolC[i].WI; return;
-        }
-    RbPolGetFor(Letter, pol);
-    for (i = 0; i < 16; i++)
-        if (!s_PolC[i].Letter || s_PolC[i].Letter == Letter) {
-            s_PolC[i].Letter = Letter; s_PolC[i].RA = pol->ReadAheadMB;
-            s_PolC[i].WI = pol->MaxWriteIops; s_PolC[i].At = now; return;
-        }
 }
 
 static NTSTATUS NTAPI RbPrefComplete(PDEVICE_OBJECT d, PIRP irp, PVOID c)
@@ -195,7 +179,9 @@ VOID RbPrefStream(PVOID Extp, ULONG64 lba, ULONG len)
 
     if (!ext || ext->IsSystem || !ext->LowerDevice) return;
 
-    RbPolCached(ext->Letter, &pol);          /* [POL-1] 注册表读取移出锁外且有缓存 */
+    RbPolGetFor(ext->Letter, &pol);          /* [FIX B2-P1-2] 缓存已下沉进 RbPolGetFor
+                                              * （代戳驱动，REFRESH 后立即重读）；
+                                              * 本文件不再自带 10s 时间窗缓存 */
     /* [D8] 每卷开关：ReadAheadMB==0（Policies\<X> 显式 0）= 该卷关闭预取，
      * 直接 return 不进跟踪表（缺省键=16 默认开；非法非零值 RbPolGetFor 已回退 16）。 */
     if (pol.ReadAheadMB == 0) return;

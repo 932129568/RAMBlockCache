@@ -62,7 +62,33 @@ VOID RbWbSubmit(PVOID Ext, ULONG64 lba, ULONG len, VOID (*Fn)(PVOID), PVOID Ctx)
     w->Ext = Ext; w->Fn = Fn; w->Ctx = Ctx;
     /* 持 s_Lk 入队：与 RbWbThread 摘取互斥（任意 <=DISPATCH 可调）；
      * 锁内只做链表插入，不回调 Fn（防在自旋锁内执行限速等待） */
-    KeAcquireSpinLock(&s_Lk, &irql); InsertTailList(&s_Q, &w->Le); KeReleaseSpinLock(&s_Lk, irql);
+    KeAcquireSpinLock(&s_Lk, &irql);
+    /* [FIX B2-P0-5 / 与 rbpools.c:73-81 的 FIX R6-04 同纪律] 锁内复验 s_Stop。
+     * 原实现只在 RbFlushSubmit:92（RbWbActive）检查一次，而 :94 还要分配池
+     * 节点（可阻塞/可抢占），:97 才入队 ⇒ :92 与 :97 之间是一段 TOCTOU 窗口：
+     * RbWbStop:162 可在此窗口内完成 join（彼时队空）并返回，本节点入队后
+     * 永无消费者 ⇒ 三件事同时发生：
+     *   ① ext->Refs +1 永不归还 → RbVolumeRemove 排空判据永不成立 → 转僵尸；
+     *   ② RB2_WB 非分页池节点泄漏；
+     *   ③ Ctx 是 flush 延迟信封（Fn = RbWbDeferredFlush），其 RbFlushJobDone
+     *      【恰好一次】的记账永不发生 → g_Rb.FlushJobs 永久差 1 →
+     *      rbio_flush.c:365 KeWaitForSingleObject(&FlushDone, ..., NULL)
+     *      无限等待 = PASSIVE 永久挂死。
+     * 顺序必须与线程端一致：Fn(Ctx) → RbDerefExt → Rb2Free。
+     * 反过来先 Deref 则 Fn 可能在 ext 已到 0 之后仍被调用（Fn 的 Ctx 侧
+     * 会走 RbFlushSubmitCore(s, ...)，s 属于该 ext）。 */
+    if (InterlockedCompareExchange(&s_Stop, 0, 0)) {
+        KeReleaseSpinLock(&s_Lk, irql);
+        /* 本分支无观测通道：s_Cnt[16] 上界使 slot 16 越界静默丢弃，
+         * 而 Rb2StatsFill(rbfeat.c:76-99) 未映射槽 6 与 13 ⇒ 两者均无 ABI 出口。
+         * 唯一间接信号是 g_Rb.FlushJobs 不归零导致 quiesce 失败。 */
+        Fn(Ctx);                              /* 先完成记账（RbFlushJobDone） */
+        RbDerefExt((PRB_DEV_EXT)Ext);         /* 配对 :59 的 TryAddRef */
+        Rb2Free(w);
+        return;
+    }
+    InsertTailList(&s_Q, &w->Le);
+    KeReleaseSpinLock(&s_Lk, irql);
     KeReleaseSemaphore(&s_Sem, IO_NO_INCREMENT, 1, FALSE);
 }
 static VOID RbWbThread(PVOID Ctx)

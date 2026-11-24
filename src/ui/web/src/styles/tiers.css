@@ -1,0 +1,106 @@
+/* ============================================================================
+ * 视觉三层分级（Tier 1 / 2 / 3）—— 控制台页面的唯一定层来源
+ *
+ * 为什么单独成文件
+ * ----------------
+ * tokens.css 的 --rbc-lg-* / --rbc-glass-* / --rbc-ios-* / --rbc-layer-* 四族
+ * 都被 liquid-glass.contract.test.ts 与 host-mode.contract.test.ts 的数量与
+ * "零死链"断言钉死，往里加规则会直接打红门禁。分层规则是**页面级**的用法
+ * 约定，不属于光学令牌，所以另起文件、另挂一套类，只依赖既有令牌。
+ *
+ * 三层的作用与禁令（违反会产生"玻璃叠玻璃"的可读性灾难）
+ * ----------------------------------------------------
+ *   Tier 1 悬浮指挥玻璃：顶栏 / 告警条 / 确认框 / Toast / 保存条
+ *          blur 2px、bezel 20px、thickness 28px
+ *          **禁止在 Tier 1 内部再嵌套次级玻璃卡**
+ *   Tier 2 核心叙事玻璃：Hero 卡 / 卷主卡 / 体检卡
+ *          4 阶 Convex Squircle、blur 3px、bezel 16px、thickness 22px
+ *          **禁止在 Tier 2 上再叠 backdrop-filter（双重模糊）**
+ *   Tier 3 精密数据与高危区：图表 / 矩阵 / 日志 / 表单 / 熔断按钮
+ *          低折射稳态背板，文字 100% 无畸变（不透射、不 blur、不 text-shadow）
+ *
+ * 参数如何落到属性上（bezel / thickness 不是 CSS 关键字，这是本仓的映射约定）
+ * -----------------------------------------------------------------------
+ *   blur      -> backdrop-filter: blur(Npx)
+ *   bezel     -> 外圆角 border-radius: Npx（两层圆角的第一阶）
+ *   thickness -> 玻璃"厚度"用内阴影的扩散半径表达：inset 0 -Npx Npx -Npx。
+ *                它描出内壁的反光带宽度，不做位移，因此不会挤压内容。
+ *
+ * 4 阶 Convex Squircle 的半径阶梯（Tier 2）：
+ *   16px（外层 bezel）→ 12px（.rbc-tier-2__well）→ 10px（--rbc-radius-md）
+ *   → 6px（--rbc-radius-sm）。后两阶直接复用既有半径令牌，不另造数值。
+ * ========================================================================= */
+
+/* ---------------------------- Tier 1 ---------------------------- */
+.rbc-tier-1 {
+  position: relative;
+  border: 1px solid var(--rbc-border);
+  border-radius: 20px; /* bezel */
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.72), rgba(248, 250, 252, 0.58));
+  -webkit-backdrop-filter: blur(2px) saturate(150%);
+  backdrop-filter: blur(2px) saturate(150%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.6),
+    inset 0 -28px 28px -28px rgba(255, 255, 255, 0.4),
+    0 12px 30px -14px rgba(15, 23, 42, 0.22);
+}
+
+/* ---------------------------- Tier 2 ---------------------------- */
+.rbc-tier-2 {
+  position: relative;
+  border: 1px solid var(--rbc-border);
+  border-radius: 16px; /* bezel */
+  background: linear-gradient(148deg, rgba(255, 255, 255, 0.1), rgba(241, 245, 249, 0.06));
+  -webkit-backdrop-filter: blur(3px) saturate(130%);
+  backdrop-filter: blur(3px) saturate(130%);
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.92),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.46),
+    inset 0 -22px 22px -22px rgba(255, 255, 255, 0.3),
+    0 14px 32px -12px rgba(15, 23, 42, 0.18);
+}
+
+/* 第二阶圆角：Tier 2 内直接的一层"仓位"（放数据背板/指标组的容器） */
+.rbc-tier-2__well {
+  border-radius: 12px;
+}
+
+/* 双重模糊守卫：Tier 2 已经开了一层 backdrop-filter，它内部的任何既有玻璃
+ * 类都必须关掉自己的那一层。liquid-glass.css 的 `.rbc-section .rbc-card`
+ * 会给嵌套卡再开 blur(20px)，两层叠加会把底层内容糊成一片灰。
+ * 命中范围只到 Tier 2 内部，不影响体外的顶栏/弹层。 */
+.rbc-tier-2 .rbc-card,
+.rbc-tier-2 .rbc-glass,
+.rbc-tier-2 .rbc-liquid-pill,
+.rbc-tier-2 .rbc-tier-1 {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* ---------------------------- Tier 3 ---------------------------- */
+/* 低折射稳态背板：**不透明**底色，不做任何透射与模糊。
+ * 这是"文字 100% 无畸变"的实现方式 —— 折射层会随底图变化改变字形边缘的
+ * 对比度，而图表读数与高危按钮不能接受这种不确定性。
+ * 也不用 --rbc-layer-text-halo 那种 text-shadow，避免小字号数字发虚。 */
+.rbc-tier-3 {
+  position: relative;
+  border-radius: var(--rbc-radius-md);
+  background: var(--rbc-bg-surface);
+  border: 1px solid var(--rbc-border);
+  color: var(--rbc-text-primary);
+  text-shadow: none;
+}
+
+/* 强制色模式：三层都退化为系统色，不留半透明死层 */
+@media (forced-colors: active) {
+  .rbc-tier-1,
+  .rbc-tier-2,
+  .rbc-tier-3 {
+    background: Canvas;
+    border: 1px solid CanvasText;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+}

@@ -24,9 +24,27 @@ const BUF_SIZE: usize = 8224;
 const IOCTL_RB_REQUEST: u32 = 0x0022_2000;
 const GENERIC_READ: u32 = 0x8000_0000;
 const OPEN_EXISTING: u32 = 3;
+/// [P0-4 2026-11-20] 句柄必须带这个标志，下面的 OVERLAPPED + 有界等待才成立。
+/// 不带它的句柄上，`DeviceIoControl` 收到 `lpOverlapped` 也按同步调用处理：
+/// 立即阻塞到完成再返回，事件永不置位 ⇒ `ERROR_IO_PENDING` 永不出现 ⇒
+/// 整段 3s 超时/取消逻辑一次都执行不到（旧版的死代码就是这个原因）。
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
 /// 0 = 未打开（句柄值不可能是 0；INVALID_HANDLE_VALUE = -1 作为 usize 是巨大值）
 static HANDLE: Mutex<usize> = Mutex::new(0);
+
+/// 取 HANDLE 锁，**容错中毒**。
+///
+/// [P0-4 附带 2026-11-20] 旧实现六处全是 `.lock().unwrap()`：只要有一个线程在持锁
+/// 期间 panic（超时取消、napi 类型转换、索引越界都可能），互斥量就**永久中毒**——
+/// 此后每一次取锁都 panic，插件所有导出函数一起失效（桥接侧表现为"设备永远打不开"，
+/// 只能重启 Node 进程恢复）。
+/// 本互斥量保护的是**单个 usize**（一个句柄值），没有任何跨字段不变量，
+/// 中毒状态下的数据依然可用：最坏情况是句柄已被先前失败的调用作废，
+/// 下一次 rb_open 会重开。故用 `into_inner()` 复活，而不是让进程级联崩溃。
+fn handle_lock() -> std::sync::MutexGuard<'static, usize> {
+    HANDLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -101,7 +119,7 @@ fn device_path() -> Vec<u16> {
 /// 句柄失效自愈（S7-14 同款）：设备对象级失效时作废句柄，下次 rb_open 重开。
 fn invalidate_handle_if_device_gone(win32: u32) {
     if matches!(win32, 2 | 6 | 21) {
-        let mut h = HANDLE.lock().unwrap();
+        let mut h = handle_lock();
         if *h != 0 {
             unsafe { CloseHandle(*h as *mut c_void) };
             *h = 0;
@@ -109,10 +127,104 @@ fn invalidate_handle_if_device_gone(win32: u32) {
     }
 }
 
+/// 单次控制 IOCTL：OVERLAPPED 提交 + 有界等待 + 超时取消。三个调用点共用一条路径。
+///
+/// 前置条件：`h` 必须是 **FILE_FLAG_OVERLAPPED** 打开的句柄（`rb_open` 保证）。
+/// 之所以要抽成一个函数而不是各写一处：旧实现里只有 `rb_request` 建了
+/// OVERLAPPED，`rb_boot_cfg` / `rb_log_page` 把 `lpOverlapped` 传 `null_mut()`。
+/// 一旦句柄带上 OVERLAPPED 标志，那两处就变成"异步提交 + 无人等待"的非法用法
+/// （缓冲立刻被复用/释放，而内核稍后才回写）。统一到这里之后，
+/// 「句柄标志 / 事件 / 等待 / 取消 / 缓冲生命周期」只有一份实现、一份契约。
+///
+/// 超时契约：`CancelIoEx` 之后 IRP 可能仍未完成，METHOD_BUFFERED 完成时内核
+/// 还会回写用户缓冲，所以**绝不能释放 buf**。用 `mem::take` 把所有权摘出来再
+/// `forget`，故意泄漏一次（80B / 7184B / 8224B）；病态场景下这点代价可忽略，
+/// 而 UAF 是不可接受的。
+fn ioctl_bounded(h: usize, code: u32, buf: &mut Vec<u8>, size: usize) -> Result<u32> {
+    // 手动复位事件：读完不自动清位，避免"信号被另一次等待消费"的时序歧义
+    // （旧版传 0=自动复位，单等待者时碰巧能用；一旦重试/共享就出错）。
+    let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if ev.is_null() {
+        return Err(Error::new(
+            Status::GenericFailure,
+            format!("CreateEvent 失败：Win32 {}", unsafe { GetLastError() }),
+        ));
+    }
+    let mut ov = OVERLAPPED {
+        Internal: 0,
+        InternalHigh: 0,
+        Offset: 0,
+        OffsetHigh: 0,
+        hEvent: ev,
+    };
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            h as *mut c_void,
+            code,
+            buf.as_mut_ptr() as *mut c_void,
+            size as u32,
+            buf.as_mut_ptr() as *mut c_void,
+            size as u32,
+            &mut returned,
+            &mut ov as *mut OVERLAPPED as *mut c_void,
+        )
+    };
+    if ok != 0 {
+        // 驱动同步完成（很常见）：事件未被使用，直接回收
+        unsafe { CloseHandle(ev) };
+        return Ok(returned);
+    }
+    let submit_err = unsafe { GetLastError() };
+    if submit_err != ERROR_IO_PENDING {
+        unsafe { CloseHandle(ev) };
+        // 同步失败：IRP 没有入队，buf 可安全释放
+        invalidate_handle_if_device_gone(submit_err);
+        return Err(Error::new(
+            Status::GenericFailure,
+            format!("DeviceIoControl 0x{code:X} 失败：Win32 {submit_err}"),
+        ));
+    }
+    match unsafe { WaitForSingleObject(ev, REQUEST_TIMEOUT_MS) } {
+        WAIT_OBJECT_0 => {
+            let mut bytes: u32 = 0;
+            let done = unsafe { GetOverlappedResult(h as *mut c_void, &ov, &mut bytes, 0) };
+            unsafe { CloseHandle(ev) };
+            if done == 0 {
+                let w = unsafe { GetLastError() };
+                invalidate_handle_if_device_gone(w);
+                return Err(Error::new(
+                    Status::GenericFailure,
+                    format!("GetOverlappedResult 0x{code:X} 失败：Win32 {w}"),
+                ));
+            }
+            Ok(bytes)
+        }
+        WAIT_TIMEOUT => {
+            unsafe { CancelIoEx(h as *mut c_void, &ov) };
+            unsafe { CloseHandle(ev) };
+            let leaked = std::mem::take(buf);
+            std::mem::forget(leaked);
+            Err(Error::new(
+                Status::GenericFailure,
+                format!("控制通道超时：IOCTL 0x{code:X} 超过 {REQUEST_TIMEOUT_MS}ms 无响应，已取消"),
+            ))
+        }
+        _ => {
+            let e = unsafe { GetLastError() };
+            unsafe { CloseHandle(ev) };
+            Err(Error::new(
+                Status::GenericFailure,
+                format!("WaitForSingleObject 失败：Win32 {e}"),
+            ))
+        }
+    }
+}
+
 /// 打开控制设备。已打开时幂等返回（与 DriverService 懒打开一致）。
 #[napi]
 pub fn rb_open() -> Result<()> {
-    let mut h = HANDLE.lock().unwrap();
+    let mut h = handle_lock();
     if *h != 0 {
         return Ok(());
     }
@@ -124,7 +236,7 @@ pub fn rb_open() -> Result<()> {
             3, // FILE_SHARE_READ | FILE_SHARE_WRITE（与 DriverService 一致）
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_OVERLAPPED,   // [P0-4] 缺它则下方超时逻辑全部是死代码
             std::ptr::null(),
         )
     };
@@ -147,7 +259,7 @@ const INVALID_HANDLE_VALUE_ISIZE: isize = -1;
 /// Reserved@12 / ResumeLetters@16(32 wchar)。返回同尺寸应答缓冲。
 #[napi]
 pub fn rb_boot_cfg(buf: Buffer) -> Result<Buffer> {
-    let h = { *HANDLE.lock().unwrap() };
+    let h = { *handle_lock() };
     if h == 0 {
         return Err(Error::new(
             Status::GenericFailure,
@@ -157,27 +269,10 @@ pub fn rb_boot_cfg(buf: Buffer) -> Result<Buffer> {
     let mut io = vec![0u8; BOOTCFG_SIZE];
     let n = buf.len().min(BOOTCFG_SIZE);
     io[..n].copy_from_slice(&buf[..n]);
-    let mut returned: u32 = 0;
-    let ok = unsafe {
-        DeviceIoControl(
-            h as *mut c_void,
-            IOCTL_RB_BOOTCFG,
-            io.as_mut_ptr() as *mut c_void,
-            BOOTCFG_SIZE as u32,
-            io.as_mut_ptr() as *mut c_void,
-            BOOTCFG_SIZE as u32,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        let w32 = unsafe { GetLastError() };
-        invalidate_handle_if_device_gone(w32);
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("DeviceIoControl 0x{IOCTL_RB_BOOTCFG:X} 失败：Win32 {w32}"),
-        ));
-    }
+    /* [P0-4] 旧版此处自建 DeviceIoControl 且 lpOverlapped = null_mut()：
+     * 句柄带上 OVERLAPPED 标志后这就是"异步提交 + 无人等待"，应答缓冲会被
+     * 提前复用。改走统一有界路径（3s 超时 + 超时取消）。 */
+    ioctl_bounded(h, IOCTL_RB_BOOTCFG, &mut io, BOOTCFG_SIZE)?;
     Ok(Buffer::from(io))
 }
 
@@ -191,7 +286,7 @@ pub fn rb_boot_cfg(buf: Buffer) -> Result<Buffer> {
 /// 返回：原始应答缓冲（16B 头 + n×224B 记录），由 JS 侧按 ABI 解析。
 #[napi]
 pub fn rb_log_page(from_seq: i64, max_count: u32) -> Result<Buffer> {
-    let h = { *HANDLE.lock().unwrap() };
+    let h = { *handle_lock() };
     if h == 0 {
         return Err(Error::new(
             Status::GenericFailure,
@@ -204,27 +299,10 @@ pub fn rb_log_page(from_seq: i64, max_count: u32) -> Result<Buffer> {
     let mc = if max_count == 0 || max_count > LOGQ_BATCH as u32 { LOGQ_BATCH as u32 } else { max_count };
     buf[8..12].copy_from_slice(&mc.to_le_bytes());
 
-    let mut returned: u32 = 0;
-    let ok = unsafe {
-        DeviceIoControl(
-            h as *mut c_void,
-            IOCTL_RB_LOGQ,
-            buf.as_mut_ptr() as *mut c_void,
-            LOGQ_RESP_SIZE as u32,
-            buf.as_mut_ptr() as *mut c_void,
-            LOGQ_RESP_SIZE as u32,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        let w32 = unsafe { GetLastError() };
-        invalidate_handle_if_device_gone(w32);
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("DeviceIoControl 0x{IOCTL_RB_LOGQ:X} 失败：Win32 {w32}"),
-        ));
-    }
+    /* [P0-4] 同 rb_boot_cfg：不再传 null overlapped，走统一有界路径。
+     * 日志拉取每 2s 一次，是这三个调用点里最容易撞上"驱动挂住"的，
+     * 有界等待在这里收益最大（旧版会卡死桥接的定时器回调）。 */
+    ioctl_bounded(h, IOCTL_RB_LOGQ, &mut buf, LOGQ_RESP_SIZE)?;
     Ok(Buffer::from(buf))
 }
 
@@ -233,7 +311,7 @@ pub fn rb_log_page(from_seq: i64, max_count: u32) -> Result<Buffer> {
 #[napi]
 pub fn rb_request(r#type: u32, payload: Option<Buffer>) -> Result<Buffer> {
     let mt = r#type; // 内联格式化捕获不能写 {type}（关键字）
-    let h = { *HANDLE.lock().unwrap() };
+    let h = { *handle_lock() };
     if h == 0 {
         return Err(Error::new(
             Status::GenericFailure,
@@ -250,91 +328,31 @@ pub fn rb_request(r#type: u32, payload: Option<Buffer>) -> Result<Buffer> {
         buf[16..16 + n].copy_from_slice(&p[..n]);
     }
 
-    let mut returned: u32 = 0;
-    // [P1-6] OVERLAPPED 异步提交 + 有界等待 + 超时取消：
-    // 驱动挂死时 3s 返回错误，桥接事件循环不再被冻结（原同步调用无解）。
-    let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
-    if ev.is_null() {
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("CreateEvent 失败：Win32 {}", unsafe { GetLastError() }),
-        ));
-    }
-    let mut ov = OVERLAPPED {
-        Internal: 0,
-        InternalHigh: 0,
-        Offset: 0,
-        OffsetHigh: 0,
-        hEvent: ev,
-    };
-    let mut ok = unsafe {
-        DeviceIoControl(
-            h as *mut c_void,
-            IOCTL_RB_REQUEST,
-            buf.as_mut_ptr() as *mut c_void,
-            BUF_SIZE as u32,
-            buf.as_mut_ptr() as *mut c_void,
-            BUF_SIZE as u32,
-            &mut returned,
-            &mut ov as *mut OVERLAPPED as *mut c_void,
-        )
-    };
-    if ok == 0 {
-        let submit_err = unsafe { GetLastError() };
-        if submit_err == ERROR_IO_PENDING {
-            let w = unsafe { WaitForSingleObject(ev, REQUEST_TIMEOUT_MS) };
-            if w == WAIT_TIMEOUT {
-                unsafe { CancelIoEx(h as *mut c_void, &ov) };
-                unsafe { CloseHandle(ev) };
-                // METHOD_BUFFERED 完成时内核仍会回写用户缓冲——超时路径上 IRP
-                // 可能未完成，绝不能释放 buf：故意泄漏 8KB（病态场景代价可忽略）
-                std::mem::forget(buf);
-                return Err(Error::new(
-                    Status::GenericFailure,
-                    format!(
-                        "控制通道超时：IOCTL {mt} 超过 {REQUEST_TIMEOUT_MS}ms 无响应（P1-6），已取消"
-                    ),
-                ));
-            }
-            if w != WAIT_OBJECT_0 {
-                let e = unsafe { GetLastError() };
-                unsafe { CloseHandle(ev) };
-                return Err(Error::new(
-                    Status::GenericFailure,
-                    format!("WaitForSingleObject 失败：Win32 {e}"),
-                ));
-            }
-            let mut bytes: u32 = 0;
-            ok = unsafe { GetOverlappedResult(h as *mut c_void, &ov, &mut bytes, 0) };
-        } else {
-            // 同步失败路径：原样走下方错误处理（Win32 87 等）
+    // [P0-4] OVERLAPPED 异步提交 + 有界等待 + 超时取消，统一走 ioctl_bounded。
+    // 旧版自带一份同样的逻辑，但句柄没开 FILE_FLAG_OVERLAPPED ⇒ 永远走同步分支，
+    // 3s 超时、CancelIoEx、forget 一个都执行不到（"看起来有超时，实际没有"）。
+    let outcome = ioctl_bounded(h, IOCTL_RB_REQUEST, &mut buf, BUF_SIZE);
+
+    // [P2-14] 非 0 即错；先看驱动 NTSTATUS（更精确），再看 Win32。
+    // 超时路径 buf 已被 ioctl_bounded take（长度变 0），此时没有可信应答可读，
+    // 直接返回超时错误——绝不能拿一个可能正被内核回写的缓冲去解 NTSTATUS。
+    if buf.len() >= 12 {
+        let status = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        if status != 0 {
+            return Err(Error::new(
+                Status::GenericFailure,
+                format!("驱动返回错误 0x{status:08X}（消息 {mt}）"),
+            ));
         }
     }
-    unsafe { CloseHandle(ev) };
-
-    // [P2-14] 非 0 即错；先看驱动 NTSTATUS（更精确），再看 Win32
-    let status = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-    if status != 0 {
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("驱动返回错误 0x{status:08X}（消息 {mt}）"),
-        ));
-    }
-    if ok == 0 {
-        let w32 = unsafe { GetLastError() };
-        invalidate_handle_if_device_gone(w32);
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("DeviceIoControl 0x{IOCTL_RB_REQUEST:X} 消息 {mt} 失败：Win32 {w32}"),
-        ));
-    }
+    outcome?;
     Ok(Buffer::from(buf))
 }
 
 /// 关闭句柄。进程退出不依赖本调用（内核回收），但供桥接层有序排空。
 #[napi]
 pub fn rb_close() -> Result<()> {
-    let mut h = HANDLE.lock().unwrap();
+    let mut h = handle_lock();
     if *h != 0 {
         unsafe { CloseHandle(*h as *mut c_void) };
         *h = 0;

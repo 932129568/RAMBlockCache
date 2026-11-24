@@ -47,7 +47,7 @@ int rb_read(rb_stream *s, rb_u64 offset, void *buf, size_t len,
                   hit_bytes+=n;
                   /* [FIX R2-W12] 共享锁下 hits++ 非原子自增丢更新 →
                    * L2 Hits<2 过滤低估热度。改 Interlocked 自增 */
-                  InterlockedIncrement((volatile LONG *)&c->hits);
+                  RB_AADD32(&c->hits, 1);
                   lru_touch(s,c);   /* [FIX W17] 命中刷新 last_access：否则"LRU"退化为 FIFO，
                                      * 热块可被空闲回收误杀（evict_select 按 last_access 挑 victim） */
                   RB_AADD64((volatile rb_i64*)&eng->stripe_rb[stripe_of(cs)].v,(rb_i64)n);
@@ -126,8 +126,19 @@ int rb_read_try_cache(rb_stream *s, rb_u64 offset, void *buf, size_t len)
         RB_B_RUNLOCK(&s->bspin[b]);
         /* --- ② 已安全持 ref：unlink/释放均不再可能（见 chunk_free 协议） --- */
         si=sub_index(eng,pos);
-        ei=sub_index(eng,cend);                    /* exclusive */
-        if(ei<=si){ chunk_unref(eng,c); return 0; }/* 防御分支（cend>pos 恒真） */
+        /* [FIX B2-P0-1] ei 是「排他上界」，必须由「最后一个字节 cend-1」反推。
+         * 原式 sub_index(eng,cend) 把排他上界当包含上界用，两类后果：
+         *  (a) cend 未按子块对齐 → 少算末尾子块，mask 少一位 → 未加载子块
+         *      被本函数下方 memcpy 原样拷出（数据块默认不填充）= 静默脏数据；
+         *  (b) cend 恰为 chunk 尾 → (cend & chunk_mask)==0 → ei 回绕成 0 ≤ si →
+         *      走下面防御分支 return 0 = 100% 假 MISS（快路径整体失效）。
+         * 新式在两处都对；且在「cend 已按子块对齐且非 chunk 尾」时与旧式逐位等价
+         * （此时 sub_index(cend-1)+1 == sub_index(cend)），故不引入其它回归。
+         * cend-1 无下溢：cend = min(cs+chunk_size, end)，而 pos>=cs 且 pos<end
+         * 且 pos<cs+chunk_size ⇒ cend>pos>=0 ⇒ cend>=1。
+         * 证明与全表见 deliverables/301 §2；禁止「化简」回原式或加条件分支。 */
+        ei=sub_index(eng,cend-1u)+1u;
+        if(ei<=si){ chunk_unref(eng,c); return 0; }/* 新式下 cend>pos ⇒ 恒不成立；留作契约断言 */
         mask=(uint16_t)(((1u<<(ei-si))-1u)<<si);
         if((*(volatile uint16_t *)&c->loaded & mask)!=mask){ chunk_unref(eng,c); return 0; }
         /* --- ③ 拷前快照各子块 seq（奇代=写中 → 退） --- */
@@ -144,7 +155,7 @@ int rb_read_try_cache(rb_stream *s, rb_u64 offset, void *buf, size_t len)
          * 契约断言（chunk fill+1命中 → Hits==1）失败：hits 是 L2 淘汰过滤的
          * 判定依据（Hits<2 视为冷块），采样会把"刚热起来"的块误判为冷块并
          * 送入 L2，语义被破坏。**正确性优先于这点 CPU**——保留精确计数。 */
-        InterlockedIncrement((volatile LONG *)&c->hits);
+        RB_AADD32(&c->hits, 1);
         /* [OPT-SPIN] 条件 lru_touch：last_access 每秒至多回写一次，热块读
          * 不再打 last_access 缓存行（旧实现每命中一次 volatile 写）。 */
         { rb_u64 now=RB_ALOAD64(&eng->now_ms);
@@ -249,6 +260,6 @@ void rb_stream_view_gen_bump(rb_stream *s)
 /* [FIX 2026-11-06 变更窗] 驱动元数据钩子窗口的置位/清除（见 cache.c
  * rb_stream 结构注释）。查询侧零锁 volatile 读（分发热路径每 IO 一次）。 */
 LONG rb_stream_view_mutating(rb_stream *s)
-{ return s ? InterlockedCompareExchange((volatile LONG *)&s->view_mutating, 0, 0) : 0; }
+{ return s ? (LONG)RB_ALOAD32(&s->view_mutating) : 0; }
 void rb_stream_set_view_mutating(rb_stream *s, LONG v)
-{ if (s) InterlockedExchange((volatile LONG *)&s->view_mutating, v ? 1 : 0); }
+{ if (s) RB_ASTORE32(&s->view_mutating, v ? 1 : 0); }

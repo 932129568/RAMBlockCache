@@ -64,10 +64,25 @@ function decodePage(buf: Buffer): { count: number; lastSeq: number; items: Decod
   return { count, lastSeq: Number(rawLast), items };
 }
 
-/** FILETIME(100ns since 1601) → ISO 8601 */
+/** FILETIME(100ns since 1601) → ISO 8601
+ *
+ * [P1-6 2026-11-20] 必须**全域安全**：本函数在 `items.map()` 里逐条调用，
+ * 任何一条记录抛异常都会让整批 32 条一起丢弃，被外层 catch 计成「拉取失败」，
+ * 连续 60 次后 `stopped = true` ⇒ 落盘永久停摆（用户侧表现：日志文件停更）。
+ * 触发场景：驱动重载瞬间 ring 头部记录未被初始化（ticks=0 或全 1），
+ * `new Date(ms).toISOString()` 对越界毫秒数抛 RangeError: Invalid time value。
+ * 因此这里显式钳制到 JS Date 的合法域（±8.64e15 ms，即 1970..9999），
+ * 越界退化为 Unix 纪元常量串——宁可时间戳错，不可丢日志行。
+ */
+const EPOCH_DIFF = 116444736000000000n;     // 1601→1970，单位 100ns
+const MAX_DATE_MS = 8640000000000000;       // new Date 的合法上界（ms）
+const INVALID_ISO = '1970-01-01T00:00:00.000Z';
+
 function filetimeToIso(ticks: bigint): string {
-  const EPOCH_DIFF = 116444736000000000n; // 1601→1970
-  const ms = Number((ticks - EPOCH_DIFF) / 10000n);
+  const t = ticks - EPOCH_DIFF;
+  if (t <= 0n) return INVALID_ISO;                       // ≤1970（含 0=未初始化记录）
+  const ms = Number(t / 10000n);
+  if (!Number.isFinite(ms) || ms > MAX_DATE_MS) return INVALID_ISO;
   return new Date(ms).toISOString();
 }
 
@@ -107,6 +122,7 @@ export function startLogSink(src: LogPageSrc, logDir: string, onError?: (e: stri
   let lastSeq = 0;
   let stopped = false;
   let misses = 0;
+  let seqResets = 0;
 
   const tick = (): void => {
     if (stopped) return;
@@ -115,6 +131,27 @@ export function startLogSink(src: LogPageSrc, logDir: string, onError?: (e: stri
       for (let page = 0; page < 8; page++) {
         const raw = src.rbLogPage!(lastSeq, BATCH);
         const { count, lastSeq: last, items } = decodePage(raw);
+        /* [P1-6 2026-11-20] 游标复位检测（驱动重载后落盘永久停摆的根因）。
+         *
+         * 驱动重载/设备重开 ⇒ 日志环的 Seq 从 1 重新开始。此时设备上报的
+         * 当前序号 `last` **小于**本地游标 `lastSeq`，而 `rbLogPage(lastSeq, …)`
+         * 按 "seq > fromSeq" 过滤，必然返回 count=0。旧码在下面
+         * `if (count === 0 || last <= lastSeq) break` 处直接收摊：游标永不推进，
+         * 此后每次轮询都是空页 ⇒ 日志文件永久停更，直到桥接进程重启。
+         *
+         * 判据要求「空页」与「序号回退」同时成立：
+         *   · 单看 count===0 是正常的"暂时没有新日志"；
+         *   · 单看 last<lastSeq 在 count>0 时不可能出现（设备侧已按游标过滤）；
+         * 两者同真只可能是环被换成了新会话。归零后 `continue` 在同一 tick 内
+         * 立刻重拉，不丢新会话已产生的记录；8 页上限保证不可能无限循环。 */
+        if (count === 0 && last < lastSeq) {
+          seqResets++;
+          onError?.(
+            `日志序号回退（设备/驱动重载）：游标 ${lastSeq} → 0 重追（第 ${seqResets} 次）`,
+          );
+          lastSeq = 0;
+          continue;
+        }
         if (count > 0) {
           const d = new Date();
           const day = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;

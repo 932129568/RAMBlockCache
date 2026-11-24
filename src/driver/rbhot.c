@@ -4,8 +4,8 @@
  *   每槽一个条目，命中同条目用 InterlockedIncrement64/Decrement64 防计数丢失，
  *   槽替换按 <=1 阈值探测（良性竞态只影响指纹收敛速度）；RbHotDecay /
  *   RbHotSnapshot 仅 PASSIVE_LEVEL（Rb2Tick 周期 / 关机路径，后者写注册表）；
- *   RbHotPrewarm 仅 PASSIVE_LEVEL（attach 路径），提交前
- *   InterlockedIncrement(&ext->Refs) 保活，作业收尾 RbDerefExt 配对释放。
+ *   RbHotPrewarm 仅 PASSIVE_LEVEL（attach 路径），提交前 RbGetExt 取引用
+ *   （自带 Magic/Removed/拒 0→1 复活），失败即放弃；作业收尾 RbDerefExt 配对释放。
  */
 #include "rb_common.h"
 #include "rb_common2.h"
@@ -82,6 +82,19 @@ VOID RbHotPrewarm(PVOID Extp)
 {
     PRB_DEV_EXT ext = (PRB_DEV_EXT)Extp;
     if (!(g_Rb2Flags & RB2F_HOT)) return;
-    InterlockedIncrement(&ext->Refs);
-    if (!NT_SUCCESS(Rb2PoolSubmit(RbHotPrewarmJob, ext))) InterlockedDecrement(&ext->Refs);
+    /* [FIX B2-P0-6] 原为裸 InterlockedIncrement / InterlockedDecrement，
+     * 绕过 RbGetExt / RbDerefExt 的三重契约：
+     *  (a) 裸增不校验 Refs<=0 —— 并发 RbVolumeRemove 已把 Refs 排空到 0 后
+     *      本函数把它从 0 复活到 1，ext 已在 IoDeleteDevice 路上 → UAF
+     *      （RbGetExt:46-48 的 [FIX M1] 说的就是这个病）；同时不校验 Magic
+     *      与 Removed。
+     *  (b) 裸减不唤醒 RemoveEvent —— 与 RbDerefExt:63-65 的契约不一致。
+     *      【诚实标注】当前版本 RemoveEvent 全仓无等待者（排空判据是轮询
+     *      Refs，见 rbattach.c:807-810）⇒ 本项当前无可观测后果，
+     *      只作契约一致性修（单列 P0-6c）。
+     * 作业端（RbHotPrewarmJob:61/:62/:79）已经用 RbDerefExt 配对，
+     * 不对称点只在提交端。改为同源原语后天然对齐。 */
+    if (!RbGetExt(ext)) return;                 /* Magic/Removed/拒 0→1 三重校验 */
+    if (!NT_SUCCESS(Rb2PoolSubmit(RbHotPrewarmJob, ext)))
+        RbDerefExt(ext);                        /* 自带 RemoveEvent 唤醒 */
 }

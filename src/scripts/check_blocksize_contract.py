@@ -37,6 +37,15 @@ LEGAL_STR = "{4096,8192,16384,32768,65536}"
 BANNED_STR = ("131072",)   # [64K-UNBAN] 65536 restored 2026-11-08 (59-64k-audit §5 preconditions met); 128K still banned
 
 SETTINGS_TS = ROOT / "src/ui/web" / "src" / "features" / "settings" / "SettingsPage.tsx"
+# [2026-11-21] UI 重构把 BLOCK_SIZES 从 SettingsPage.tsx 提到独立 schema 模块
+# （settings-sections.tsx 也要用同一份白名单，留在页面里会变成跨文件相对导入）。
+# 这是**重构而非漂移**：值仍是 4096/8192/16384/32768/65536，只是定义换了文件。
+# 门禁改为「在候选文件里找，但必须恰好命中一处」，值等与禁用值判据一条不减：
+#   - 命中 0 处 ⇒ FAIL（定义丢了，或被改名成门禁看不见的形式）
+#   - 命中 2 处 ⇒ FAIL（出现两份真相，改一处漏一处就等于漂移）
+#   - 命中 1 处但值不符 / 含 131072 ⇒ 仍然 FAIL
+SETTINGS_SCHEMA_TS = ROOT / "src/ui/web" / "src" / "features" / "settings" / "settings-schema.ts"
+BLOCK_SIZES_SOURCES = (SETTINGS_TS, SETTINGS_SCHEMA_TS)
 RBCTL_C = ROOT / "src" / "driver" / "rbctl.c"
 REBUILD_C = ROOT / "src" / "driver" / "rbrebuild.c"
 HTTP_TS = ROOT / "src/ui/web" / "src" / "bridge" / "http-transport.ts"
@@ -76,19 +85,39 @@ def main() -> int:
     ci = CI_YML.read_text(encoding="utf-8")
 
     # --- 1) Web dropdown literal: exactly the four legal values, in order ---
-    m_ui = re.search(r"const\s+BLOCK_SIZES\s*=\s*\[([^\]]*)\]\s*;", settings)
-    if not m_ui:
-        fails.append("SettingsPage.tsx: BLOCK_SIZES array literal not found")
+    # [2026-11-21] 定义位置从页面文件可迁到 schema 模块；但**必须恰好命中一处**。
+    _hits = []
+    for _src in BLOCK_SIZES_SOURCES:
+        try:
+            _txt = _src.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        for _m in re.finditer(r"BLOCK_SIZES\s*(?::[^=]+)?=\s*\[([^\]]*)\]\s*;", _txt):
+            _hits.append((_src, _m))
+    if not _hits:
+        fails.append(
+            "BLOCK_SIZES array literal not found in any of: %s "
+            "(说明: 定义被删或改名成门禁看不见的形式)"
+            % ", ".join(p.name for p in BLOCK_SIZES_SOURCES)
+        )
         ui_vals = ()
+    elif len(_hits) > 1:
+        # 两份真相 = 改一处漏一处 = 漂移。这里 fail-closed，不接受「都一样」。
+        fails.append(
+            "BLOCK_SIZES 定义出现 %d 处（%s）—— 必须恰好一处，否则改一处漏一处即漂移"
+            % (len(_hits), ", ".join("%s:%d" % (p.name, p.read_text(encoding="utf-8-sig")[:m.start()].count("\n") + 1) for p, m in _hits))
+        )
+        ui_vals = _ints(_hits[0][1].group(1))
     else:
+        _src, m_ui = _hits[0]
         ui_snippet = m_ui.group(1)
         ui_vals = _ints(ui_snippet)
         if ui_vals != LEGAL:
-            fails.append("SettingsPage.tsx: BLOCK_SIZES = [%s], expected [%s]"
-                         % (_fmt(ui_vals), _fmt(LEGAL)))
+            fails.append("%s: BLOCK_SIZES = [%s], expected [%s]"
+                         % (_src.name, _fmt(ui_vals), _fmt(LEGAL)))
         for b in BANNED_STR:
             if b in ui_snippet:
-                fails.append("SettingsPage.tsx: BLOCK_SIZES contains banned %s (76 NO-GO)" % b)
+                fails.append("%s: BLOCK_SIZES contains banned %s (76 NO-GO)" % (_src.name, b))
 
     # --- 2) driver clamp whitelist: rbctl.c rb_legal_bs[] ---
     m_ctl = re.search(r"rb_legal_bs\[\]\s*=\s*\{([^}]*)\}", rbctl)

@@ -32,7 +32,7 @@ $ErrorActionPreference = 'Continue'
 # anchors; if this literal is not moved too, C1/C1b fail with a misleading
 # "image mismatch" even though live==dist==anchors and Authenticode is Valid.
 # C0 (below) fails closed on any future drift instead of blaming the image.
-$PIN  = '3c696e140f6ef8a045ed6bcc391298d16f17d57b0929d4282eda3759c08c6fd0'
+$PIN  = '82b2a89bff5d1dcf8883fc65dce9ba4e694ba2fb952db3b9402f3ee986543ef6'
 $CLS  = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}'
 $SVC  = 'HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache'
 $SM   = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'

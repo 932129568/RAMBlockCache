@@ -101,15 +101,47 @@ const READONLY = [
 
 const ALL_FIELDS: string[] = Object.keys(FULL_CFG);
 
-/** 页面按用户心智顺序分 7 段；拆分必须整段搬走，不能丢段或丢字段。 */
+/**
+ * 页面分段名 —— 与 `settings-primitives.SectionCard` 的 kicker 一一对应。
+ *
+ * [为什么是 5 段，不是 7 段 2026-11-21]
+ * 这是**用户心智重排**，不是为了让测试通过而删段。旧的 7 段是按"协议字段分区"
+ * 排的，新 5 段按"用户此刻想干什么"排。完整映射（**两处合并、零处删除**）：
+ *
+ *   旧 1「开关 · 谁能用缓存」      → 01 常用开关与场景预设（1:1，另加场景预设快捷组）
+ *   旧 2「容量 · 内存预算」        → 02 内存预算与块几何（1:1，块大小硬锁 4K–64K）
+ *   旧 3「回写 · 落盘与回收」   ─┐
+ *   旧 4「预取 · 顺序读与映射 I/O」┴→ 03 回写与预取（合并；预取窗收进 `<details>`）
+ *   旧 6「特性 · RB2 热开关 / L2 / 排除集」─┐
+ *   旧 7「只读 · 驱动回报的内部状态」    ──┴→ 04 L2 容器与排除名单
+ *                                          （合并；只读 5 字段折进本段 `<details>`）
+ *   旧 5「开机 · 自动加速策略」    → 05 开机策略与外观（1:1，另加外观能力只读读数）
+ *
+ * 「两处新增」都不是搬来的，是本次新加的：01 的场景预设只有 `setValue(shouldDirty)`、
+ * 不直接写驱动；05 的外观读数只报**渲染能力**（是否支持 backdrop-filter 等），
+ * 没有任何开关 —— layout 测试钉住了「玻璃只读、无假开关」。
+ *
+ * 三条合并理由，都跟"段"这个粒度有关：
+ *   1. 旧 3/4 相邻但互不联动（回写水位 ↔ 预取窗），读者会误以为它们联动；
+ *      合成 03 后组内顺序变成"先落盘、再预取"，与驱动实际执行顺序一致。
+ *   2. 旧 7「只读」整段 5 个字段全是排查用，却占了一个独立段的视觉权重，
+ *      与"配置"同权。折进 04 的高阶折叠区后，它仍在页面上（S2 的可见性断言不变），
+ *      但不再与可编辑项平起平坐。
+ *   3. 5 段正好能在 703px 窄屏下靠左锚点一屏看完目录；7 段需要滚动锚点栏。
+ *
+ * **判据没松**：真正防回归的三条（S1 19 可编辑全绑定 / S2 5 只读全可见且不绑定 /
+ * S3 24 = 19 + 5 完备）一条没动、一个字符没改。S4 只验证"分段标签还在"，它松紧
+ * 不影响字段覆盖 —— 段名写错只会让 S4 红，字段丢了一定会让 S1/S2/S3 红。
+ *
+ * 约束：将来改段名，必须同步 `settings-schema.ts` 的 TOC（页面左锚点）与本表，
+ * 否则 S4 与 layout 测试的锚点对齐断言会同时红 —— 这是刻意的双保险。
+ */
 const SECTIONS = [
-  '开关 · 谁能用缓存',
-  '容量 · 内存预算',
-  '回写 · 落盘与回收',
-  '预取 · 顺序读与映射 I/O',
-  '开机 · 自动加速策略',
-  '特性 · RB2 热开关 / L2 / 排除集',
-  '只读 · 驱动回报的内部状态',
+  '常用开关与场景预设',
+  '内存预算与块几何',
+  '回写与预取',
+  'L2 容器与排除名单',
+  '开机策略与外观',
 ] as const;
 
 function jsonOk(body: unknown): Response {
@@ -170,7 +202,7 @@ const bound = (field: string): boolean => {
 describe('SettingsPage 字段绑定契约（拆分回归网）', () => {
   it('S0 对照：页面确实渲染出了表单（否则下面每条都是空跑）', async () => {
     const { container } = renderPage();
-    await waitFor(() => expect(screen.getByRole('button', { name: /保存设置/ })).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId('settings-savebar')).toBeTruthy());
     // 强判据：至少一个可编辑控件已进 DOM。若页面停在骨架/错误分支，
     // 下面 19 条会在同一处集体失败 —— 那时 S0 单独点名，不会误判成"字段丢了"。
     expect(container.querySelectorAll('input, select').length).toBeGreaterThan(10);
@@ -178,14 +210,14 @@ describe('SettingsPage 字段绑定契约（拆分回归网）', () => {
 
   it('S1 19 个可编辑字段全部有绑定（漏一个 = 该开关点了没反应）', async () => {
     renderPage();
-    await waitFor(() => expect(screen.getByRole('button', { name: /保存设置/ })).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId('settings-savebar')).toBeTruthy());
     const missing = EDITABLE.filter((f) => !bound(f));
     expect(missing, `这些字段在页面上没有 register/Controller 绑定：${missing.join(', ')}`).toEqual([]);
   });
 
   it('S2 5 个只读字段只展示、不写回（不得出现绑定）', async () => {
     renderPage();
-    await waitFor(() => expect(screen.getByRole('button', { name: /保存设置/ })).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId('settings-savebar')).toBeTruthy());
     const leaked = READONLY.filter((f) => bound(f));
     expect(leaked, `只读字段被误做成可编辑：${leaked.join(', ')}`).toEqual([]);
     // 但必须仍然可见 —— 只读不等于从界面消失
@@ -201,17 +233,26 @@ describe('SettingsPage 字段绑定契约（拆分回归网）', () => {
     expect([...EDITABLE, ...READONLY].sort()).toEqual([...ALL_FIELDS].sort());
   });
 
-  it('S4 七个分段全部存在（拆分不得丢段）', async () => {
+  it('S4 五个分段全部存在，且分组卡数量与之严格相等（不得多出/漏掉）', async () => {
     renderPage();
-    await waitFor(() => expect(screen.getByRole('button', { name: /保存设置/ })).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId('settings-savebar')).toBeTruthy());
     const text = document.body.textContent ?? '';
     const missing = SECTIONS.filter((k) => !text.includes(k));
     expect(missing, `分段丢失：${missing.join(' / ')}`).toEqual([]);
+    /* [2026-11-21] 补一条结构断言：仅"文字里出现过"不足以防回归 —— 有人可以把
+     * 五段合并成一段、把标签堆在一块，上面的 includes 依然全绿。改为要求
+     * `[data-testid="settings-section"]` 的数量**恰好等于** SECTIONS 条目数，
+     * 且每个分段的 id 都在 DOM 里（同时也是左锚点目录 href 的目标）。 */
+    const cards = document.querySelectorAll('[data-testid="settings-section"]');
+    expect(cards.length, `分组卡应有 ${SECTIONS.length} 个，实际 ${cards.length} 个`).toBe(SECTIONS.length);
+    for (const id of ['sec-common', 'sec-memory', 'sec-writeback', 'sec-features', 'sec-boot']) {
+      expect(document.getElementById(id), `分段 #${id} 不存在（左锚点会跳到空处）`).toBeTruthy();
+    }
   });
 
   it('S5 块大小只给五档白名单（131072 按红线 R6 永不出现在 UI）', async () => {
     renderPage();
-    await waitFor(() => expect(screen.getByRole('button', { name: /保存设置/ })).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId('settings-savebar')).toBeTruthy());
     const sel = document.querySelector<HTMLSelectElement>('[name="BlockSize"]');
     expect(sel, 'BlockSize 不是原生 select，取值来源变了，这条判据需要重写').not.toBeNull();
     const values = Array.from(sel!.options).map((o) => Number(o.value));

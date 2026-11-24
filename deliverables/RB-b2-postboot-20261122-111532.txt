@@ -1,0 +1,101 @@
+﻿
+==============================================================================
+RB B-2 重启后观测（305 观测矩阵可执行版）
+==============================================================================
+采集时间      : 2026-11-22 11:15:31
+计算机 / 用户 : DESKTOP-KNNKU9C / 陈
+PowerShell    : 7.6.10
+脚本位置      : C:\Users\陈\Desktop\RAMBlockCache-V10.4.3-build19-源码包\deliverables\RB-b2-observe-postboot.ps1
+提示          : 控制台会按窗口宽度自动折行；**以落盘报告文件为准**（每项一行、不折行）
+提权状态      : 普通用户（部分读数可能被拒）
+  ⚠ 未提权：控制设备仅允许管理员访问 ⇒ CLI 读数（stats/log/status）会失败，
+    相关项会如实标成 NO-CHANNEL 而不是"看起来正常"。请用管理员身份重跑一次以取全量证据。
+本次引导时刻  : 2026-11-22 01:02:15
+
+==============================================================================
+第 1 节  这次启动到底发生了什么（部署守卫）
+==============================================================================
+[PASS] IMG-1 部署镜像存在且为待测版本 | 判据=大小=210248 且 sha256=82b2a89bff5d… | 实测=大小=210248 sha256=82b2a89bff5d1dcf8883fc65dce9ba4e694ba2fb952db3b9402f3ee986543ef6 | 证据来源=Get-FileHash -Algorithm SHA256 C:\Windows\System32\drivers\RAMBlockCache.sys
+[PASS] IMG-2 驱动签名有效 | 判据=Status = Valid | 实测=Valid | 证据来源=Get-AuthenticodeSignature
+[PASS] IMG-3 服务为引导启动的内核驱动 | 判据=Start=0（BOOT_START）且 Type=1（内核驱动） | 实测=Start=0 Type=1 ImagePath=system32\drivers\RAMBlockCache.sys | 证据来源=HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache
+[PASS] B-1 本次引导无失败记账 | 判据=BootFailCount = 0 | 实测=BootFailCount=0 | 证据来源=HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache\Parameters\BootFailCount
+[PASS] B-2 卷类 UpperFilters 仍含 RAMBlockCache | 判据=UpperFilters 含 RAMBlockCache | 实测=UpperFilters = volsnap, RAMBlockCache | 证据来源=HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}
+[FAIL] B-3 部署宽限已被驱动一次性消费 | 判据=DeployAck = DeploySeq | 实测=DeploySeq=62 DeployAck=0 ⇒ 本次启动**没有走到** RbBootFailLoad 的宽限分支（不是通过） | 证据来源=HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache\Parameters\DeploySeq|DeployAck
+      ⇒ 这不是"崩了"，而是"那次加载没进宽限分支"：可能是启动很早即失败、或驱动根本没被加载
+      ⇒ 判读注意：**重启前**跑本脚本时 ack=0 是预期的（宽限还没被消费）；重启后应为 ack=seq
+      —— 以下为背景读数（不单独判 PASS/FAIL，供人工判断）——
+      LastBootHealthy   = 0   （1 = 上次登录时已确认健康）
+      BootReachedUser   = 0   （一次性票据，驱动下次启动消费）
+      BootSeq           = 15   （每次驱动加载 +1；与上次比 +1 说明本次确实重新加载过）
+      LastCleanShutdown = 0   （1 = 上次关机干净）
+      FilterArmed       = 1   （登录脚本会清零，1 只在"已武装未确认"的窗口内出现）
+[PASS] B-4 驱动服务在运行 | 判据=Status = Running | 实测=Running | 证据来源=Get-Service RAMBlockCache
+      上一次会话结束方式 : 2026-11-22 01:02:29  41(非正常断电/复位)
+      ⇒ 解释：这些记录说的是**上一次**会话怎么结束的；本次启动崩没崩，要看"机器是否还活着 + 本次日志"
+      交叉验证：LastCleanShutdown=0（1=上次关机干净；0 与上面的 41 记录互相印证）
+
+==============================================================================
+第 2 节  数据安全红线（任一不符 ⇒ 总体 FAIL，先别做任何验收）
+==============================================================================
+[PASS] R-1 Features\Flags 必须为 0 | 判据=Parameters\Features\Flags = 0（键缺失时驱动按缺省 0 处理） | 实测=Features 子键整键缺失 ⇒ 驱动 Rb2GetDW 取缺省 0 | 证据来源=HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache\Parameters\Features
+      ⚠ 严格说这是"键不存在"而不是"显式写了 0"：两者在驱动侧等价，但请在报告里如实这么写
+[PASS] R-2 WriteBack 必须为 0（直写） | 判据=Parameters\WriteBack = 0 | 实测=0 | 证据来源=HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache\Parameters\WriteBack
+[PASS] R-3 CachePagingIo 必须为 0 | 判据=Parameters\CachePagingIo = 0 | 实测=0 | 证据来源=HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache\Parameters\CachePagingIo
+[PASS] R-4 BlockSize 必须 4096，永不为 131072 | 判据=BlockSize = 4096 且 != 131072 | 实测=BlockSize=4096 | 证据来源=HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache\Parameters\BlockSize
+
+==============================================================================
+第 3 节  用户态读数（CLI 只读子命令；拿不到就如实记录）
+==============================================================================
+      ramboostctl : C:\Users\陈\Desktop\RAMBlockCache-V10.4.3-build19-源码包\src\ctl\ramboostctl.exe
+      rbfeatctl   : C:\Users\陈\Desktop\RAMBlockCache-V10.4.3-build19-源码包\src\ctl\rbfeatctl.exe
+      ramboostctl status 退出码 = 1
+      rbfeatctl stats 退出码 = 3
+      —— ramboostctl status 失败原文（多半是"需要管理员"，不是驱动坏了）——
+        [错误] 权限不足：控制设备仅允许管理员访问，请以【管理员身份】运行本程序（Win32=0x00000005 NTSTATUS=0x00000000）
+      —— rbfeatctl stats 失败原文 ——
+        open device failed (use -d to pass the control device path)
+[NO-CHANNEL] B-6 上次退出不是异常退出 | 判据=ramboostctl status 不出现[安全模式] | 实测=CLI 不可用/取不到输出 | 证据来源=ramboostctl status
+[NO-CHANNEL] R-1b 驱动内存里的特性位为 0 | 判据=stats 输出 flags = 0 | 实测=取不到 STATS2（CLI 缺 stats 或驱动未运行） | 证据来源=rbfeatctl stats
+
+==============================================================================
+第 4 节  305 观测矩阵逐项（八项）
+==============================================================================
+[NO-CHANNEL] P0-1 读快路径几何 off-by-one | 判据=无可用判据：在机方向 B 无出口（STATS2.Hits 被 worker 路径的 RbFeatOnHit 掩盖） | 实测=不可测：需在非系统卷上做 4KB→5KB 两段读并逐字节比对；本脚本不制造 IO | 证据来源=305 §1；rbio_worker.c:493
+[NO-CHANNEL] P0-5 关停窗口 TOCTOU（s_Stop 不复验） | 判据=无可用判据：FlushJobs 无用户态出口；Rb2Count(6,1) 已删除（槽 16 越界/槽 6 与 13 未在 Rb2StatsFill 映射）；且路径被 WBCOAL 红线封死 | 实测=不可测（本脚本不启停驱动、不拆卷，也不改 WBCOAL） | 证据来源=305 §2、§12.3；rbwback.c:82-85 注释
+[NO-CHANNEL] P0-6 热区预热裸引用原语 | 判据=无可用判据：本项只有"回归向"判据（attach/detach 耗时差），不能证明引用协议正确 | 实测=不可测：HOT 位未开（Flags=0）⇒ RbHotPrewarm 在入口即返回，路径根本不会被执行 | 证据来源=305 §3；rbhot.c:84
+[NO-CHANNEL] P1-1 温度护栏读出恒 0℃ | 判据=无可用判据：需 THERMAL=0x40 + 盘温>31℃ + 持续读≥180s；本脚本不改标志位、不制造负载 | 实测=不可测：THERMAL 位未开（Flags=0）⇒ 不采样、日志里不会有 thermal: 行 | 证据来源=305 §4、§12.2.1；rbthermal.c:177/186
+[NO-CHANNEL] P1-2 回写热路径每作业两次注册表 | 判据=无可用判据：没有"每作业注册表调用数"的计数器；Procmon/ETW 能否采到内核态 Zw* 未核验 | 实测=不可测（代戳缓存已落码，但"调用次数"没有出口） | 证据来源=305 §5、§12.2
+[NO-CHANNEL] P1-3 PID 复用投毒（s_ExPid 单键） | 判据=无可用判据：缓存键(含 CreateTime)是文件内静态数据，无任何对外投影；PID 复用时机不可控 | 实测=不可测（双键 (Pid,CreateTime) 已落码，但运行时无观测面） | 证据来源=305 §6、§12.2
+[PASS] P1-8 core 层无裸 Interlocked（剔除注释） | 判据=src/core/*.c 中剔除注释后，含 Interlocked 的代码行为 0 | 实测=0 行 | 证据来源=Grep src/core/*.c（跳过注释行与行尾注释）
+      提示：本判据是**源码静态**判据；它证明的是"落码后的源码已迁移"，不证明已部署的 .sys 里的机器码。
+            要与 IMG-1（sha256 钉死）合并阅读，两者一起才能说明"部署的确实是这份源码的产物"。
+[PASS] P2-6 rblog 锁临界区内无变长拷贝 | 判据=KeAcquireSpinLock 与 KeReleaseSpinLock 之间不出现 RtlStringCchCopyW | 实测=0 处 | 证据来源=Grep src/driver/rblog.c（按锁区间扫描）
+[NO-CHANNEL] P2-6t P2-6 的时序面（锁持有时间） | 判据=无可用判据：没有 spinlock 计时计数器；零售内核能否用 WPR/ETW 采到第三方驱动自旋锁持有时长未核验 | 实测=不可测（A 段静态判据成立 ≠ 锁持有时间可测） | 证据来源=305 §8、§9.2 第 7 条
+
+==============================================================================
+第 5 节  环境旁注（影响"能不能宣称性能"）
+==============================================================================
+      VerifyDriverLevel = 1182139 ; VerifyDrivers = RAMBlockCache.sys
+      ⇒ 只要这一层开着，任何吞吐/延迟数字都**不得**作为性能结论（只能同机相对比较，并标注验证器开销）
+
+==============================================================================
+第 6 节  总体结论
+==============================================================================
+合计：PASS=12  FAIL=1  NO-CHANNEL=9  （共 22 条）
+—— 失败项 ——
+  · B-3 部署宽限已被驱动一次性消费：DeploySeq=62 DeployAck=0 ⇒ 本次启动**没有走到** RbBootFailLoad 的宽限分支（不是通过）
+—— 无通道项（不构成证据，也不构成通过）——
+  · B-6 上次退出不是异常退出
+  · R-1b 驱动内存里的特性位为 0
+  · P0-1 读快路径几何 off-by-one
+  · P0-5 关停窗口 TOCTOU（s_Stop 不复验）
+  · P0-6 热区预热裸引用原语
+  · P1-1 温度护栏读出恒 0℃
+  · P1-2 回写热路径每作业两次注册表
+  · P1-3 PID 复用投毒（s_ExPid 单键）
+  · P2-6t P2-6 的时序面（锁持有时间）
+
+OVERALL: FAIL
+
+口径提醒（R7）：本报告里的 PASS 只覆盖"有读数的判据"；八项中凡标 NO-CHANNEL 的，
+本次启动**没有**为它提供任何证据 —— 不得据此宣称该项"已验证"。

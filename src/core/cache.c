@@ -384,7 +384,7 @@ void rb_stream_destroy(rb_stream *s)
      * 不会再有新引用进入；内存与其锁/workspace 保留不释放。 */
     {
         unsigned long spin = 0;
-        while(InterlockedCompareExchange(&s->io_users,0,0)!=0){
+        while(RB_ALOAD32(&s->io_users)!=0){
             if(++spin > 60000UL){      /* 内核侧 RB_YIELD=1ms 步进 ≈ 60s 上界 */
                 ev("ABN",(rb_u64)s->file_id,(rb_u64)RB_ALOAD32(&s->io_users));
                 RB_FLUSH_STAT_INC(abandon);   /* 计数：发生一次放弃销毁（可观测） */
@@ -579,13 +579,13 @@ int rb_engine_snapshot_streams(rb_engine *eng, rb_stream **out, int cap, int onl
     RB_M_LOCK(&eng->streams_lock);
     for(s=eng->streams; s && n<cap; s=s->next){
         if(only_dirty && RB_ALOAD64(&s->dirty_bytes)==0)continue;
-        out[n]=s; InterlockedIncrement(&s->io_users); n++;
+        out[n]=s; RB_AADD32(&s->io_users, 1); n++;
     }
     RB_M_UNLOCK(&eng->streams_lock);
     return n;
 }
 void rb_stream_release_io(rb_stream *s)
-{ if(s)InterlockedDecrement(&s->io_users); }
+{ if(s)RB_AADD32(&s->io_users, -1); }
 /* Called after an externally-driven (zone-parallel) flush completes:
  * clear the need-flush flag only if no dirty data remains. */
 /* [101] 流身份访问器（file_id = 建流时传入的 ext 指针）。 */

@@ -215,9 +215,9 @@ expand_done:
         size_t nsl=0; rb_u64 seg_base; size_t seg_len;
         /* [FIX WS-RACE-2] 在途标记先于 stage：失效路径按 wb_active 排空，
          * 确保"清脏位"不与握着旧 stage 数据的回写交错（QA BLOCKER-1）。 */
-        InterlockedIncrement((volatile LONG*)&s->wb_active);
+        RB_AADD32(&s->wb_active, 1);
         if(!stage_run(s,&ws->runs[i],ws,0,&nsl)){
-            InterlockedDecrement((volatile LONG*)&s->wb_active); i++; continue; }
+            RB_AADD32(&s->wb_active, -1); i++; continue; }
         seg_base=ws->runs[i].off;
         seg_len=(size_t)ws->runs[i].nsubs<<eng->sub_shift;
         j=i+1;
@@ -248,7 +248,7 @@ expand_done:
                 wb_rc = eng->cfg.writeback(eng->cfg.user_ctx,s->file_id,
                                            seg_base,ws->stage,seg_len);
             if(!teardown && revalidated && wb_rc!=0)
-                InterlockedIncrement((volatile LONG*)&s->flush_fail_seq);
+                RB_AADD32(&s->flush_fail_seq, 1);
             ok = teardown ? 1 : (revalidated && wb_rc==0);
             if(ok){
                 rb_u32 st[RB_NSTRIPES]; int nst=0, si; size_t q; size_t cleared_seg=0;
@@ -297,7 +297,7 @@ expand_done:
                 }
             }
         }
-        InterlockedDecrement((volatile LONG*)&s->wb_active);   /* [FIX WS-RACE-2] 在途标记解除 */
+        RB_AADD32(&s->wb_active, -1);   /* [FIX WS-RACE-2] 在途标记解除 */
         i=j;
     }
     return written;
@@ -342,7 +342,7 @@ static int stage_revalidate(rb_stream *s, rb_flushws *ws, size_t nsl)
 void wb_drain(rb_stream *s)
 {
     unsigned long spin=0;
-    while(InterlockedCompareExchange((volatile LONG*)&s->wb_active,0,0)!=0){
+    while(RB_ALOAD32(&s->wb_active)!=0){
         if(++spin > 60000UL) return;   /* 与 destroy 的 io_users 同款 60s 上界：绝不无限挂死 */
 #ifdef RB_KERNEL_BUILD
         { LARGE_INTEGER d; d.QuadPart = -10000LL; KeDelayExecutionThread(KernelMode, FALSE, &d); }
@@ -369,15 +369,15 @@ void wb_drain(rb_stream *s)
 static BOOLEAN flush_acquire(rb_stream *s)
 {
     unsigned long spin = 0;
-    while (InterlockedCompareExchange((volatile LONG *)&s->flush_active, 1, 0) != 0) {
+    while (!RB_FL_TRY(s)) {                                 /* [FIX B2-P1-8e] 复用既有三分支抽象，勿换 RB_FL_FORCE（无上界） */
         if (++spin > RB_FLUSH_ACQUIRE_SPINS) return FALSE;   /* 别的 flusher 在跑：本次跳过 */
         RB_BACKOFF(spin);   /* [OPT-BACKOFF] 先让出时间片，长等待才睡 */
     }
     /* 已持所有权；再等 zoned flusher 退出（同样有界） */
     spin = 0;
-    while ((volatile long)s->zflush_cnt != 0) {
+    while ((volatile LONG)s->zflush_cnt != 0) {
         if (++spin > RB_FLUSH_ACQUIRE_SPINS) {
-            InterlockedExchange((volatile LONG *)&s->flush_active, 0);
+            RB_ASTORE32(&s->flush_active, 0);
             return FALSE;    /* zoned flusher 迟迟不退：归还所有权并跳过 */
         }
         RB_BACKOFF(spin);   /* [OPT-BACKOFF] */
@@ -397,9 +397,9 @@ size_t flush_stream(rb_stream *s, int force)
         /* [FIX DEADLOCK-1] 有界获取：拿不到/等不到就跳过（脏留待下轮） */
         if(!flush_acquire(s)) return 0;
     }else{
-        if(InterlockedCompareExchange((volatile LONG*)&s->flush_active,1,0)!=0)return 0;
+        if(!RB_FL_TRY(s))return 0;                          /* [FIX B2-P1-8e] */
         if((rb_u64)RB_ALOAD64(&s->dirty_bytes)<per_low){
-            InterlockedExchange((volatile LONG*)&s->flush_active,0);
+            RB_ASTORE32(&s->flush_active, 0);
             return 0;
         }
         /* FIX: non-force serial flush must ALSO exclude in-flight zoned flushes.
@@ -414,9 +414,9 @@ size_t flush_stream(rb_stream *s, int force)
          * [FIX DEADLOCK-1] 同样有界：zoned flusher 长时间不退（慢盘盘 I/O）
          * 时归还所有权并跳过本轮，绝不无限自旋拖死调用线程。 */
         { unsigned long zs = 0;
-          while ((volatile long)s->zflush_cnt != 0) {
+          while ((volatile LONG)s->zflush_cnt != 0) {
               if (++zs > RB_FLUSH_ACQUIRE_SPINS) {
-                  InterlockedExchange((volatile LONG *)&s->flush_active, 0);
+                  RB_ASTORE32(&s->flush_active, 0);
                   return 0;    /* 让位：脏留待下一轮 */
               }
               RB_BACKOFF(zs);   /* [OPT-BACKOFF] */
@@ -434,7 +434,7 @@ size_t flush_stream(rb_stream *s, int force)
             if(!force && (rb_u64)RB_ALOAD64(&s->dirty_bytes)<=per_low)break;
         }
     }
-    InterlockedExchange((volatile LONG*)&s->flush_active,0);
+    RB_ASTORE32(&s->flush_active,0);
     /* The running mark/clean counters are exact under the per-stripe WLOCKs
      * (verified: fixed-seed 1..200 + ASan). No concurrent reconciliation here:
      * a stripe-by-stripe bitmap walk is racy in both directions and corrupts
@@ -443,7 +443,7 @@ size_t flush_stream(rb_stream *s, int force)
     if(RB_ALOAD64(&eng->total_dirty)==0)RB_ASTORE32(&eng->need_flush,0);
     /* [FIX A2-FLUSH] 只有真正持有 flush_active 并跑完 flush_pass 才计数。
      * flush_acquire 失败时走的是上面的 `return 0`，不会到达这里。 */
-    InterlockedIncrement((volatile LONG*)&s->flush_exec_seq);
+    RB_AADD32(&s->flush_exec_seq, 1);
     return total;
 }
 size_t rb_stream_flush(rb_stream *s, int force)
@@ -453,24 +453,22 @@ size_t rb_stream_flush(rb_stream *s, int force)
  * 必须如实报错；并发写线程在扫描期间产生的新脏不递增该序号，故不会再
  * 把「有并发写」误判成「刷脏失败」（125 号 8/16 线程 100% err=1117）。 */
 int rb_stream_flush_fail_seq(rb_stream *s)
-{ return s ? (int)InterlockedCompareExchange(
-                 (volatile LONG*)&s->flush_fail_seq,0,0) : 0; }
+{ return s ? (int)RB_ALOAD32(&s->flush_fail_seq) : 0; }
 int rb_stream_flush_exec_seq(rb_stream *s)
-{ return s ? (int)InterlockedCompareExchange(
-                 (volatile LONG*)&s->flush_exec_seq,0,0) : 0; }
+{ return s ? (int)RB_ALOAD32(&s->flush_exec_seq) : 0; }
 size_t rb_stream_flush_zoned(rb_stream *s, int zone_sel, int nzones, rb_flushws *ws)
 {
     size_t w;
     if(!s||!ws||nzones<=0||zone_sel<0||zone_sel>=nzones)return 0;
     if((rb_u64)RB_ALOAD64(&s->dirty_bytes)==0)return 0;
-    InterlockedIncrement((volatile LONG*)&s->zflush_cnt);
-    if((volatile long)s->flush_active){
-        InterlockedDecrement((volatile LONG*)&s->zflush_cnt);
+    RB_AADD32(&s->zflush_cnt, 1);
+    if((volatile LONG)s->flush_active){
+        RB_AADD32(&s->zflush_cnt, -1);
         return 0;
     }
     RB_FLUSH_STAT_INC(zflush);
     w=flush_pass(s,zone_sel,nzones,ws);
-    InterlockedDecrement((volatile LONG*)&s->zflush_cnt);
+    RB_AADD32(&s->zflush_cnt, -1);
     if(w && RB_ALOAD64(&s->eng->total_dirty)==0)
         RB_ASTORE32(&s->eng->need_flush,0);
     return w;
@@ -501,12 +499,12 @@ size_t rb_engine_flush(rb_engine *eng, int force)
     /* FIX[N1]: 两段锁之间流表可能缩短（REMOVE 摘表）—— 以实际填充数 n 为准，
      * 绝不按旧 cnt 解引用未填充槽位（原实现会对未初始化指针 flush_stream → 野指针）。 */
     for(s=eng->streams;s && n<cnt;s=s->next){
-        snap[n]=s; InterlockedIncrement(&s->io_users); n++;
+        snap[n]=s; RB_AADD32(&s->io_users, 1); n++;
     }
     RB_M_UNLOCK(&eng->streams_lock);
     for(i=0;i<n;i++){
         total+=flush_stream(snap[i],force);
-        InterlockedDecrement(&snap[i]->io_users);
+        RB_AADD32(&snap[i]->io_users, -1);
     }
     CORE_FREE(snap);
     return total;

@@ -29,10 +29,20 @@
 | **中** | M-3 | 第三类卷 `IsAttached && Stream==NULL` 不在任何重建扫描里 | 已确认两处都漏，未定是否记「不覆盖」 |
 | **中** | M-4 | `rbattach.c:1613` 注释里的行号会漂 | 未定稿 |
 | **中** | M-5 | P1 盘 QD 曲线未实测（1.63× 只是下限） | 未测，上界未知 |
+| **中** | M-6 | **`rbc-num` 全仓零定义，却被 17 处使用** | 实际渲染成正文比例字体；本轮 UI 重构中发现 |
+| **中** | M-7 | **`DriverFlags` 恒为 0**（`rbctl.c:749` `RtlZeroMemory` 后从未写入） | 不能当 `Features\Flags` 用；UI 须显式标「驱动未填充」 |
+| **中** | M-8 | **P0-1 回归用例登记成 `suite:"qa"` ⇒ 没有任何入口会编译或执行它** | 它是一个「已存在但从不运行」的用例；见 §3 M-8 |
+| **中** | M-9 | **`Hits` 计数器不能判 P0-1**：内联假 MISS 被 worker 救回后仍记一次 Hit | 「命中率上涨」在 P0-1 **未修**时同样成立；见 §3 M-9 |
 | **低** | L-1 | 宽限配额化（`DeployGraceLeft`） | 未立项，须等 0x7F 验收完成 |
 | **低** | L-2 | D-01 候选 D 落地（同切片 miss 并行） | 裁决已出，未落码，须过红队 |
 | **低** | L-3 | 编号重号（`237`/`238`/`276` 历史遗留） | 已登记，未清理 |
+| **低** | L-4 | **WPF `FeatureText.VolReasonText` 只到 10，缺 11/12** | 驱动已加「分页 IO」「元数据窗」，WPF 文案表过时 |
+| **低** | L-5 | **`ctl` 目标构建不可复现**：`154` 的 `/Brepro` 方案只应用到了 `driver` | 只污染洁净度，但会让「源码未变」失去判据 |
+| **低** | L-6 | **无 `.gitattributes` 且 `core.autocrlf=true`** ⇒ 工作区纯 LF 不会被持久化 | 下次 checkout 被物化成 CRLF；编码纪律靠自律而非机制 |
 | **信息** | I-1 | `HANDOVER-CURRENT.md §7-21` 描述的 `L2Letter`/`L2SizeGB` 现场不存在 | 记录与现场不符，待更正 |
+| **信息** | I-2 | **跨源 POST 防线已重写（原实现漏 8 个端点）** | 已落码 + 真实 HTTP 验证 14/14；**行为有变化，见条内** |
+| **信息** | I-3 | **`WBCOAL` 假防线：注释称已封、代码实际放行** | **已闭环 2026-11-22**：移出白名单 + HTTP 403，5 例真实 HTTP 全中；CLI 侧未统一 |
+| **信息** | I-4 | **`rbdev.c:59-60` 注释描述了一个不存在的等待方**（`RemoveEvent` 全仓无 `KeWaitForSingleObject`） | 排空实际靠**轮询** `Refs`；注释会误导人以为有事件唤醒 |
 
 ---
 
@@ -311,6 +321,60 @@ rbrebuild.c:156   if (!e->Removed && !e->IsAttached && e->Stream && ...)   ← �
 
 ---
 
+### M-8 P0-1 回归用例登记成 `suite:"qa"`，没有任何入口会执行它
+
+**现状（可复核）**：`tests/core/test_readgeom_subalign.c` 在 `build/sources.manifest.json` 里是
+
+```json
+{ "name": "test_readgeom_subalign", "file": "tests/core/test_readgeom_subalign.c", "suite": "qa" }
+```
+
+而 `build/build.ps1:181` 唯一的用例筛选是 `Where-Object { $_.suite -eq 'regression' }`；`src/scripts/check_build_manifest.py:181` 对 `suite` 只做取值合法性校验（`in ("regression","qa","bench","diag","e2e")`）和文件存在性校验。
+
+⇒ 全仓**没有任何入口**会编译或运行它。它现在是一份**能编译的文档**，不是测试。手工跑过（Release / ASan / poison 三构型各 8 条 FAIL）是真的，但**手工跑不算回归**：下一次改动没人会记得跑它。
+
+**为什么没做**：它是「已知必红」的用例（P0-1 未修，`cache_read.c:129` 少一行）。放进 `regression` 会让 `build.ps1 -Target core` 每次都红，而**套件常红等于套件无效**——所有人都会学会忽略红色。放进 `qa` 保住了套件的绿色。
+
+**做之前必须先解决什么**：二选一，不能停在「放 qa 就算完」——
+
+- **(a) 做一个显式 canary 驱动**：一个脚本专门构建并运行它，判据是「**仍然红**」，同时对输出做内容断言（`leaked_bytes` 必须是 4095/65535，`got` 必须是 0x00(release)/0xA5(poison)）。P0-1 修好后此脚本**必须转红**，从而强制有人去翻转判据。这条路的成本是一个脚本 + 一条 expected-fail 语义。
+- **(b) 等 P0-1 落码后移入 `regression`**：最省事，但在此之前它一直是死的；且 P0-1 落码正好是本仓库当前被叫停的动作，会互相等待。
+
+**顺带记录（同批）**：该用例的输出标签原先把 ASan 构型标成 `build=release`（只按 `RB_POISON_NEW_CHUNKS` 二选一）。已改为三分支（`release` / `asan` / `poison`，MSVC 在 `/fsanitize=address` 下定义 `__SANITIZE_ADDRESS__`）。**三构型只给两个标签 ⇒ 派生出与事实不符的证据行**，比没有标签更坏。
+
+---
+
+### M-9 `Hits` 计数器**不能**用来判 P0-1：假 MISS 会被 worker 救回来，还照记一次 Hit
+
+**现状（可复核）**：读路径有两条。内联快路径在 `rbio.c:532`：
+
+```c
+allHit = rb_read_try_cache(ext->Stream, (rb_u64)sp->Parameters.Read.ByteOffset.QuadPart, tgt, len) != 0;
+```
+
+`allHit` 为真 → `:535-547` 直接 `IoCompleteRequest` 返回；为假 → 落到 `:554 workerpath:`，由 worker 重做这次读。而 worker 用的是**另一套 run-based 逻辑**（不受 `cache_read.c:129` 那个 off-by-one 影响），跑完在 `rbio_worker.c:493`：
+
+```c
+if (allHit) RbFeatOnHit(ext, (ULONG64)ctx->Offset.QuadPart, len);
+```
+
+⇒ **内联快路径假 MISS + worker 正常命中 = 记一次 Hit**。于是：
+
+| 事实 | `Hits` 走势 |
+|---|---|
+| P0-1 **未修**（内联每次都假 MISS） | **照样上涨**（worker 兜住） |
+| P0-1 已修（内联命中） | 上涨 |
+
+两者在 `Hits` 上**不可区分**。任何人拿「命中率涨了」说「P0-1 修好了」都是假阳性。
+
+**为什么没做**：计数器本身没坏——坏的是「用命中计数当 P0-1 判据」这个推论。这是一条**判据缺陷**，不是代码缺陷，所以它不随落码自动消失。
+
+**做之前必须先解决什么**：P0-1 的验收判据只能建立在**单次非对齐读的返回码 + 逐字节比对**上（`tests/core/test_readgeom_subalign.c` 的 V0-1/V0-3 就是这个形状，但该用例见 M-8 并不会自动运行）。若确实想用计数，必须先**把 `Hits` 拆成 inline-hit / worker-hit 两槽**——那是 `RB_STATS` 的协议面改动，属独立立项。
+
+**同型提醒**：这条与 P1-1 的「看 `c` 是否为 0」、P0-5 的「看 `FlushJobs` 归零」是同一类错误——**判据写出来了，但那个量根本不可观测，或观测到的量与结论无因果关系**。本清单里凡出现「验收判据」四个字，都应当先问一句：这个量在用户态读得到吗？它变化的原因唯一吗？
+
+---
+
 ## 4. 低优先级
 
 ### L-1 宽限配额化（`DeployGraceLeft`）
@@ -343,6 +407,42 @@ rbrebuild.c:156   if (!e->Removed && !e->IsAttached && e->Stream && ...)   ← �
 
 ---
 
+### L-5 `ctl` 目标的构建不可复现：`154` 的可复现方案只应用到了 `driver`
+
+**现状**：`src/ctl/ramboostctl.c` 本轮**零改动**，但每次 `build.ps1 -Target ctl` 之后 `git status` 都会出现 ` M src/ctl/ramboostctl.exe`。`git diff --numstat` 对它是 `-  -`（纯二进制差异）。
+
+**根因不需要重新调查**：`deliverables/154-build-reproducibility-2026-11-11.md` 已经把这一类问题逐字节定位过——变化的是 PE 元数据（`IMAGE_FILE_HEADER.TimeDateStamp` 4 B + 复制到各 `IMAGE_DEBUG_DIRECTORY` 条目的副本 + 派生的 `CheckSum` + `RSDS.Age`），根因是 link 在写盘时刻取墙钟时间。该文档的 §3 给了方案，§6 记录了**落地验证**：
+
+- `build/sources.manifest.json` → `targets.driver.compile.flags` 含 `/Brepro`
+- 同文件 → `targets.driver.link.flags` 含 `/Brepro`
+- `build/build.ps1` 链接前删 `*.pdb`
+- 实测同源码连续两次构建 sha256 完全相同（`048478c2…`，185,344 B）
+
+**但 `targets.ctl` 没有跟上**：`targets.ctl.compile.flags` = `["/nologo","/utf-8","/O2","/W3"]`，**没有 `/Brepro`**；`targets.ctl` 也没有独立的 `link` 段（cl 一步编译+链接）。⇒ 驱动可复现了，ctl 没有。
+
+**为什么没做**：不影响功能，只污染工作区洁净度。但危害是具体的：**「源码未变但文件变了」会让「哪些改动是真的」失去判据**。本轮就出现过一次要人工判断 `ramboostctl.exe` 的 `M` 到底是修复还是噪声——这类判断每做一次就有一次判错的机会。
+
+**做之前必须先解决什么**：两条，缺一不可。
+
+1. **`/Brepro` 加在 `compile.flags` 上能否生效，必须实测而不是推断。** 154 §6 是**同时**给 compile 和 link 加了 `/Brepro`，所以那份证据**不能**证明「只加在 cl 侧也会传给 link」。ctl 没有独立 link 段，改法只能在 cl 侧下手 ⇒ 必须先连续构建两次比对 sha256，确认真的传到 link。若无效，则要给 ctl 引入独立 link 步骤，属更大的构建改动。
+2. **154 的「只加 `/Brepro` 不删 PDB 无效」对 ctl 是否适用**：ctl 的 flags 里没有 `/Zi`/`/DEBUG`，理论上没有 PDB Age 那一层自我污染，但这个推断同样要实测确认，不能照搬驱动的结论。
+
+另需确认一点：改 `ctl` 产物哈希后，是否存在任何以 ctl exe 哈希为基线的检查（154 §6 的 pin 只覆盖 driver）。**若没有，这项改动是安全的；若有，基线要同步更新。**
+
+---
+
+### L-6 没有 `.gitattributes`，而 `core.autocrlf=true` ⇒ 工作区的 LF 不被持久化
+
+**现状**：`git config --get core.autocrlf` 返回 `true`；仓库根目录**不存在 `.gitattributes`**。本轮多个交付物在磁盘上是纯 LF（实测 `\r` 计数为 0），符合仓库的文本编码纪律，但这只是**当下工作区的状态**，不是机制保证——**下次 `git checkout` 会把它们物化成 CRLF**。
+
+仓库的文本约定（`.ps1` BOM+CRLF、`.py`/`.md` 无 BOM+LF 等）目前**完全靠人和工具自律**，git 侧没有任何声明。
+
+**为什么没做**：加 `.gitattributes` 会改变**全仓每个文件下一次 checkout 的行为**，属跨切面改动。本轮已被限定为「只改文档 / 只在用户空间」，不能顺手动它。
+
+**做之前必须先解决什么**：需要先确认三件互相牵连的事——①仓库现有文件的**磁盘真实换行分布**是否与约定一致（若已有大量文件不符合约定，加了 `eol=` 会让它们在下次 checkout 时集体变动，制造一次巨大的假 diff）；②`core.autocrlf=true` 与 `.gitattributes` 同时存在时**谁优先**（`.gitattributes` 优先，但要有实证而不是推断）；③加进去之后现有 `check_*` 系列脚本是否有按字节校验换行的断言会被触发。**这三件都验完才能加，否则会用一个「卫生改动」换来一次全仓假变更。**
+
+---
+
 ## 5. 信息项（不是待办，是记录与现场不符）
 
 ### I-1 `HANDOVER-CURRENT.md §7-21` 的 `L2Letter` / `L2SizeGB` 现场不存在
@@ -363,6 +463,107 @@ HANDOVER-CURRENT.md §7 第 21 条：
 **为什么没改**：`HANDOVER-CURRENT.md` 是 235,607 B 的活文档，`§7` 顶部已有醒目警告（「本表含大量历史留痕，当前权威状态以文首/§0/§2 为准」）。本轮只把它登记在这里，不动大文件。
 
 **建议处理**：在 `§7-21` 加一行「`L2Letter`/`L2SizeGB` 已不存在（2026-11-21 复查）」，而不是删掉整条。
+
+---
+
+### I-2 跨源 POST 防线已重写（原实现漏 8 个端点，非文档所称的 5 个）
+
+**这是本清单里唯一一条「已落码且有真实 HTTP 验证」的条目，登记原因是它改变了行为边界，不是因为它待办。**
+
+**原实现（`server/index.ts` 的历史形态，已被替换）**
+
+```ts
+app.get('/health', ...)          // :263
+app.get('/rb/bootcfg', ...)      // :289
+app.post('/rb/bootcfg', ...)     // :306   ← 裸奔
+app.get('/rb/logs', ...)         // :327
+app.get('/rb/logs/:name', ...)   // :331
+app.post('/rb/logs/open', ...)   // :349   ← 裸奔
+app.get('/rb/health', ...)       // :362
+app.get('/rb/rbfeat', ...)       // :398
+app.post('/rb/l2', ...)          // :413   ← 裸奔
+app.post('/rb/excl', ...)        // :441   ← 裸奔
+app.post('/rb/rbfeat', ...)      // :460   ← 裸奔
+app.use('/rpc', <Origin 检查>)   // :541   ← 注册在 5 个 POST 之后，对它们零作用
+app.post('/rpc', rpcHandler)     // :551
+app.post('/rb/rpc', rpcHandler)  // :552   ← 前缀不是 /rpc，不被覆盖；亦裸奔
+```
+
+三个**互相独立**的缺陷，逐个实测复现：
+
+| # | 缺陷 | 实测 |
+|---|---|---|
+| 1 | **注册位置错**。Hono 的 `app.use` 只作用于「注册在它之后」的路由 | 5 个 POST 带 `Origin: http://evil.com` 全部返回业务码，未被 403 |
+| 2 | **前缀不覆盖**。`app.use('/rpc')` 只匹配 `/rpc` 及子路径 | `POST /rb/rpc` + `Origin: evil.com` → **200**（应 403） |
+| 3 | **端口写死 5199**。`RBC_BRIDGE_PORT` 可覆盖 | 见下「行为变化」第 3 条 |
+
+**注**：外部审计文档说的是「5 个 POST 无保护」，实际是 **8 个**（多出 `/rpc`、`/rb/rpc` 三个端点，其中 `/rpc` 因注册顺序也失效）。**这是文档对现场的又一次低估，与 H-4 同型。**
+
+**现实现**：全局 `app.use('*', ...)` 注册在**所有路由之前**，只对 `POST/PUT/PATCH/DELETE` 且**带 Origin** 的请求校验；`GET/HEAD/OPTIONS` 与无 Origin（curl/CLI）一律放行。
+
+**验证方式与结果（真实进程，非单测 mock）**
+
+```
+启动：RBC_BRIDGE_PORT=5299 node --experimental-strip-types bridge/server/index.ts
+探活：GET /health -> 200
+用例：curl 真实 HTTP 请求，判据 = 「是否被 CSRF 拦成 403」
+      恶意 Origin 8 例（5 POST + /rpc + /rb/rpc + Origin:null） -> 全部 403 ✓
+      合法本机 Origin 4 例（5299 / 5178×2 / 无 Origin）        -> 全部不拦 ✓
+      GET /health 带 evil Origin                              -> 200 ✓
+      旧端口 5199 打到 5299 实例                                -> 403 ✓（证明端口非写死）
+PASS=14 FAIL=0
+```
+
+**⚠ 行为变化（升级须知，共 3 条）**
+
+1. **`Origin` 非本机 / 非白名单端口的写请求现在一律 403**。原实现对 `/rb/*` 的 5 个 POST **完全不校验**，所以有些依赖「跨源直调」的脚本可能会开始失败。合法路径：同源浏览器、无 Origin 的 curl/CLI、本机 dev 端口。
+2. **白名单端口 = `[PORT, 5178]`**。`5178` 是 `vite.config.ts` 的 `server.port`，因为 dev 下 `changeOrigin: false` 会原样透传浏览器 Origin。**若将来改 vite 端口，必须同步改这里**——否则 dev 模式全部 403，且症状是「页面全都点不动」，很难第一时间想到是 CSRF 中间件。
+3. **端口不再写死 5199**。`RBC_BRIDGE_PORT` 改成别的值时（如隔离测试机），原实现会把**该实例自身的合法请求**也拒掉；现实现按运行时 `PORT` 比对。
+
+**仍未处理（与本条相邻，不要混为一谈）**
+
+- ~~**`WBCOAL` 仍在 `/rb/rbfeat` 的白名单里**~~ → **已闭环（2026-11-22）**，见下方「WBCOAL 红线闭环」。用户拍板：从白名单移出、HTTP 直接 403。
+- `rbfeatctl` 的 CLI 侧只在「L2 也开」时才拦 WBCOAL（`rbfeatctl.c` 双向 `[blocked]`），单独开 WBCOAL 是放行的。**仍未处理**——UI 侧已封，CLI 侧仍是独立第二道口子，需单独决策。
+
+**WBCOAL 红线闭环（2026-11-22）**
+
+原状：`server/index.ts:521` 白名单含 `'WBCOAL'`，而紧邻 `:519` 注释写「WBCOAL=红线封禁（CLI 已拦，此处再封）」。**注释声称封了、代码实际放行**，属假防线——比没有防线更危险，因为下一个维护者会信注释。
+
+改法（两道闸分开，不共用状态码）：
+
+| 输入 | 现行为 | 理由 |
+|---|---|---|
+| `WBCOAL`（开） | **403** / `code:-4` | 红线，控制面不得经 Web 开启 |
+| `WBCOAL`（关） | **403** / `code:-4` | 关同样属控制面动作，一致拒绝 |
+| `wbcoal`（小写） | **403** / `code:-4` | `:517` 先 `toUpperCase()`，大小写绕过不可行 |
+| `MISTAKE`（拼写错） | **400** / `code:-2` | 与红线**分开**：混用 400 会让调用方当成笔误重试 |
+
+真实进程验证（非 mock）：`RBC_BRIDGE_PORT=5399 node bridge/server/index.ts`，curl 真实 HTTP，**5 例全中**（上表四行 + `PREFETCH` 合法名 200 不误拒）。三次拒绝各留一条 `level:40` warn 日志「WBCOAL toggle refused at bridge (red line)」。
+
+**注**：这是一个**行为变化**——原先能经 UI 开 WBCOAL 的通路现在彻底关闭。若有脚本依赖该通路，会开始收 403。
+
+---
+
+### I-4 `rbdev.c:59-60` 的注释描述了一个不存在的等待方
+
+**现状**：`rbdev.c:59-60` 的注释写「Refs 归零 = 最后一个持有者离开：置 `RemoveEvent` 唤醒等待拆除的一方」。
+
+全仓 grep `RemoveEvent` 只有四类命中：
+
+| 位置 | 用途 |
+|---|---|
+| `rb_common.h:129` | 字段声明 `KEVENT RemoveEvent` |
+| `rbattach.c:1483` | `KeInitializeEvent(&ext->RemoveEvent, NotificationEvent, FALSE)` |
+| `rbmsg.c:466` | 同上一行（第二条初始化路径） |
+| `rbdev.c:63` | `KeSetEvent(&ext->RemoveEvent, IO_NO_INCREMENT, FALSE)` |
+
+⇒ **只有初始化与置位，全仓没有任何 `KeWaitForSingleObject(&ext->RemoveEvent, …)`**。唯一的置位点是在**唤醒一个没有等待者的对象**。
+
+**实际排空机制**：`rbattach.c:807` 是**轮询** `Refs`，不是事件等待。
+
+**为什么这条重要**：它让「不唤醒 `RemoveEvent` ⇒ 排空收不到信号 ⇒ 超时转僵尸」这个推论**在当前版本里没有可观测后果**——没有等待者，就没有人会因为收不到信号而超时。任何以该推论为基础的验收判据都是空的。
+
+**处置**：不改代码。注释与代码不符属文档缺陷，**在落码时顺手改注释即可**；但**不得**据此宣称「该缺陷不存在」——正确的表述是「**未复现**：该路径在当前版本没有等待者，因此无法观测，亦无法排除将来引入等待者后重现」。
 
 ---
 

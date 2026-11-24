@@ -44,8 +44,11 @@ void RbLog(unsigned Level, unsigned Src, long Status, const WCHAR *Text)
      * ——高并发下（多核同时打日志，故障风暴时最明显）每个 CPU 都要排队等
      * 这把锁，锁持有时间被拷贝拉长数倍，表现为"日志一多整个 I/O 路径变慢"。
      * 现在先在锁外把文本拷进栈缓冲，锁内只做固定长度的内存搬运。 */
+    /* [FIX B2-P2-6] 锁外先整体清零：否则下面改成定长拷贝后，Text 短于
+     * 该环槽上一条记录时，尾部会残留上一条的字符（变长拷贝不暴露这个问题，
+     * 因为它会把 NUL 之后的字节也一并写成 NUL）。 */
+    RtlZeroMemory(local, sizeof(local));
     if (Text) RtlStringCchCopyW(local, RB_LOGQ_TEXT_MAX, Text);
-    else local[0] = 0;
     KeQuerySystemTimePrecise(&now);
     /* 持 g_LogLock 防任意 IRQL 并发写环缓冲：反例是无锁时两核同时取同一
      * g_LogHead 槽位，一条记录被另一条覆盖/文本撕裂（Ticks 与 Text 不同源）。 */
@@ -55,7 +58,13 @@ void RbLog(unsigned Level, unsigned Src, long Status, const WCHAR *Text)
     s->Seq = g_LogSeq;
     s->Ticks = (ULONG64)now.QuadPart;
     s->Level = Level; s->Src = Src; s->Status = Status; s->Reserved = 0;
-    RtlStringCchCopyW(s->Text, RB_LOGQ_TEXT_MAX, local);   /* [OPT-LOGLOCK] 锁内定长搬运 */
+    /* [FIX B2-P2-6] 锁内真正定长搬运：RtlCopyMemory 展开为 memcpy，
+     * 长度在编译期已知（sizeof(local) = 96 wchar = 192 B），不扫描、不分支。
+     * 原实现用 RtlStringCchCopyW 是「遇 NUL 停」的变长扫描，与上方 [OPT-LOGLOCK]
+     * 承诺（「锁内只做固定长度的内存搬运」）不符。
+     * 等长性：s->Text 与 local 都是 WCHAR[RB_LOGQ_TEXT_MAX] = 192 B。
+     * IRQL：两侧都是非分页内存（g_Log 为静态、local 为栈），memcpy 任意 IRQL 安全。 */
+    RtlCopyMemory(s->Text, local, sizeof(local));
     g_LogHead++;
     KeReleaseSpinLock(&g_LogLock, irql);
 }
@@ -113,7 +122,16 @@ ULONG RbLogSnapshot(RB_LOG_LIST *out)
         src = &g_Log[idx]; dst = &out->Items[n];
         dst->Ticks = src->Ticks; dst->Level = src->Level;
         dst->Src = src->Src; dst->Status = src->Status;
-        RtlStringCchCopyW(dst->Text, RB_LOG_TEXT_MAX, src->Text);
+        /* [FIX B2-P2-6b] 锁内定长搬运 + 强制终止：原 :116 用 RtlStringCchCopyW 是
+         * 「遇 NUL 停」的变长扫描，且本循环在一个 g_LogLock 临界区内最多执行 64 次
+         * （RB_LOG_MAX），⇒ 单次锁持有的最坏变长扫描次数是 RbLog 写侧单次搬运的 64 倍。
+         * 前提前置：环内 src->Text 恒为「96 wchar 全定义 + 内含 NUL」—— 由 RbLog 中
+         * 锁外的 RtlZeroMemory(local, sizeof(local)) 与锁内的整 192 B 搬运共同保证
+         * （⇒ 本行依赖 P2-6 先落，顺序不可颠倒）。
+         * 语义保持：dst->Text 仍只输出前 RB_LOG_TEXT_MAX-1 个字符 + NUL
+         * （对外「截断语义不变」的既有承诺，见 :110-112 注释）。 */
+        RtlCopyMemory(dst->Text, src->Text, sizeof(dst->Text));   /* = 48 wchar = 96 B，定长 */
+        dst->Text[RB_LOG_TEXT_MAX - 1] = 0;
         n++;
     }
     out->Count = n;

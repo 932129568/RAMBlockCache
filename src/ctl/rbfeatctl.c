@@ -154,6 +154,24 @@ static DWORD FeatDW(const char *name, DWORD def)
     return v;
 }
 
+/* [P0-3 2026-11-20] R4 红线在"开启 L2"一侧的统一闸门。返回 1 = 已拒绝（调用方 return 4）。
+ *
+ * 为什么需要它：`l2 enable <X:> <GB>` 与兼容形式 `l2 <X:> <GB>` 都是**直接**
+ * FlagsReg(4, 0) 置位，压根不经过 main 里 `flags on L2` 那段互斥检查 ——
+ * 也就是说旧实现里"双向互斥"只在 flags 子命令上成立，l2 子命令是两个后门。
+ * 控制面只要有一个入口能同时点亮 L2 与 WBCOAL，红线就不存在。
+ * 两处调用点共用本函数，保证判据只有一份（消息文本同时是 check_ts_proto_sync
+ * 的 R5 锚点，改动前先看那条门禁）。 */
+static int wbcoal_blocks_l2(void)
+{
+    if (FeatDW("Flags", 0) & 8) {
+        fprintf(stderr, "[blocked] WBCOAL is ON: L2 and WBCOAL must not both be 1 (red line).\n");
+        fprintf(stderr, "           Turn WBCOAL off first: flags off WBCOAL.\n");
+        return 1;
+    }
+    return 0;
+}
+
 /* 写 Features\<Name>（DWORD） */
 static void FeatSetDW(const char *name, DWORD v)
 {
@@ -247,16 +265,23 @@ int main(int argc, char **argv)
                     !strcmp(argv[3], "THERMAL")  ? 64 : 0;   /* [FIX F8] 温度护栏 0x40 驱动实现完整，补映射 */
         if (!bit) { fprintf(stderr, "unknown feature\n"); return 2; }
         /* V10.3.1 -> 2026-10-15: L2 已接线（core evict_victim -> RbFeatOnEvict，
-         * RB_WIRED_L2_ON_EVICT=1），可启用；WBCOAL（bit 8）仍为 M2 预留未接线，保持拦截。 */
-        /* [101] WBCOAL 已接线（RB_WIRED_WBCOAL=1，默认仍 OFF=Flags bit8 未置位）。
-         * 红线保留：L2 与 WBCOAL 不可同为 1 —— 双向强制互斥。 */
+         * RB_WIRED_L2_ON_EVICT=1），可启用。 */
+        /* [101] WBCOAL 已接线（RB_WIRED_WBCOAL=1，默认仍 OFF=Flags bit8 未置位）。 */
+        /* [P0-3 2026-11-20] R4 红线：WBCOAL（bit 8）不得经**任何控制面**开启，无条件。
+         * 旧码把红线实现成了"仅当 L2 为 1 时才拦"（`bit==8 && (cur & 4)`）：
+         * 出厂 Flags=0 ⇒ L2 恒为 0 ⇒ 该条件永不成立 ⇒ `flags on WBCOAL` 直接成功。
+         * 互斥只是红线的**推论**，不是红线本身——WBCOAL 属 M2 预留链路，回写合并
+         * 语义未经审计，CLI / Web 桥接都不该成为它的入口（Web 侧已同步改为 403）。
+         * 保留 `flags off WBCOAL`：关闭方向是恢复动作，堵死会让"WBCOAL=1 时无法
+         * 再开 L2"变成死锁。带外开启只走注册表 + 人工复核。 */
+        if (!strcmp(argv[2], "on") && bit == 8) {
+            fprintf(stderr, "[blocked] WBCOAL red line (R4): never enabled via the control surface.\n");
+            fprintf(stderr, "          M2-reserved path, unaudited; out-of-band registry change only.\n");
+            fprintf(stderr, "          flags off WBCOAL remains allowed (recovery direction).\n");
+            return 4;
+        }
         if (!strcmp(argv[2], "on")) {
             ULONG cur = FeatDW("Flags", 0);
-            if (bit == 8 && (cur & 4)) {
-                fprintf(stderr, "[blocked] L2 is ON: L2 and WBCOAL must not both be 1 (red line).\n");
-                fprintf(stderr, "           Turn L2 off first: flags off L2 / l2 disable.\n");
-                return 4;
-            }
             if (bit == 4 && (cur & 8)) {
                 fprintf(stderr, "[blocked] WBCOAL is ON: L2 and WBCOAL must not both be 1 (red line).\n");
                 fprintf(stderr, "           Turn WBCOAL off first: flags off WBCOAL.\n");
@@ -319,6 +344,7 @@ int main(int argc, char **argv)
         HKEY k; DWORD gb = (DWORD)atoi(argv[4]);
         WCHAR L = (WCHAR)toupper((unsigned char)argv[3][0]);
         if (L < L'A' || L > L'Z') { fprintf(stderr, "[x] 盘符须为 A-Z\n"); return 2; }
+        if (wbcoal_blocks_l2()) return 4;   /* [P0-3] 红线：L2 与 WBCOAL 不可同为 1 */
         const char fk[] = "SYSTEM\\CurrentControlSet\\Services\\RAMBlockCache\\Features";
         if (gb < 1) gb = 1;
         if (gb > 128) gb = 128;
@@ -357,6 +383,7 @@ int main(int argc, char **argv)
         HKEY k; DWORD gb = (DWORD)atoi(argv[3]);
         WCHAR L = (WCHAR)toupper((unsigned char)argv[2][0]);
         if (L < L'A' || L > L'Z') { fprintf(stderr, "[x] 盘符须为 A-Z\n"); return 2; }
+        if (wbcoal_blocks_l2()) return 4;   /* [P0-3] 红线：L2 与 WBCOAL 不可同为 1 */
         const char fk[] = "SYSTEM\\CurrentControlSet\\Services\\RAMBlockCache\\Features";
         if (gb < 1) gb = 1;
         if (gb > 128) gb = 128;

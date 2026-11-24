@@ -100,7 +100,7 @@ typedef struct _RB_FLUSH_COUNTERS {
   }while(0)
 #else
   extern RB_FLUSH_COUNTERS g_flush_stat;   /* one slot == whole sum (cache.c) */
-  #define RB_FLUSH_STAT_INC(f) InterlockedIncrement64(&g_flush_stat.f)
+  #define RB_FLUSH_STAT_INC(f) (void)RB_AADD64((rb_u64 *)&g_flush_stat.f, 1)   /* [FIX B2-P1-8d] 宿主分支去 Windows 专属 */
 #endif
 
 /* ---- lock primitives (ERESOURCE in kernel / pthread in tests) ---- */
@@ -358,9 +358,9 @@ struct rb_stream {
      * driver 用它区分「跳过（别人正持有 flush_active）」与「执行了但并发写
      * 又产生新脏」：只有前者且仍有脏时才保守报错，后者必须判成功。 */
     volatile LONG flush_exec_seq;
-    volatile long flush_active;      /* serial-flush ownership (0/1) */
-    volatile long zflush_cnt;        /* active zoned flushers (excluded vs serial) */
-    volatile long reclaim_active;    /* reclaim serialization (0/1) */
+    volatile LONG flush_active;      /* serial-flush ownership (0/1) */
+    volatile LONG zflush_cnt;        /* active zoned flushers (excluded vs serial) */
+    volatile LONG reclaim_active;    /* reclaim serialization (0/1) */
     volatile LONG io_users;
     rb_u64 last_read_off;
     struct rb_stream *next, *prev;
@@ -369,7 +369,7 @@ struct rb_stream {
      * 热路径只多一次 volatile 读，零代价；发布顺序 store(0)→填充→store(n)
      * 保证读者看到的 n 与数组内容至多"新旧混搭"，不会越界（excl_n 单调收敛）。 */
     volatile rb_u32 excl_n;
-    volatile long  excl_busy;        /* set_exclude 串行化：并发 IOCTL 会撕裂数组 */
+    volatile LONG  excl_busy;        /* set_exclude 串行化：并发 IOCTL 会撕裂数组 */
     rb_extent excl[RB_EXCL_MAX];     /* sorted by start, non-overlapping */
     volatile rb_u64 excl_bytes;      /* 因排除绕过的写字节（本流） */
     volatile rb_u64 excl_ops;        /* 因排除绕过的写次数（本流） */

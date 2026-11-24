@@ -685,6 +685,11 @@
         ]
       },
       {
+        "name": "test_readgeom_subalign",
+        "file": "tests/core/test_readgeom_subalign.c",
+        "suite": "regression"
+      },
+      {
         "name": "bench_5g",
         "file": "tests/core/bench_5g.c",
         "suite": "bench"

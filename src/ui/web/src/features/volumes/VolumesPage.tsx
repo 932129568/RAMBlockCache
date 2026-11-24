@@ -1,58 +1,108 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useNavigate } from 'react-router';
 import { RB_WRITEMODE, type RbWriteMode } from '@protocol/constants';
-import type { RbVolumeInfo, RbVolumeList } from '@protocol/types';
+import type { RbConfig, RbStats, RbVolumeInfo, RbVolumeList } from '@protocol/types';
 import { useDriverStore } from '@state/driver-store';
 import { confirmDialog } from '@state/confirm-store';
 import { toast } from '@state/toast-store';
-import { Badge, Button, EmptyState, Hint, Icons, PageHeader, SkeletonCard } from '@components/ui';
+import { Badge, Button, EmptyState, Icons, PageHeader, SkeletonCard } from '@components/ui';
 import { attachDataVolumesWithL1Profile, selectAttachableDataVolumes } from '@bridge/volume-attach-service';
-
-const WRITEMODE_TEXT: Record<number, string> = {
-  [RB_WRITEMODE.THROUGH]: '直写',
-  [RB_WRITEMODE.BACK]: '回写',
-  [RB_WRITEMODE.GLOBAL]: '跟随全局',
-};
+import VolumeCard from './VolumeCard';
+import { deriveVolumeVerdict, parseL2Config, writemodeText, type L2Config } from './volume-facts';
 
 /**
- * 加速页（§11.5 迁移顺序第 4 页）：卷枚举 + 热开关（ATTACH）+ 逐卷写模式（SET_VOLUME）。
- * 纪律：写命令一律显式确认；系统卷允许手动热开关（[USER-REQ 2026-11-05] 驱动侧已解除
- * B-10 硬拒绝，rbattach.c "system volume manual opt-in"；开机自动挂载仍跳过系统卷，
- * SafeMode 强制直写，簇重排闸门同样生效）；
- * Bound=0 的卷如实显示"未绑定"，不给可点按钮（驱动闸门之外的前端诚实降级）。
+ * 加速页（2026-11-21 重构）—— 批量条 + 2 列卷卡片网格
+ *
+ * 改前痛点
+ * --------
+ * 1. 单列列表：4 个卷就要滚一屏半，批量操作与逐卷状态割裂；
+ * 2. **没有直译旁路原因**：页面只给「未加速」，用户不知道为什么没命中，
+ *    只能去翻驱动日志。驱动侧其实有原因码（RB2_IOCTL_VOLSTATUS），但桥接
+ *    没有暴露 —— 所以本页用 GET_VOLUMES + GET_CONFIG **本地推导**，
+ *    并在每张卡上明确写「本地推导」。
+ *
+ * 结构
+ * ----
+ *   顶部批量条（Tier 1）：全开数据卷 / 全停 / 刷新 / 开机策略
+ *   2 列自适应网格（Tier 2 卡）：每卡 3 区见 VolumeCard.tsx
+ *
+ * 诚实边界（写在这里，避免下一个人再猜）
+ * ----------------------------------
+ * · 驱动**不按卷导出命中率**（RB_STATS 是全局累计），所以卡上画的是"方向
+ *   可用性"而不是命中率；全局命中率只在页首出现一次，并注明不按卷拆分。
+ * · 页文件/转储卷名单（驱动 CriticalLetters）没有进 GET_VOLUMES，
+ *   无法在卡上标注"此卷含页文件"，因此不做这个徽标（宁缺不编）。
+ * · L2 归属来自 rbfeatctl 的文本输出（rbfeatctl.c:309），没有结构化字段，
+ *   解析失败就显示「L2 归属未提供」。
  */
 export default function VolumesPage() {
   const transport = useDriverStore((s) => s.transport);
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const [actionError, setActionError] = useState<string | null>(null);
-  const [busyLetter, setBusyLetter] = useState<string | null>(null);   /* [PERF-UI] 动作 pending 反馈 */
+  const [busyLetter, setBusyLetter] = useState<string | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
 
+  /* 卷枚举由 App 级 StatsPoller（5s）轮询，本页只读观察 + 手动刷新 */
   const volumesQuery = useQuery<RbVolumeList>({
     queryKey: ['rb', 'volumes'],
-    enabled: false, // [适配 2026-10-31] 枚举轮询已收编到 App 级 StatsPoller（5s），本页只读观察 + 手动刷新
+    enabled: false,
     retry: 0,
   });
 
-  async function runCommand(action: () => Promise<{ ok: boolean; error?: { message: string } }>, label: string, letter?: string) {
+  /* 判定"为什么没命中"需要全局方向开关（Config.ReadCacheEnabled 等）。
+   * 与设置页共用 ['rb','config'] 缓存键，避免两套真相；5s 轮询与设置页一致。 */
+  const configQuery = useQuery<RbConfig>({
+    queryKey: ['rb', 'config'],
+    queryFn: async () => {
+      const r = await transport.getConfig();
+      if (!r.ok) throw new Error(r.error.message);
+      return r.value;
+    },
+    refetchInterval: 5000,
+    refetchIntervalInBackground: false,
+    retry: 0,
+  });
+  const statsQuery = useQuery<RbStats>({ queryKey: ['rb', 'stats'], enabled: false, retry: 0 });
+
+  /* L2 归属：一次性拉取（桥接每次都会 spawn rbfeatctl，绝不能跟着 5s 轮询跑）。
+   * 解析失败返回 null，UI 显示「L2 归属未提供」——不猜盘符。 */
+  const l2Query = useQuery<L2Config | null>({
+    queryKey: ['rb', 'l2-owner'],
+    queryFn: async () => {
+      const res = await fetch('/rb/rbfeat');
+      const data = (await res.json()) as { l2?: string };
+      return parseL2Config(String(data.l2 ?? ''));
+    },
+    staleTime: Infinity,
+    retry: 0,
+  });
+  const l2 = l2Query.data ?? null;
+
+  async function runCommand(
+    action: () => Promise<{ ok: boolean; error?: { message: string } }>,
+    label: string,
+    letter?: string,
+  ) {
     setActionError(null);
-    if (letter) setBusyLetter(letter);   /* [PERF-UI] 点击即反馈：按钮禁用+文案切换 */
+    if (letter) setBusyLetter(letter);
     try {
-    const result = await action();
-    if (!result.ok) {
-      setActionError(result.error?.message ?? '命令执行失败');
-      toast('danger', `${label}失败`, result.error?.message ?? '未知错误');
-      return;
-    }
-    toast('ok', `${label}成功`, '驱动返回 Status=0');
+      const result = await action();
+      if (!result.ok) {
+        setActionError(result.error?.message ?? '命令执行失败');
+        toast('danger', `${label}失败`, result.error?.message ?? '未知错误');
+        return false;
+      }
+      toast('ok', `${label}成功`, '驱动返回 Status=0');
+      return true;
     } finally {
       if (letter) setBusyLetter(null);
     }
-    await queryClient.invalidateQueries({ queryKey: ['rb', 'volumes'] });
   }
 
-  /* [240 ARCH-06] Empty-state dead end fix: ask GET_VOLUMES directly instead of
-   * invalidating an `enabled:false` query (which may never refetch), and never
-   * invent a drive letter. The bridge is the only truthful source of letters. */
+  /* [240 ARCH-06] 空态自救援：直接调 GET_VOLUMES，而不是 invalidate 一个
+   * enabled:false 的查询（它可能永远不会 refetch）；也绝不虚构盘符。 */
   async function refreshVolumes() {
     setActionError(null);
     try {
@@ -69,9 +119,7 @@ export default function VolumesPage() {
     }
   }
 
-  /* [240 module 3] One-click attach of REAL enumerated non-system data volumes.
-   * System/boot volumes, unbound volumes and already-attached ones are filtered
-   * by the service; write mode is never switched to write-back here (R9). */
+  /* 全开：只对真实枚举到的、非系统、已绑定的数据卷批量热开启（写模式不动） */
   async function attachAllDataVolumes() {
     const candidates = selectAttachableDataVolumes(volumes);
     if (candidates.length === 0) {
@@ -85,6 +133,7 @@ export default function VolumesPage() {
     });
     if (!okGo) return;
     setActionError(null);
+    setBulkBusy(true);
     try {
       const r = await attachDataVolumesWithL1Profile(volumes, {
         attachVolume: (input) => transport.attachVolume(input),
@@ -98,6 +147,48 @@ export default function VolumesPage() {
     } catch (e) {
       setActionError((e as Error).message);
     } finally {
+      setBulkBusy(false);
+      await queryClient.invalidateQueries({ queryKey: ['rb', 'volumes'] });
+    }
+  }
+
+  /* 全停：逐个热停用（驱动侧会先刷脏）。串行、失败即停并报出失败盘符，
+   * 因为 ATTACH_VOLUME 有内核副作用且传输层 retry:0，重试会放大风险。 */
+  async function detachAll() {
+    const mounted = volumes.filter((v) => v.Attached === 1);
+    if (mounted.length === 0) {
+      toast('warn', '没有加速中的卷', '当前所有卷都已是直通状态');
+      return;
+    }
+    const labels = mounted.map((v) => `${v.Letter}:`).join('、');
+    const okGo = await confirmDialog({
+      title: `确认热停用全部 ${mounted.length} 个卷？`,
+      body: `将先刷写 ${labels} 的脏数据再停用缓存。数据不受影响，停用期间读写直达磁盘。`,
+      danger: true,
+    });
+    if (!okGo) return;
+    setActionError(null);
+    setBulkBusy(true);
+    const done: string[] = [];
+    try {
+      for (const v of mounted) {
+        const r = await transport.attachVolume({
+          Letter: v.Letter,
+          Attach: 0,
+          ReadEnabled: 1,
+          WriteEnabled: 1,
+          WriteMode: RB_WRITEMODE.GLOBAL,
+        });
+        if (!r.ok) {
+          toast('danger', '全停未完成', `${v.Letter}: ${r.error?.message ?? '未知错误'}`);
+          setActionError(`${v.Letter}: ${r.error?.message ?? '未知错误'}`);
+          return;
+        }
+        done.push(v.Letter);
+      }
+      toast('ok', '已全部热停用', done.join('、'));
+    } finally {
+      setBulkBusy(false);
       await queryClient.invalidateQueries({ queryKey: ['rb', 'volumes'] });
     }
   }
@@ -106,95 +197,128 @@ export default function VolumesPage() {
     const turningOn = v.Attached === 0;
     const label = turningOn ? '热开启' : '热停用';
     const detail = turningOn
-      ? `将对卷 ${v.Letter}: 启用块级缓存（读缓存开启；写模式保持 ${WRITEMODE_TEXT[v.WriteMode] ?? '跟随全局'}）。` +
-        (v.IsSystem === 1
-          ? ' ⚠ 这是系统卷：仅手动开启、不进开机自动挂载；若选回写，掉电丢脏窗口自负。'
-          : '')
+      ? `将对卷 ${v.Letter}: 启用块级缓存（读缓存开启；写模式保持「${writemodeText(v.WriteMode)}」）。` +
+        (v.IsSystem === 1 ? ' ⚠ 这是系统卷：仅手动开启、不进开机自动挂载；若选回写，掉电丢脏窗口自负。' : '')
       : `将先刷写卷 ${v.Letter}: 的脏数据再热停用缓存。`;
     if (!(await confirmDialog({ title: `确认${label}？`, body: detail, danger: !turningOn }))) return;
-    void runCommand(() =>
-      transport.attachVolume({
-        Letter: v.Letter,
-        Attach: turningOn ? 1 : 0,
-        ReadEnabled: 1,
-        WriteEnabled: 1,
-        WriteMode: RB_WRITEMODE.GLOBAL, // 保持原值
-      }), label, v.Letter);
+    const ok = await runCommand(
+      () =>
+        transport.attachVolume({
+          Letter: v.Letter,
+          Attach: turningOn ? 1 : 0,
+          ReadEnabled: 1,
+          WriteEnabled: 1,
+          WriteMode: RB_WRITEMODE.GLOBAL,
+        }),
+      label,
+      v.Letter,
+    );
+    if (ok) await queryClient.invalidateQueries({ queryKey: ['rb', 'volumes'] });
+  }
+
+  /** 读/写方向与写模式共用一条落点：SET_VOLUME 是整组提交的 */
+  async function applyVolume(
+    v: RbVolumeInfo,
+    patch: Partial<Pick<RbVolumeInfo, 'ReadEnabled' | 'WriteEnabled' | 'WriteMode'>>,
+  ) {
+    const nextRead = patch.ReadEnabled ?? v.ReadEnabled;
+    const nextWrite = patch.WriteEnabled ?? v.WriteEnabled;
+    const nextMode = patch.WriteMode ?? v.WriteMode;
+    const ok = await runCommand(
+      () =>
+        transport.setVolume({
+          Letter: v.Letter,
+          ReadEnabled: nextRead,
+          WriteEnabled: nextWrite,
+          WriteMode: nextMode,
+        }),
+      `卷 ${v.Letter}: 参数`,
+      v.Letter,
+    );
+    if (ok) await queryClient.invalidateQueries({ queryKey: ['rb', 'volumes'] });
   }
 
   async function changeWriteMode(v: RbVolumeInfo, mode: RbWriteMode) {
     if (mode === v.WriteMode) return;
     const okGo = await confirmDialog({
-      title: `确认将卷 ${v.Letter}: 的写模式切换为「${WRITEMODE_TEXT[mode] ?? mode}」？`,
-      body: mode === RB_WRITEMODE.BACK
-        ? '回写模式：写入先进缓存即完成，后台按节奏合并落盘，写延迟显著降低；异常断电时最近未落盘的少量数据可能丢失。'
-        : mode === RB_WRITEMODE.THROUGH
-          ? '直写模式：写入同时落盘，断电不丢数据。'
-          : '跟随全局：使用设置页的全局写模式。',
+      title: `确认将卷 ${v.Letter}: 的写模式切换为「${mode === RB_WRITEMODE.BACK ? '回写' : mode === RB_WRITEMODE.THROUGH ? '直写' : '跟随全局'}」？`,
+      body:
+        mode === RB_WRITEMODE.BACK
+          ? '回写模式：写入先进缓存即完成，后台按节奏合并落盘，写延迟显著降低；异常断电时最近未落盘的少量数据可能丢失。'
+          : mode === RB_WRITEMODE.THROUGH
+            ? '直写模式：写入同时落盘，断电不丢数据。'
+            : '跟随全局：使用设置页的全局写模式。',
       danger: mode === RB_WRITEMODE.BACK,
     });
     if (!okGo) return;
-    void runCommand(() =>
-      transport.setVolume({
-        Letter: v.Letter,
-        ReadEnabled: v.ReadEnabled,
-        WriteEnabled: v.WriteEnabled,
-        WriteMode: mode,
-      }), `写模式切换 ${v.Letter}:`);
+    await applyVolume(v, { WriteMode: mode });
   }
 
-  /* [UI-2026-11-12] 加速中的卷排到最前（组内按盘符）。
-   * 实测 4 卷时 D: 是唯一"加速中"的，却排在最后 —— 用户要先扫过三张
-   * 非活动卡片才看到当前生效的那一张。列表顺序应当表达优先级。 */
+  /* 加速中的卷排前（组内按盘符）：列表顺序表达优先级 */
   const volumes = [...(volumesQuery.data?.Items ?? [])].sort(
     (a, b) => b.Attached - a.Attached || a.Letter.localeCompare(b.Letter),
   );
   const count = volumesQuery.data?.Count ?? 0;
-  /* [UI-2026-11-12] 结论段需要的一个数：有几个卷真的在加速。
-   * 改前页面只给"枚举 N 卷"，读者要自己逐张卡数徽标才知道当前态势。 */
   const attachedCount = volumes.filter((v) => v.Attached === 1).length;
+  const cfg = configQuery.data
+    ? {
+        Enabled: configQuery.data.Enabled,
+        ReadCacheEnabled: configQuery.data.ReadCacheEnabled,
+        WriteCacheEnabled: configQuery.data.WriteCacheEnabled,
+      }
+    : null;
+  const panic = statsQuery.data?.PanicActive === 1;
+  const safeMode = statsQuery.data?.SafeMode === 1;
+  /* 全局命中率只作参照：驱动不按卷拆分命中率 */
+  const globalHit = statsQuery.data && statsQuery.data.ReadBytes > 0
+    ? (statsQuery.data.ReadHitBytes / statsQuery.data.ReadBytes) * 100
+    : null;
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-5">
       <PageHeader
         title="卷加速"
-        desc="卷加速开关与逐卷写模式"
-        actions={
-          <>
-            <Badge tone="neutral">枚举 {count} 卷 · 5s 轮询</Badge>
-            <Button
-              tone="secondary"
-              icon={<Icons.refresh size={14} />}
-              onClick={() => void queryClient.invalidateQueries({ queryKey: ['rb', 'volumes'] })}
-            >
-              立即刷新
-            </Button>
-          </>
-        }
+        desc="逐卷热开关、方向开关与写模式（5s 轮询）"
+        actions={<Badge tone="neutral">枚举 {count} 卷</Badge>}
       />
 
-      {/* 结论段：先把"现在什么态势"说清，再看清单 */}
+      {/* ---------- 顶部批量条（Tier 1：悬浮指挥玻璃） ---------- */}
+      <div className="rbc-tier-1 rbc-fade-up flex flex-wrap items-center gap-2 px-3 py-2">
+        <Button
+          tone="primary"
+          disabled={bulkBusy || count === 0 || selectAttachableDataVolumes(volumes).length === 0}
+          onClick={() => void attachAllDataVolumes()}
+        >
+          全开数据卷（{selectAttachableDataVolumes(volumes).length}）
+        </Button>
+        <Button tone="secondary" disabled={bulkBusy || attachedCount === 0} onClick={() => void detachAll()}>
+          全停（{attachedCount}）
+        </Button>
+        <Button
+          tone="ghost"
+          icon={<Icons.refresh size={14} />}
+          disabled={bulkBusy}
+          onClick={() => void refreshVolumes()}
+        >
+          刷新
+        </Button>
+        <Button tone="ghost" icon={<Icons.sliders size={14} />} onClick={() => navigate('/settings#boot-policy')}>
+          开机策略
+        </Button>
+        <span className="flex-1" />
+        <span className="text-[11px]" style={{ color: 'var(--rbc-text-tertiary)' }}>
+          全局字节命中率 {globalHit === null ? '尚无读流量' : `${globalHit.toFixed(1)}%`} · 不按卷拆分
+        </span>
+      </div>
+
       <p className="rbc-fade-up text-sm" style={{ color: 'var(--rbc-text-secondary)' }}>
         {attachedCount > 0
-          ? `${attachedCount} 个卷正在加速（共枚举 ${count} 卷）。逐卷可在下方切换热开关与写模式。`
+          ? `${attachedCount} 个卷正在加速（共枚举 ${count} 卷）。逐卷可在卡片内切换热开关与读/写方向。`
           : count > 0
-            ? `当前没有卷在加速（共枚举 ${count} 卷）。打开任一数据卷的「热开启」即开始收集收益，无需重启。`
+            ? `当前没有卷在加速（共枚举 ${count} 卷）。点「全开数据卷」或用单卡热开关接管，无需重启。`
             : '正在枚举卷…'}
       </p>
 
-      {/* [240 ARCH-06] Enumerated but idle volumes used to be a second dead end:
-          the page told the user to find a switch that was buried in a card list.
-          Offer a single explicit, confirmed action over real candidates. */}
-      {count > 0 && attachedCount === 0 && selectAttachableDataVolumes(volumes).length > 0 && (
-        <div className="rbc-fade-up">
-          <Button tone="primary" onClick={() => void attachAllDataVolumes()}>
-            一键热开启全部非系统数据卷（{selectAttachableDataVolumes(volumes).length} 个）
-          </Button>
-        </div>
-      )}
-
-      {/* [UX 2026-11-12] 命令失败提示从页底移到页首：改前它排在整张卷列表之后，
-          用户点完"热开启"失败后必须先滚到底才看得见原因。 */}
       {actionError && (
         <p role="alert" className="text-sm" style={{ color: 'var(--rbc-danger-fg)' }}>
           命令失败：{actionError}
@@ -204,14 +328,11 @@ export default function VolumesPage() {
       {volumesQuery.isPending ? (
         <SkeletonCard rows={3} />
       ) : volumesQuery.isError && !volumesQuery.data ? (
-        /* [PERF-UI 2026-11-04] 仅在"从未拿到过数据"时才整页报错。已有数据时
-         * （慢命令期间轮询短暂超时）继续展示上一份快照 + 顶部轻提示，而不是把
-         * 整页换成红色失败——用户会误以为操作失败（实际命令已成功）。 */
         <p role="alert" className="text-sm" style={{ color: 'var(--rbc-danger-fg)' }}>
           卷枚举失败：{(volumesQuery.error as Error).message}
           <br />
           <span style={{ color: 'var(--rbc-text-secondary)' }}>
-            驱动忙碌时属正常现象（回写刷脏期间控制通道排队），稍候会自动恢复；也可点右上角刷新。
+            驱动忙碌时属正常现象（回写刷脏期间控制通道排队），稍候会自动恢复；也可点上方「刷新」。
           </span>
         </p>
       ) : count === 0 ? (
@@ -226,118 +347,31 @@ export default function VolumesPage() {
           }
         />
       ) : (
-        <section className="rbc-section rbc-fade-up">
-          <div className="rbc-section-head">
-            <span className="rbc-kicker">卷清单 · {count} 卷</span>
-            <span className="rbc-section-note">每个卷可独立开关；回写模式下写延迟更低</span>
-          </div>
-          <div className="rbc-section-body gap-3">
+        <div className="flex flex-col gap-3">
+          <div data-testid="volume-grid" className="grid grid-cols-1 gap-3 lg:grid-cols-2">
             {volumes.map((v) => (
               <VolumeCard
                 key={v.Letter}
                 v={v}
-                busy={busyLetter === v.Letter}
+                l2={l2Query.isSuccess ? l2 : null}
+                verdict={deriveVolumeVerdict({ volume: v, cfg, panic, safeMode })}
+                busy={busyLetter === v.Letter || bulkBusy}
                 onToggle={() => void toggleAttach(v)}
+                onRead={(on) => void applyVolume(v, { ReadEnabled: on ? 1 : 0 })}
+                onWrite={(on) => void applyVolume(v, { WriteEnabled: on ? 1 : 0 })}
                 onWriteMode={(m) => void changeWriteMode(v, m)}
               />
             ))}
           </div>
-        </section>
+
+          <p className="rbc-section-note">
+            旁路原因是本控制台按 GET_VOLUMES + GET_CONFIG <b>本地推导</b>的：驱动的权威原因码在
+            RB2_IOCTL_VOLSTATUS（0x905）里，桥接尚未暴露该通道，所以卡片不会冒充「驱动回报」。
+            另外，页文件/转储卷名单（驱动 CriticalLetters）也不在 GET_VOLUMES 中，本页无法标注
+            「此卷含页文件」——缺数据就不画，避免误导。
+          </p>
+        </div>
       )}
     </div>
-  );
-}
-
-function VolumeCard({
-  v,
-  busy,
-  onToggle,
-  onWriteMode,
-}: {
-  v: RbVolumeInfo;
-  busy: boolean;
-  onToggle: () => void;
-  onWriteMode: (mode: RbWriteMode) => void;
-}) {
-  const isSystem = v.IsSystem === 1;
-  const attached = v.Attached === 1;
-  const bound = v.Bound === 1;
-  const canToggle = bound && !busy;   /* [USER-REQ 2026-11-05] 系统卷解除前端禁用：驱动侧 B-10 已放开（手动 opt-in，强制安全边界在驱动） */
-
-  return (
-    /* [UI-2026-11-12] section → article：这是一张"卷"实体卡，不是页面分区。
-     * 改前它包在 `.rbc-section` 里会变成 section 套 section，读屏器与
-     * 文档大纲都会退化。 */
-    <article
-      className={`rbc-card ${attached ? 'rbc-card-accent' : ''}`}
-      aria-label={`卷 ${v.Letter} 卡片`}
-    >
-      <div className="flex flex-wrap items-center gap-3">
-        <span className="rbc-num text-xl" style={{ color: 'var(--rbc-text-primary)' }}>
-          {v.Letter}:
-        </span>
-        {attached ? (
-          <Badge tone="ok">加速中</Badge>
-        ) : (
-          <Badge tone="neutral">未加速</Badge>
-        )}
-        {isSystem && <Badge tone="warn">系统卷（手动开启）</Badge>}
-        {!bound && <Badge tone="info">未绑定</Badge>}
-        <span className="flex-1" />
-
-        <label className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--rbc-text-secondary)' }}>
-          <Hint text="直写=写即落盘，断电不丢数据；回写=写进缓存后台落盘，写延迟更低；跟随全局=使用设置页的全局写模式。">写模式</Hint>
-          <select
-            aria-label={`卷 ${v.Letter} 写模式`}
-            value={v.WriteMode}
-            disabled={!bound || busy}
-            onChange={(e) => onWriteMode(Number(e.target.value) as RbWriteMode)}
-            className="rbc-input text-xs"
-          >
-            <option value={RB_WRITEMODE.THROUGH}>直写</option>
-            <option value={RB_WRITEMODE.BACK}>回写</option>
-            <option value={RB_WRITEMODE.GLOBAL}>跟随全局</option>
-          </select>
-        </label>
-
-        <Hint text={attached
-          ? '热停用：本卷读写立即旁路缓存、直达磁盘（数据不受影响），缓存中该卷内容丢弃。'
-          : '热开启：本卷读写进入缓存加速，即时生效，无需重启。回写模式下写延迟更低。'}>
-          <Button
-            tone={attached ? 'secondary' : 'primary'}
-            disabled={!canToggle}
-            onClick={onToggle}
-            ariaLabel={`卷 ${v.Letter} ${attached ? '热停用' : '热开启'}`}
-          >
-            {attached ? '热停用' : '热开启'}
-          </Button>
-        </Hint>
-      </div>
-
-      {/* [UX-FIX 2026-11-05] FreeMB 恒为 0：块层过滤器无文件系统语义，拿不到
-          "剩余空间"（需 FSCTL 查 FS，属文件系统过滤器职责）。原样显示"可用 0 MB"
-          会被误读为"盘已满"——改为显式标注"—"，并把该行信息按"容量/开关/扇区"
-          分组降噪。 */}
-      <div className="mt-2 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs" style={{ color: 'var(--rbc-text-tertiary)' }}>
-        <span>
-          容量 <b className="rbc-num" style={{ color: 'var(--rbc-text-secondary)' }}>{v.CapacityMB.toLocaleString('zh-CN')} MB</b>
-        </span>
-        <span title="块层过滤器无文件系统语义，无法获取卷剩余空间">
-          可用 —
-        </span>
-        <span>
-          {/* [UI-2026-11-12] 未加速卷原样显示"读 开 · 写 开"，读起来像"缓存已开"。
-              ReadEnabled/WriteEnabled 描述的是**若接入**时用哪套开关，未接入时
-              应显式说"旁路"，否则用户会以为这张卡已经在加速。 */}
-          {attached
-            ? `读 ${v.ReadEnabled === 1 ? '开' : '关'} · 写 ${v.WriteEnabled === 1 ? '开' : '关'}`
-            : '旁路中（未接管）'}
-        </span>
-        <span>
-          扇区 {v.LogicalSectorBytes}/{v.PhysicalSectorBytes} B
-        </span>
-        {!bound && <span style={{ color: 'var(--rbc-warning-fg)' }}>过滤驱动未绑定该卷栈</span>}
-      </div>
-    </article>
   );
 }

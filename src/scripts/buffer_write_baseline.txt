@@ -92,8 +92,7 @@ if (ms < 1000) ms = 1000;
 for (g = 0; g < ng && s_N < 64; g++) {
 for (i = 0; i < n && s_N < 64; i++) {
 s_Hnd[s_N] = h; s_Obj[s_N++] = o;
-for (i = 0; i < 16; i++)
-for (i = 0; i < 16; i++)
+if (v < 0) { *d++ = L'-'; v = -v; }          /* v 取值域 [-1000,100]，取反安全 */
 if (rbCount < RB_MAX_VOLUMES) {          /* 首见 = 开窗基线 */
 for (k2 = 0; k2 < softCount && k2 < 16; k2++)
 for (i = 0; i < RB_THERM_SLOTS; i++) {

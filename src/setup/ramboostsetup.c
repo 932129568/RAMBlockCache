@@ -535,6 +535,34 @@ typedef struct _RB_INSTALL_OPTS {
  * （app.manifest requireAdministrator），直接调 bcdedit 幂等开启；重启后生效
  * （桌面右下角"测试模式"水印为正常现象）。/NoTestSigning 保险丝供正式签名
  * 分发包关闭本行为。 */
+/* [P2-3 2026-11-20] 解析系统目录下某个系统工具的**绝对路径**。
+ *
+ * 缺陷：原实现把 `bcdedit` / `schtasks.exe` 只写进 lpCommandLine，而
+ * lpApplicationName 传 NULL。CreateProcessW 的模块名搜索顺序里**当前目录排第 2**
+ * （应用目录 → 当前目录 → System32 → System → Windows → PATH），而安装器是
+ * 用户从"下载文件夹/解压目录"双击启动的——谁在那里放一个同名 exe，谁就拿到
+ * 管理员权限（CWE-426 相对路径劫持 / CWE-427 不可控搜索路径）。
+ * 修法两件必须同时做：
+ *   ① lpApplicationName 传**绝对路径** —— 决定谁被加载（这是安全边界）；
+ *   ② 命令行首 token 也写同一个带引号的绝对路径 —— 决定子进程看到的 argv[0]。
+ * WOW64 下 System32 被重定向到 SysWOW64，而 bcdedit/schtasks 只有 64 位版本，
+ * 故再试一次 %SystemRoot%\Sysnative（WOW64 进程专用的真实 System32 别名）。 */
+static BOOL SysToolPath(LPCWSTR exeName, LPWSTR out, DWORD cch)
+{
+    WCHAR dir[MAX_PATH];
+    UINT n = GetSystemDirectoryW(dir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 32) return FALSE;
+    _snwprintf_s(out, (size_t)cch, _TRUNCATE, L"%s\\%s", dir, exeName);
+    if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return TRUE;
+    {   WCHAR root[MAX_PATH];
+        UINT rn = GetWindowsDirectoryW(root, MAX_PATH);
+        if (rn > 0 && rn < MAX_PATH - 32) {
+            _snwprintf_s(out, (size_t)cch, _TRUNCATE, L"%s\\Sysnative\\%s", root, exeName);
+            if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return TRUE;
+        } }
+    return FALSE;
+}
+
 static BOOL EnableTestSigning(BOOL silent)
 {
     /* [DISTRIB-FIX 2026-11-05] 三改进（实测对方机器 bcdedit exit=1 无法归因）：
@@ -545,11 +573,19 @@ static BOOL EnableTestSigning(BOOL silent)
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
-    WCHAR cmd[] = L"bcdedit /set testsigning on";
+    WCHAR exe[MAX_PATH];
+    WCHAR cmd[MAX_PATH + 96];
     WCHAR outf[MAX_PATH];
     DWORD rc = (DWORD)-1;
     int attempt;
     HANDLE hf;
+    /* [P2-3] 绝对路径解析失败就停手：宁可让用户手动执行，也不用相对名去赌搜索顺序。
+     * 旧代码这里 `WCHAR cmd[] = L"bcdedit /set testsigning on"` + lpApplicationName=NULL。 */
+    if (!SysToolPath(L"bcdedit.exe", exe, MAX_PATH)) {
+        Fail(L"locate bcdedit.exe in the system directory - run manually: bcdedit /set testsigning on");
+        return FALSE;
+    }
+    _snwprintf_s(cmd, ARRAYSIZE(cmd), _TRUNCATE, L"\"%s\" /set testsigning on", exe);
     GetTempPathW(MAX_PATH, outf);
     wcscat_s(outf, MAX_PATH, L"rb-bcdedit-out.txt");
     for (attempt = 1; attempt <= 3; attempt++) {
@@ -561,7 +597,7 @@ static BOOL EnableTestSigning(BOOL silent)
         si.wShowWindow = SW_HIDE;
         si.hStdOutput = hf;
         si.hStdError  = hf;
-        if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        if (!CreateProcessW(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
             Fail(L"launch bcdedit (testsigning) - run manually: bcdedit /set testsigning on");
             if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
             return FALSE;
@@ -751,17 +787,27 @@ static BOOL RegisterGuardTask(LPCWSTR taskName, LPCWSTR schedule, LPCWSTR script
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    WCHAR exe[MAX_PATH];
     WCHAR cmd[1024];
     WCHAR outf[MAX_PATH];
     WCHAR b[160];
     DWORD rc = (DWORD)-1;
     HANDLE hf;
 
-    wsprintfW(cmd,
-        L"schtasks.exe /Create /F /TN %s /SC %s /RU SYSTEM /RL HIGHEST /TR "
-        L"\"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
-        L"-File \\\"%s\\\"\"",
-        taskName, schedule, scriptPath);
+    /* [P2-3 2026-11-20] 与 bcdedit 同一修法：绝对路径 + lpApplicationName。
+     * 另外把无界 wsprintfW 换成 _snwprintf_s(_TRUNCATE)：原写法在超长
+     * taskName/scriptPath 下会静默溢出 1024 字栈缓冲（同一函数的 b[160]
+     * 也是 wsprintfW，但它只格式化短串，本次不动以缩小改动面）。 */
+    if (!SysToolPath(L"schtasks.exe", exe, MAX_PATH)) {
+        Fail(L"locate schtasks.exe in the system directory - security software may hide it");
+        return FALSE;
+    }
+    {   int w = _snwprintf_s(cmd, ARRAYSIZE(cmd), _TRUNCATE,
+            L"\"%s\" /Create /F /TN %s /SC %s /RU SYSTEM /RL HIGHEST /TR "
+            L"\"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
+            L"-File \\\"%s\\\"\"",
+            exe, taskName, schedule, scriptPath);
+        if (w < 0) { Fail(L"schtasks command line too long (truncated) - refusing to run it"); return FALSE; } }
 
     GetTempPathW(MAX_PATH, outf);
     wcscat_s(outf, MAX_PATH, L"rb-schtasks-out.txt");
@@ -773,7 +819,7 @@ static BOOL RegisterGuardTask(LPCWSTR taskName, LPCWSTR schedule, LPCWSTR script
     si.wShowWindow = SW_HIDE;
     si.hStdOutput = hf;
     si.hStdError  = hf;
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    if (!CreateProcessW(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         Fail(L"launch schtasks (guard task) - security software may block it");
         if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
         return FALSE;

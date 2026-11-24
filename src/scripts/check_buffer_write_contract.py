@@ -41,6 +41,34 @@
   R1 分组集合复算：13 组不变、无 extra/missing ⇒ 未引入未经审计的自增写入点。
   依据：deliverables/203-l2-c-plan-detailed-design-2026-11-12.md。
 
+[B2 2026-11-21 审计记录] baseline 净 −1 行（−2 删 +1 增），逐条人工审计：
+  − 删除 `for (i = 0; i < 16; i++)` × 2（原 baseline 第 95、96 行）
+    原因：P1-2 形态丙-2 把 `src/driver/rbpref.c` 的 `[POL-1]` 10 s 外层缓存整体废弃
+    —— `static s_PolC[16]`、`static VOID RbPolCached()`（原 `:52-70`）全删。
+    这两行是 `RbPolCached` **函数体内**的循环（原 `:58` 查缓存 / `:64` 回填槽），
+    随函数一起消失，**不是独立钳位被删**。
+    验证方式：`git show HEAD:src/driver/rbpref.c | sed -n '52,70p'` 可见两行都在
+    被删段内；且 `s_PolC[]` 的**唯一**使用者就是 `RbPolCached`，数组无残留引用。
+    替代路径：`RbPrefIssueJob` 改为直调 `RbPolGetFor(ext->Letter, &pol)`，
+    策略缓存下沉进 `rbfeat.c` 的 `s_PolC2[32]`（代戳 + 同 Letter 优先）。
+    ⇒ 写入点本身未消失，只是随被废弃的函数整体移除。
+
+  + 新增 `if (v < 0) { *d++ = L'-'; v = -v; }          /* v 取值域 [-1000,100]，取反安全 */`
+    位置：`src/driver/rbthermal.c` 的 `RbThermDecSigned`（P1-1 观测通道的带符号十进制转换）。
+    性质：**不是写入点**，被扫进集合是因为启发式 `HEAD_RE`（`for`/`while`/`if` 开头的行）
+    + `CAP_RE`（`<` 后跟标识符或数字）把 `v < 0` 的数值比较当成了缓冲上界钳位 —— 与本文件既有的
+    `cur->Lba != (blk << 16)`（`< 16` 来自左移）**完全同源的误报**。
+    审计结论：`*d++` 写入**单个** `L'-'`（1 个 wchar），不匹配 `WRITE_RE`
+    （`ARR[VAR++] =` 形态），因此它**不属于本门禁要守的「定长缓冲 + 自增下标」风险面**。
+    容量约束：温度取值域 `[-1000, 100]` ⇒ 最长输出 5 字符（`-1000`），
+    由调用方日志缓冲 `RB_LOG_TEXT_MAX`(48) 承载，301 §1.4.4e 已按字符数复核最坏 43 + NUL。
+    另：为什么手写而不用 `RtlStringCbPrintfW` —— 后者会拉 UCRT stdio，
+    内核 /NODEFAULTLIB 下 LNK2019（`rbdev.c:74` / `rbdriver.c:1248` 两处实证）。
+
+  R1 分组集合复算：13 组不变、无 extra/missing ⇒ 未引入未经审计的自增写入点。
+  依据：deliverables/301-kernel-batch2-fix-design-2026-11-21.md（§1.4 P1-1 / §1.5 P1-2）、
+        deliverables/305-batch2-observation-matrix-2026-11-21.md。
+
 用法：python check_buffer_write_contract.py [--root <repo_root>]
       --root 供变异测试在最小骨架上运行。
 """

@@ -135,6 +135,45 @@ NTSTATUS Rb2GetDW(PCWSTR Sub, PCWSTR Name, ULONG Def, ULONG *Out)
 PVOID Rb2Alloc(SIZE_T n) { return ExAllocatePool2(POOL_FLAG_NON_PAGED, n, RB_POOL_TAG); }
 VOID  Rb2Free(PVOID p)   { if (p) ExFreePoolWithTag(p, RB_POOL_TAG); }
 
+/* ---- [FIX B2-P1-2 / POL-2] 每卷策略缓存：代戳驱动，只在 Rb2ReloadFlags 时整体失效 ----
+ *
+ * 缺陷：rbwback.c:88 每作业裸调 RbPolGetFor ⇒ 2 次注册表子树查询
+ *       （2 x ZwOpenKey + 2 x ZwQueryValueKey + 2 x ZwClose + 4 次池操作）。
+ *
+ * 为什么不用「时间窗缓存」（原 rbpref.c 的 [POL-1] 做法）：
+ *   ① 时间窗 ⇒ 策略改动最多要等一个窗口才生效，而现状本来就是「回写路径立即
+ *      生效（裸调）/ 预取路径 <=10s 生效」，时间窗只会把这条既有不一致原样保留；
+ *   ② 代戳 ⇒ REFRESH 后立即生效，两条路径语义唯一；
+ *   ③ 缓存下沉进 RbPolGetFor ⇒ 三个调用点共享同一份缓存，不需要新导出函数、
+ *      不需要改 rbwback.c 与 rb_common2.h。
+ *
+ * 摊销（每作业）：未命中 = 上述 2 次注册表查询；命中 = 1 次 32 槽线性扫描。
+ *
+ * ⛔ 三条【本方案新引入的设计不变量】（不是仓库既成事实，是这份代码建立的
+ *    前提；下一轮接手者不得随手破坏）：
+ *    P-1  slot.Letter 一经写入不得修改 —— 换卷必须换槽。选槽只认「==Letter」
+ *         与「!Letter」两个条件，因此「同槽换 Letter」这个动作在代码里不存在。
+ *    P-2  命中判据是 Letter == 目标 && Gen == s_PolGen，两者必须同时成立。
+ *         只比 Letter ⇒ 永不失效；只比 Gen ⇒ 拿到别的卷的策略。
+ *    P-3  盘符域 A..Z 共 26 个，RB2_POLC_SLOTS = 32 ⇒ 26 <= 32 ⇒ 每个盘符都有
+ *         专属槽，「满且全新鲜」分支不可达。若把槽数降到 < 26，P-3 失效。
+ *    注意：P-3 保证的是「不会有两个卷抢同一槽」，不保证「槽内策略总是当前卷的」
+ *    （盘符复用＝同 Letter 换物理卷时，槽内是旧卷快照，靠 Gen + 一次 refresh 修正）。 */
+#define RB2_POLC_SLOTS   32u
+
+typedef struct {
+    WCHAR Letter;   /* 盘符 'A'..'Z'；0 = 空槽。写序：Letter -> RA/WI -> Gen(发布标记) */
+    ULONG RA;       /* ReadAheadMB 快照 */
+    ULONG WI;       /* MaxWriteIops 快照 */
+    LONG  Gen;      /* 代戳快照；必须等于 s_PolGen 才允许命中 */
+} RB2_POLC;
+
+static RB2_POLC      s_PolC2[RB2_POLC_SLOTS];  /* 32 x 16 B = 512 B */
+static volatile LONG s_PolGen;                 /* 代戳。初值 0；空槽 Letter==0 ⇒ 首次必 miss */
+
+/* 只在 Rb2ReloadFlags 里调用（PASSIVE）。自增 ⇒ 全表逻辑失效 ⇒ 下次查询重读注册表。 */
+static VOID Rb2PolInvalidate(VOID) { InterlockedIncrement(&s_PolGen); }
+
 /* ---- 每卷策略 ---- */
 /* [D8] ReadAheadMB 语义（FR-PF-02 每卷开关）：
  *   键缺省            -> 16（默认开）
@@ -147,17 +186,31 @@ VOID  Rb2Free(PVOID p)   { if (p) ExFreePoolWithTag(p, RB_POOL_TAG); }
  * MaxWriteIops 行为不变：0 或非法回退 2000，不记日志。 */
 VOID RbPolGetFor(WCHAR Letter, RB2_POL *Pol)
 {
-    WCHAR sub[24]; ULONG n = 0, tmp = 0; NTSTATUS st;
+    WCHAR sub[24]; ULONG n = 0, tmp = 0;
+    LONG g; ULONG i; NTSTATUS stRA, stWI;   /* [FIX B2-P1-2] 新增；g 用 LONG 与 s_PolGen/Gen 同型 */
     Pol->ReadAheadMB = 16; Pol->MaxWriteIops = 2000;   /* 默认 */
     if (Letter < L'A' || Letter > L'Z') return;
+    /* ---- [FIX B2-P1-2] 命中检查（无锁，只读；Gen 相等才算命中 = 不变量 P-2） ---- */
+    g = s_PolGen;
+    for (i = 0; i < RB2_POLC_SLOTS; i++) {
+        if (s_PolC2[i].Letter == Letter && s_PolC2[i].Gen == g) {
+            /* 复核：给「校验」与「载荷」之间一条明确的 acquire 链。
+             * 若期间被 Rb2PolInvalidate 失效过，本次不算命中。 */
+            KeMemoryBarrier();
+            if (s_PolC2[i].Gen != g) continue;
+            Pol->ReadAheadMB  = s_PolC2[i].RA;
+            Pol->MaxWriteIops = s_PolC2[i].WI;
+            return;
+        }
+    }
     /* 手工拼 "Policies\<Letter>"，避免 RtlStringCchPrintf 拉入 UCRT */
     {
         static const WCHAR pre[] = L"Policies\\";
         while (pre[n]) { sub[n] = pre[n]; n++; }
         sub[n++] = Letter; sub[n] = 0;
     }
-    st = Rb2GetDW(sub, L"ReadAheadMB", 16, &tmp);
-    if (NT_SUCCESS(st)) {
+    stRA = Rb2GetDW(sub, L"ReadAheadMB", 16, &tmp);
+    if (NT_SUCCESS(stRA)) {
         if (tmp == 0) {
             Pol->ReadAheadMB = 0;                      /* 显式 0：每卷关 */
         } else if (tmp == 8 || tmp == 16 || tmp == 32 || tmp == 64) {
@@ -169,12 +222,37 @@ VOID RbPolGetFor(WCHAR Letter, RB2_POL *Pol)
     }
     /* [FIX W13] MaxWriteIops 合法性 clamp（注释承诺"非法回退 2000"但原代码未实现）：
      * 上限 100000 IOPS 为防御性边界，超限/异常值回退 2000 并记日志 */
-    if (NT_SUCCESS(Rb2GetDW(sub, L"MaxWriteIops", 0, &tmp)) && tmp) {
+    stWI = Rb2GetDW(sub, L"MaxWriteIops", 0, &tmp);
+    if (NT_SUCCESS(stWI) && tmp) {
         if (tmp > 100000) {
             RbLog(1, __LINE__, 0, L"pref: invalid MaxWriteIops, fallback 2000");
             tmp = 2000;
         }
         Pol->MaxWriteIops = tmp;
+    }
+    /* ---- [FIX B2-P1-2] 回填：同 Letter 槽优先，其次空槽（不变量 P-1） ----
+     * 写序必须是 Letter -> RA/WI -> Gen。Gen 只保证「REFRESH 后旧槽全失效」，
+     * 它不是「同代戳下这条记录的版本号」—— 无 REFRESH 时写的是同一个值，
+     * 这次发布不携带信息；真正挡住「拿到别的卷策略」的是 P-1「同 Letter 槽永不
+     * 换 Letter」，不是 Gen 的写序。InterlockedExchange 收尾提供全屏障。 */
+    /* 失败不回填：两条注册表读取都成功才缓存，否则「读到失败 → 回退默认 16 →
+     * 把 16 当真实值缓存住」会静默固化到下次 REFRESH。 */
+    if (NT_SUCCESS(stRA) && NT_SUCCESS(stWI)) {
+        ULONG slot = RB2_POLC_SLOTS;
+        /* 不变量 P-1：slot.Letter 一经写入不得修改；换卷必须换槽 */
+        for (i = 0; i < RB2_POLC_SLOTS; i++)
+            if (s_PolC2[i].Letter == Letter) { slot = i; break; }
+        if (slot == RB2_POLC_SLOTS)                  /* 否则占一个空槽 */
+            for (i = 0; i < RB2_POLC_SLOTS; i++)
+                if (!s_PolC2[i].Letter) { slot = i; break; }
+        /* slot == RB2_POLC_SLOTS ⇒ 无槽可用（26 盘符塞 26 槽必有空槽，此分支不可达）；
+         * 真塞满时静默不缓存，退化为每次都读注册表 = 本补丁之前的现状，方向安全。 */
+        if (slot != RB2_POLC_SLOTS) {
+            s_PolC2[slot].Letter = Letter;
+            s_PolC2[slot].RA     = Pol->ReadAheadMB;
+            s_PolC2[slot].WI     = Pol->MaxWriteIops;
+            InterlockedExchange(&s_PolC2[slot].Gen, g);      /* 发布：最后一步 */
+        }
     }
 }
 
@@ -205,7 +283,17 @@ static const CHAR *s_DefExcl[] = {
 #define RB2_EXPIID_MAX   64     /* PID 判定缓存条数 */
 static WCHAR  s_ExDir[RB2_EXDIR_MAX][RB2_EXDIR_LEN];
 static ULONG  s_ExDirN;
-static struct { ULONG Pid; BOOLEAN Excluded; } s_ExPid[RB2_EXPIID_MAX];
+/* [FIX B2-P1-3] (Pid, CreateTime) 双键：单 Pid 键在进程退出后 PID 复用会把
+ * 上一个进程的排除判定返回给新进程（原注释 :200-202 把这种写法称为
+ * 「CreateTime 无关的保守策略」，实际是错的——两个方向都会误判：
+ * 该加速的被拒、该拒的被加速）。字段顺序按对齐排：8+4+1 → sizeof = 16。
+ * 切勿加 #pragma pack(1)：会让 LONGLONG 非对齐、可能跨缓存行。 */
+typedef struct _RB2_EXPID_ENT {
+    LONGLONG CreateTime;    /* PsGetProcessCreateTimeQuadPart(PsGetCurrentProcess()) */
+    ULONG    Pid;
+    BOOLEAN  Excluded;
+} RB2_EXPID_ENT;
+static RB2_EXPID_ENT s_ExPid[RB2_EXPIID_MAX];
 /* [FIX O9-EXPID 2026-11-09] 原为普通 ULONG，检查/索引/++ 三步无锁；并发
  * IO worker 下会出现 TOCTOU：线程 A 读到 63 通过 "满则清零" 检查，线程 B
  * 把计数推到 64，A 再用 s_ExPid[s_ExPidN] 索引 64 项数组 = 越界写。而本变量
@@ -331,15 +419,22 @@ static BOOLEAN Rb2PidInExcludeDirs(VOID)
     ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
     ULONG i, j, k, n, slot;
     LONG cur, next;
+    LONGLONG ct;                      /* [FIX B2-P1-3] 双键的第二个键 */
     WCHAR path[RB2_EXDIR_LEN];
     BOOLEAN excluded = FALSE;
 
     if (s_ExDirN == 0) return FALSE;              /* 未配置：零开销 */
+    /* [FIX B2-P1-3] 双键：同一 PID 复用后 CreateTime 必不同。本调用纯读 EPROCESS
+     * 字段（PsGetProcessCreateTimeQuadPart，IRQL <= DISPATCH 安全），与下方
+     * Rb2CurrentImagePath 的 Zw* 不同。放在入口的 ExcludeDirs 早退之后，
+     * 未配 ExcludeDirs 时不付这笔钱。 */
+    ct = PsGetProcessCreateTimeQuadPart(PsGetCurrentProcess());
     /* [FIX O9-EXPID] 读侧上界钳到 64：即使计数曾被并发写到异常值也不越界读。 */
     n = (ULONG)InterlockedCompareExchange((volatile LONG *)&s_ExPidN, 0, 0);
     if (n > RB2_EXPIID_MAX) n = RB2_EXPIID_MAX;
     for (i = 0; i < n; i++)
-        if (s_ExPid[i].Pid == pid) return s_ExPid[i].Excluded;
+        if (s_ExPid[i].Pid == pid && s_ExPid[i].CreateTime == ct)
+            return s_ExPid[i].Excluded;
 
     if (Rb2CurrentImagePath(path, RB2_EXDIR_LEN)) {
         for (j = 0; j < s_ExDirN && !excluded; j++) {
@@ -359,9 +454,11 @@ static BOOLEAN Rb2PidInExcludeDirs(VOID)
         if (InterlockedCompareExchange((volatile LONG *)&s_ExPidN, next, cur) == cur)
             break;
     }
-    /* 先写 Excluded 后写 Pid，并用 MemoryBarrier 保证读侧不会看到「Pid 已发布
-     * 但判定值还没写」的半成品条目。 */
+    /* [FIX B2-P1-3] 载荷（Excluded + CreateTime）先写，Pid 最后写并作发布标志：
+     * 读侧先比 Pid 再比 CreateTime，若 CreateTime 尚未落定只会「误 miss」
+     * （重算一次），绝不会「误 hit」（返回错判定）。顺序不可颠倒。 */
     s_ExPid[slot].Excluded = excluded;
+    s_ExPid[slot].CreateTime = ct;
     MemoryBarrier();
     s_ExPid[slot].Pid = pid;
     return excluded;
@@ -500,6 +597,10 @@ VOID Rb2ReloadFlags(VOID)
         RbLog(1, __LINE__, 0, L"flags: MEMGUARD forced off (not wired)");
     }
     g_Rb2Flags = v;
+    Rb2PolInvalidate();     /* [FIX B2-P1-2] 每卷策略缓存整体失效（REFRESH ⇒ 立即重读）。
+                             * 必须紧跟 g_Rb2Flags = v 之后：下面 Rb2LoadExcludeDirs 会读
+                             * 注册表，若其后有代码调 RbPolGetFor，代戳必须已自增，否则会
+                             * 回填出「旧代戳 + 新策略」且能命中的条目。 */
     Rb2LoadExcl();
     Rb2LoadExcludeDirs();   /* [103] 安装目录排除名单（随 REFRESH 热载） */
     if (v & RB2F_ETW) RbEtwEnsure();     /* [Build15] ETW 懒注册 */

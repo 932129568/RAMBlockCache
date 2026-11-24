@@ -249,6 +249,61 @@ function writemode(v: unknown): number {
 
 const app = new Hono();
 
+/* ===== [FIX D5-REWRITE 2026-11-21] 跨源副作用防线（全局，注册在所有路由之前）=====
+ *
+ * 威胁模型：浏览器跨源「简单请求」（text/plain / form-urlencoded 等）**不发预检**，
+ * 但**必带 Origin 头**。⇒ 用户用浏览器打开任意恶意网页，该页即可对本机
+ * 127.0.0.1:5199 发起有副作用的 POST（响应读不到，但副作用已经发生）。
+ * 本服务所有写操作都是 POST，所以必须拦。
+ *
+ * 原实现的三个独立缺陷（均已实测复现，不是推断）：
+ *  1. **注册位置错**：原 `app.use('/rpc', ...)` 写在 14 条业务路由**之后**。
+ *     Hono 的中间件只作用于「注册在它之后」的路由 ⇒ 5 个业务写接口全裸奔
+ *     （bootcfg / logs/open / l2 / excl / rbfeat）。
+ *     ⚠ **本条注释里绝不能出现 bootcfg 路由的字面量**：check_proto_sync.py 用
+ *     `ts.find()` 找**第一个**匹配来定位路由段，注释先出现该字面量会让门禁
+ *     把注释块当路由段解析 ⇒ 假 FAIL（2026-11-21 实测踩过两次，这是第二版）。
+ *  2. **前缀没覆盖生产端点**：`app.use('/rpc')` 只匹配 `/rpc` 及其子路径，
+ *     生产用的那个 `/rb` + `/rpc` 端点不被覆盖。实测带 `Origin: http://evil.com`
+ *     → 200（应为 403）。
+ *  3. **端口写死 5199**：`RBC_BRIDGE_PORT` 可覆盖（:58 `PORT`），dev 下前端在 **5178**
+ *     经 vite proxy 转发（`vite.config.ts` 的 `changeOrigin: false` ⇒ 浏览器 Origin
+ *     原样透传）⇒ 写死 5199 会把 dev 模式自身的**合法**请求也 403 掉。改为按 hostname+port 校验。
+ *
+ * 方法白名单：只拦可能导致副作用的 POST/PUT/PATCH/DELETE。GET/HEAD/OPTIONS 放行——
+ * 跨源读不到响应体（本服务不发 CORS 头），所有写操作都是 POST。这样既堵死攻击面，
+ * 又不会把静态托管/健康检查打坏。
+ *
+ * 为什么不担心伪造：Origin 由浏览器强制写入，网页脚本**无法**改写。放行本机
+ * dev 端口（5178）不削弱防线——恶意网页的 Origin 只能是它自己的域名。
+ */
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+/** 允许的 Origin 端口：生产桥接端口 + dev vite 端口（5178，见 vite.config.ts server.port）。 */
+const ALLOWED_ORIGIN_PORTS = new Set<number>([PORT, 5178]);
+
+app.use('*', async (c, next) => {
+  if (MUTATING_METHODS.has(c.req.method.toUpperCase())) {
+    const origin = c.req.header('origin');
+    if (origin) {
+      let ok = false;
+      try {
+        const u = new URL(origin);
+        const host = u.hostname;
+        const isLocal = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+        const port = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
+        ok = isLocal && ALLOWED_ORIGIN_PORTS.has(port);
+      } catch {
+        ok = false;   /* Origin 不是合法 URL ⇒ 按不可信处理（原实现 catch 后 host='' 也走拒绝，等价） */
+      }
+      if (!ok) {
+        log.warn({ origin, method: c.req.method, path: c.req.path }, 'cross-origin mutating request blocked');
+        return c.json({ status: -1, message: 'cross-origin control forbidden' }, 403);
+      }
+    }
+  }
+  await next();
+});
+
 const healthHandler = (c: Context) =>
   c.json({
     ok: true,
@@ -346,11 +401,39 @@ app.get('/rb/logs/:name', (c) => {
   }
 });
 
+/* [P1-7 2026-11-20] 会话隔离守卫：桥接可能由 SYSTEM/ONSTART 计划任务拉起
+ * （会话 0，无交互桌面）。此时 execFile 一个 GUI 进程不会报错，而是**真的**
+ * 在会话 0 里创建一个用户永远看不到的实例，并且它不会自行退出——
+ * 每点一次「打开日志目录」就多一个常驻几十 MB 的僵尸 explorer。
+ * 本服务是纯 HTTP 后端，拿不到调用者的会话 id（ProcessIdToSessionId 要原生绑定），
+ * 只能做保守判定：**没有"当前存在交互式登录用户"的证据，就不创建进程**，
+ * 改为回 `ok:false + dir`，由前端降级为「显示/复制路径」。
+ * 反例（会话 0）的两个可观测量：SESSIONNAME=Services、USERNAME 缺失。 */
+function isInteractiveSession(): boolean {
+  const sname = process.env.SESSIONNAME;
+  if (sname !== undefined && /^services$/i.test(sname)) return false;
+  if (!process.env.USERNAME) return false;
+  return true;
+}
+
 app.post('/rb/logs/open', (c) => {
   try {
     if (!existsSync(LOG_DIR)) return c.json({ ok: false, error: '日志目录尚不存在（驱动未产生日志）' });
-    /* explorer 选中目录：Windows 专用，失败不影响其它功能 */
-    execFile('explorer.exe', [LOG_DIR], () => {});
+    if (!isInteractiveSession()) {
+      log.info({ dir: LOG_DIR }, '会话 0：已抑制 GUI 进程创建');
+      return c.json({
+        ok: false,
+        dir: LOG_DIR,
+        suppressed: 'session0',
+        error: '桥接运行在服务会话中（无交互桌面），无法弹出资源管理器；请手动打开该目录',
+      });
+    }
+    /* explorer 选中目录：Windows 专用，失败不影响其它功能。
+     * windowsHide + 错误回调：原实现既没开 hide 也没接 err，
+     * 进程创建失败时异常落在回调外，成为 unhandledRejection 噪音。 */
+    execFile('explorer.exe', [LOG_DIR], { windowsHide: true }, (err) => {
+      if (err) log.warn({ err: messageOf(err) }, '打开日志目录失败');
+    });
     return c.json({ ok: true, dir: LOG_DIR });
   } catch (e) {
     return c.json({ ok: false, error: String(e) });
@@ -461,12 +544,20 @@ app.post('/rb/rbfeat', async (c) => {
   const body = await c.req.json().catch(() => null) as { name?: unknown; on?: unknown } | null;
   const name = String(body?.name ?? '').toUpperCase();
   const on = body?.on === true;
-  // 白名单：PREFETCH/HOT/THERMAL/ETW 热开关；WBCOAL=红线封禁（CLI 已拦，此处再封）；
+  // 白名单：PREFETCH/HOT/THERMAL/ETW 四个热开关。
   // L2 需 letter+GB 语义参数（走 l2 enable，CLI 保留）；MEMGUARD 语义未审计，暂不放开。
-  if (!['PREFETCH', 'HOT', 'THERMAL', 'ETW', 'WBCOAL'].includes(name)) {
+  // [2026-11-22] WBCOAL 从白名单【移出】：原白名单含 'WBCOAL' 与本处注释
+  // 「红线封禁，此处再封」直接矛盾——注释声称封了，代码实际放行，属假防线。
+  // 红线不交由 UI 决定，故在 HTTP 层显式 403，且不与「名字不合法」共用 400：
+  // 前者是红线，后者是拼写错误，混在一起会让调用方以为是笔误。
+  if (name === 'WBCOAL') {
+    log.warn({ path: c.req.path }, 'WBCOAL toggle refused at bridge (red line)');
+    return c.json({ code: -4, out: 'WBCOAL 为红线项，控制面禁止经 Web 桥接开启或关闭' }, 403);
+  }
+  if (!['PREFETCH', 'HOT', 'THERMAL', 'ETW'].includes(name)) {
     return c.json({ code: -2, out: `feature name not allowed: ${name}` }, 400);
   }
-  // WBCOAL 与 L2 互斥由 CLI 强制（code 4 + 文本），此处透传如实回显。
+  // WBCOAL 已在上方被 403 拦下，不再到达此处；L2 互斥由 CLI 强制，此处透传如实回显。
   const set = await rbfeatRun(['flags', on ? 'on' : 'off', name]);
   const st = await rbfeatRun(['stats', '-json']);
   return c.json({
@@ -534,20 +625,9 @@ const rpcHandler = async (c: Context) => {
   }
 };
 
-// [FIX D5 2026-11-03] drive-by 防线：浏览器跨源简单 POST（text/plain）不发预检、
-// 必带 Origin 头——凡带 Origin 且 host 非本机 5199 的请求一律 403（副作用拦截；
-// 响应本就不可读）。同源/无 Origin（curl/CLI）放行。与 D2 叠加的"无权限打 PANIC/
-// 卡死控制面"攻击链在此切断。
-app.use('/rpc', async (c, next) => {
-  const origin = c.req.header('origin');
-  if (origin) {
-    const host = (() => { try { return new URL(origin).host; } catch { return ''; } })();
-    if (host !== '127.0.0.1:5199' && host !== 'localhost:5199') {
-      return c.json({ status: -1, message: 'cross-origin control forbidden' }, 403);
-    }
-  }
-  await next();
-});
+// 两个 RPC 端点共用同一 handler。`/rb/rpc` 是**生产形态**（经 vite proxy 或直连）；
+// `/rpc` 保留给旧调用方与 CLI。跨源防护已由文件顶部全局中间件统一负责，
+// 此处不再各自挂一份（原实现挂在这里，既漏了 /rb/rpc，也漏了 5 个业务 POST）。
 app.post('/rpc', rpcHandler);
 app.post('/rb/rpc', rpcHandler);
 

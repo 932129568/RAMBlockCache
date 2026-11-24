@@ -37,6 +37,8 @@ CTL_FEAT_C = ROOT / "src" / "ctl" / "rbfeatctl.c"
 TS_GENERATED = ROOT / "src" / "ui" / "web" / "src" / "protocol" / "rb-config.generated.ts"
 TS_DECODE = ROOT / "src" / "ui" / "web" / "bridge" / "server" / "proto-decode.ts"
 TS_SETTINGS = ROOT / "src" / "ui" / "web" / "src" / "features" / "settings" / "SettingsPage.tsx"
+# [2026-11-21] BLOCK_SIZES 已迁到独立 schema 模块（见下方 R6 检查处的说明）。
+TS_SETTINGS_SCHEMA = ROOT / "src" / "ui" / "web" / "src" / "features" / "settings" / "settings-schema.ts"
 
 EXPECTED_FLAGS = {
     "RB2F_PREFETCH": 0x01,
@@ -130,8 +132,29 @@ def main() -> int:
     require(compat, "152-byte legacy TinyLFU fallback", "p.length >= RB_CONFIG_SIZE")
 
     # 5. R6: the BlockSize whitelist is the only place the UI can pick a size.
-    bs = re.search(r"const BLOCK_SIZES\s*=\s*\[([^\]]+)\]", settings)
-    require(bs, "SettingsPage BLOCK_SIZES", "const BLOCK_SIZES")
+    # [2026-11-21] UI 重构把 BLOCK_SIZES 从 SettingsPage.tsx 提到 settings-schema.ts
+    # （值不变，仍是 4096/8192/16384/32768/65536）。这是重构而非漂移，但门禁
+    # 只认页面文件里的字面量 ⇒ 报 EMPTY_MATCH_SET。修法：在两处候选里找，
+    # **必须恰好命中一处**（两处 ⇒ 两份真相，改一处漏一处即漂移；零处 ⇒ 丢失），
+    # 值等判据与 131072 禁用判据一条不减。
+    _bs_hits = []
+    for _cand in (TS_SETTINGS, TS_SETTINGS_SCHEMA):
+        try:
+            _ctxt = read(_cand)
+        except OSError:
+            continue
+        for _m in re.finditer(r"BLOCK_SIZES\s*(?::[^=]+)?=\s*\[([^\]]+)\]", _ctxt):
+            _bs_hits.append((_cand, _m))
+    if not _bs_hits:
+        fails.append("SettingsPage BLOCK_SIZES: 两份候选文件里都没有定义"
+                     "（anchor 消失：被删或改名成门禁看不见的形式）")
+        bs = None
+    elif len(_bs_hits) > 1:
+        fails.append("SettingsPage BLOCK_SIZES: 定义出现 %d 处（%s）—— 必须恰好一处"
+                     % (len(_bs_hits), ", ".join(p.name for p, _ in _bs_hits)))
+        bs = _bs_hits[0][1]
+    else:
+        bs = _bs_hits[0][1]
     if bs:
         values = [int(x) for x in re.findall(r"\d+", bs.group(1))]
         require(values, "SettingsPage BLOCK_SIZES values", "numeric entries")

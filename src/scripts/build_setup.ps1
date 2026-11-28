@@ -232,7 +232,7 @@ if (-not $readme.Contains("{{SYS_SHA256}}")) { throw "README template lost its {
 $readme = $readme.Replace("{{SYS_SHA256}}", $sysHash)
 if ($readme.Contains("{{SYS_SHA256}}")) { throw "README render still contains the placeholder" }
 $depAnchor = [regex]::Match([IO.File]::ReadAllText((Join-Path $root "src\scripts\deploy.ps1")),
-                            "DefaultExpectedSha256\s*=\s*`"?([0-9a-fA-F]{64})`"?").Groups[1].Value.ToLower()
+                            'DefaultExpectedSha256\s*=\s*[''"]?([0-9a-fA-F]{64})[''"]?').Groups[1].Value.ToLower()
 if (-not $depAnchor) { throw "deploy.ps1 anchor line not found while rendering README" }
 if ($sysHash -ne $depAnchor) {
     throw ("payload sys hash {0} != deploy.ps1 anchor {1} - run sync_anchors.ps1 after signing." -f $sysHash, $depAnchor)

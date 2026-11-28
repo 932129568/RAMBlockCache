@@ -46,7 +46,17 @@ param(
     [switch]$DryRun,
     [switch]$SkipVerifier,
     [string]$LogPath = '',
-    [switch]$NoElevate   # internal: set when the elevated child re-invokes us
+    # internal: set when the elevated child re-invokes us
+    [switch]$NoElevate,
+    # [ARM-FIRST 2026-11-28] Arm the boot guard INSIDE the single elevated
+    # session, before any load, so a 0x7F bugcheck cannot reload the driver
+    # unchanged. Writes ONLY FilterArmed=1; never touches Seq/Ack/FailCount.
+    [switch]$ArmFirst,
+    # [ATTACH-FIRST 2026-11-28] Attach the target volume (D:) at runtime,
+    # inside the same elevated session, BEFORE the load. Without this,
+    # AutoAttach=0 + empty ResumeLetters means every volume stays bypassed
+    # (!IsAttached), writes never cross the driver, and P4 is uninformative.
+    [switch]$AttachFirst
 )
 
 $ErrorActionPreference = 'Stop'
@@ -634,6 +644,8 @@ if (-not $isAdmin -and -not $NoElevate) {
         '-NoElevate'
     )
     if ($SkipVerifier) { $argList += '-SkipVerifier' }
+    if ($ArmFirst) { $argList += '-ArmFirst' }
+    if ($AttachFirst) { $argList += '-AttachFirst' }
     if ($LogPath) { $argList += @('-LogPath', "`"$LogPath`"") }
     # Repo discipline: always PowerShell 7 when present. The elevated child is the
     # one that runs [IO.File]::Open + Flush($true), parses fsutil output and does
@@ -687,6 +699,45 @@ if (-not $isAdmin -and -not $NoElevate) {
     }
     Say "child produced no TERMINAL/RUNABORTED line within 20 min - inspect the durable log" 'FAIL'
     exit 3
+}
+
+# ------------------------------- arm-first (single elevated session) -------
+if ($ArmFirst -and $isAdmin) {
+    $svcArm = 'HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache\Parameters'
+    $before = (Get-ItemProperty -Path $svcArm -Name FilterArmed -ErrorAction SilentlyContinue).FilterArmed
+    if ("$before" -ne '1') {
+        Set-ItemProperty -Path $svcArm -Name FilterArmed -Value 1 -Type DWord
+    }
+    $after = (Get-ItemProperty -Path $svcArm -Name FilterArmed -ErrorAction SilentlyContinue).FilterArmed
+    Say ("ARM-FIRST: FilterArmed {0} -> {1} (only value changed; Seq/Ack untouched)" -f $before, $after) 'ok'
+    Write-LogLine ("ARM-FIRST FilterArmed before={0} after={1}" -f $before, $after)
+    if ("$after" -ne '1') { Fail-Early 'ARM-FIRST failed to set FilterArmed=1' }
+} elseif ($ArmFirst -and -not $isAdmin) {
+    Fail-Early 'ARM-FIRST requested but session is not elevated'
+}
+
+# ------------------------- attach-first (single elevated session) ------
+# The 11-28 22:40 run proved the load was INERT: all 8 volumes were
+# 'bypass (user-disabled)' == !IsAttached (rbfeat.c:960-961). AutoAttach=0
+# and ResumeLetters empty => no volume ever entered the data path, so
+# dWrite=0 and 0x7F's code was never reached. Attach D: at runtime here.
+if ($AttachFirst -and $isAdmin) {
+    $attachOut = & $ctl @('attach','D','read=1','write=1','wm=2') 2>&1 | Out-String
+    Say ("ATTACH-FIRST: ramboostctl attach D -> `n{0}" -f $attachOut.Trim()) 'ok'
+    Write-LogLine ("ATTACH-FIRST output: {0}" -f ($attachOut -replace "`r?`n",' | '))
+    # Read back from the ATTACH command's OWN output: ramboostctl attach prints
+    # the volume line itself ("D: attached=1 ... bound=1 ..."). A separate
+    # second `vols` call returned EMPTY in the 23:08 run (CLI transient), and
+    # the old check `$dLine -match 'bypass'` let an empty string PASS -- a
+    # false-negative judge. Require explicit attached=1 AND bound=1; anything
+    # else (empty, bypass, error) fails closed.
+    $dLine = ($attachOut -split "`r?`n" | Where-Object { $_ -match 'D:' }) -join ''
+    $attachOk = ($dLine -match 'attached=1') -and ($dLine -match 'bound=1') -and ($dLine -notmatch 'bypass')
+    Say ("ATTACH-FIRST vols D: {0}" -f $dLine.Trim()) 'ok'
+    Write-LogLine ("ATTACH-FIRST vols D: {0} attachOk={1}" -f $dLine.Trim(), $attachOk)
+    if (-not $attachOk) { Fail-Early "ATTACH-FIRST failed: D: not confirmed attached=1/bound=1 (got '$($dLine.Trim())')" }
+} elseif ($AttachFirst -and -not $isAdmin) {
+    Fail-Early 'ATTACH-FIRST requested but session is not elevated'
 }
 
 # ================================================================== execute

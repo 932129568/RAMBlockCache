@@ -29,10 +29,10 @@ set "SHA=DF1A0ADA2F2CD6E5778EA937C079CB0A035BA431"
 
 rem Read the version from common\version.h (single source of truth, not literals)
 set "VER="
-for /f "tokens=3" %%a in ('findstr /b "#define RB_VERSION_MAJOR " "%ROOT%common\version.h"') do set "VMAJ=%%a"
-for /f "tokens=3" %%a in ('findstr /b "#define RB_VERSION_MINOR " "%ROOT%common\version.h"') do set "VMIN=%%a"
-for /f "tokens=3" %%a in ('findstr /b "#define RB_VERSION_PATCH " "%ROOT%common\version.h"') do set "VPAT=%%a"
-for /f "tokens=3" %%a in ('findstr /b "#define RB_VERSION_BUILD " "%ROOT%common\version.h"') do set "VBLD=%%a"
+for /f "tokens=3" %%a in ('findstr /r /c:"^#define RB_VERSION_MAJOR [0-9][0-9]*" "%ROOT%common\version.h"') do set "VMAJ=%%a"
+for /f "tokens=3" %%a in ('findstr /r /c:"^#define RB_VERSION_MINOR [0-9][0-9]*" "%ROOT%common\version.h"') do set "VMIN=%%a"
+for /f "tokens=3" %%a in ('findstr /r /c:"^#define RB_VERSION_PATCH [0-9][0-9]*" "%ROOT%common\version.h"') do set "VPAT=%%a"
+for /f "tokens=3" %%a in ('findstr /r /c:"^#define RB_VERSION_BUILD [0-9][0-9]*" "%ROOT%common\version.h"') do set "VBLD=%%a"
 set "VER=%VMAJ%.%VMIN%.%VPAT%.%VBLD%"
 echo ===== RAMBlockCache version %VER% (from common\version.h) =====
 

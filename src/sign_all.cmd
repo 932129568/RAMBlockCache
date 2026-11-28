@@ -46,11 +46,12 @@ rem (Setup.exe / ramboostsetup.exe / ramboostctl.exe / rbfeatctl.exe /
 rem Controller.exe) were left NotSigned with no warning at all.
 set "SYS=%ROOT%driver\x64\Release\RAMBlockCache.sys"
 set "CTL=%ROOT%dist\wpf\RAMBlockCache.Controller.exe"
-if not exist "%CTL%" set "CTL=%ROOT%ui\controller\RAMBlockCache.Controller\bin\Release\net8.0-windows\publish\RAMBlockCache.Controller.exe"
+if not exist "%CTL%" set "CTL=%ROOT%ui\controller\RAMBlockCache.Controller\bin\Release\net10.0-windows\win-x64\publish\RAMBlockCache.Controller.exe"
+if not exist "%CTL%" set "CTL=%ROOT%ui\controller\RAMBlockCache.Controller\bin\Release\net10.0-windows\RAMBlockCache.Controller.exe"
 set "CLI=%ROOT%ctl\ramboostctl.exe"
 set "FEAT=%ROOT%ctl\rbfeatctl.exe"
 set "SETUP=%ROOT%setup\ramboostsetup.exe"
-set "INSTALLER=%ROOT%dist\RAMBlockCache-Setup.exe"
+set "INSTALLER=%ROOT%..\dist\RAMBlockCache-Setup.exe"
 if not exist "%INSTALLER%" set "INSTALLER=%ROOT%ui\installer\RAMBlockCache.Setup\bin\Release\net8.0-windows\RAMBlockCache.Setup.exe"
 
 set "SIGNFAIL=0"
@@ -70,7 +71,7 @@ if errorlevel 1 set /a SIGNFAIL+=1
 echo.
 echo ===== Verify driver signature =====
 if exist "%SYS%" (
-  "%ST%" verify /v /all "%SYS%"
+  "%ST%" verify /pa /v "%SYS%"
   if errorlevel 1 (
     echo [X] driver signature verification FAILED.
     set /a SIGNFAIL+=1

@@ -13,7 +13,7 @@
 | 项 | 值 |
 |---|---|
 | 版本 | V10.5.0 Build 19（机器版本 `10.4.1.19`，Protocol 9） |
-| `dist/RAMBlockCache-Setup.exe` | `bba5b57365ee67d86d91c426483df8db5aa1f4903efc18381de8ac0b0b32dd15` · **签名 Valid** |
+| `dist/RAMBlockCache-Setup.exe` | `5176ad06ad22f48539f6b2e49dcc7ffebfb9995daf45b2f86dc73b84e32cab5c` · **签名 Valid** |
 | `dist/RAMBlockCache.sys` | `82b2a89bff5d1dcf8883fc65dce9ba4e694ba2fb952db3b9402f3ee986543ef6` · **签名 Valid** · 三处部署锚点同步 |
 | 静默安装引擎 | `src/setup/ramboostsetup.exe` · **签名 Valid**（SmartScreen/AV 体验） |
 | 签名证书 | `CN=RAMBoostFS Root`（测试证书链，WinVerifyTrust 有效） |

@@ -12,8 +12,10 @@ $ErrorActionPreference = 'Stop'
 # 用 $args 解析而非 param() 块：本脚本刻意保持无 param、无 BOM 的线性结构
 # （历史上有过 param 块被 GBK 控制台吃掉的教训）。
 $AllowStaleSys = $false
+$AllowUnsignedPayload = $false
 for ($i = 0; $i -lt $args.Count; $i++) {
     if ($args[$i] -ieq '-AllowStaleSys') { $AllowStaleSys = $true }
+    if ($args[$i] -ieq '-AllowUnsignedPayload') { $AllowUnsignedPayload = $true }
 }
 $root  = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $setup = Join-Path $root "src\ui\installer\RAMBlockCache.Setup"
@@ -248,6 +250,36 @@ Copy-Item (Join-Path $root "src\scripts\offline_rollback.cmd") $pay -Force
 Copy-Item (Join-Path $root "src\scripts\boot_guard.ps1")   $pay -Force
 Copy-Item (Join-Path $root "src\scripts\logon_disarm.ps1") $pay -Force
 Get-ChildItem $pay | ForEach-Object { Write-Host ("  payload: {0}  {1} KB" -f $_.Name, [int]($_.Length/1KB)) }
+
+# =====================================================================
+# [SIGN-GATE 2026-11-30] Payload signature gate. WHY: the 11-29 delivery
+# shipped a Setup.exe whose embedded ramboostsetup.exe was NOT signed --
+# the package was built BEFORE sign_all ran, so the payload captured the
+# freshly compiled (unsigned) engine. The correct order is
+#   compile -> sign user-mode exes -> build_setup -> sign the Setup shell
+# and this gate makes the middle step unskippable. Fail-closed: any
+# unsigned/mismatched payload binary aborts before the expensive publish.
+# Escape hatch (deliberate, loud): -AllowUnsignedPayload.
+# =====================================================================
+if (-not $AllowUnsignedPayload) {
+    $payloadBins = @(Get-ChildItem -LiteralPath $pay -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in @('.exe', '.sys') })
+    $bad = @()
+    foreach ($pb in $payloadBins) {
+        $st = (Get-AuthenticodeSignature -LiteralPath $pb.FullName).Status
+        if ("$st" -ne 'Valid') { $bad += ('{0}={1}' -f $pb.Name, $st) }
+    }
+    if ($bad.Count -gt 0) {
+        throw ("payload signature gate FAILED - unsigned/mismatched binaries would be embedded:/n  " + ($bad -join ", ") +
+"
+  -> run src\sign_all.cmd first (it signs src\setup + src\ctl), then re-run build_setup.
+  -> order matters: compile -> sign user-mode exes -> build_setup -> sign the Setup shell.")
+    }
+    Write-Host ("  [ok] payload signature gate: " + $payloadBins.Count + " binaries all Valid")
+}
+else {
+    Write-Host "  [WARN] payload signature gate SKIPPED (-AllowUnsignedPayload): the package may embed unsigned binaries" -ForegroundColor Yellow
+}
 
 Write-Host "== [4/4] publish single-file setup (self-contained) =="
 # [PACK-FIX 2026-11-04] 安装器本体也必须是 self-contained：原先 false 让 Setup.exe

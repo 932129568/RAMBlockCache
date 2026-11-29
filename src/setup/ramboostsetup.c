@@ -46,6 +46,9 @@
 #include <wincrypt.h>          /* [DISTRIB] 根证书导入 */
 #include <wintrust.h>          /* [FIX A2] VerifyDriverSignature: WinVerifyTrust */
 #include <softpub.h>           /* [FIX A2] WINTRUST_ACTION_GENERIC_VERIFY_V2 GUID */
+#include "../common/version.h" /* [2026-11-30] single source of truth: the banner
+                                * used to hardcode V10.2 and drifted from README
+                                * (actual release is RB_RELEASE_STRING). */
 #pragma comment(lib, "wintrust.lib")   /* [FIX A2] 自包含链接（编译行亦同步追加） */
 #pragma comment(lib, "crypt32.lib")    /* [DISTRIB] 根证书自动导入（CertOpenStore/CertAddCertificateContextToStore） */
 
@@ -971,7 +974,10 @@ int wmain(int argc, LPWSTR *argv)
 
     if (!IsUserAnAdmin()) { fwprintf(stderr, L"[X] run as Administrator\n"); return 1; }
 
-    wprintf(L"== RAMBlockCache installer V10.2 ==\n");
+    /* [2026-11-30] was a hardcoded "V10.2" that contradicted README/UI.
+     * Now derived from src/common/version.h: release name + machine version. */
+    wprintf(L"== RAMBlockCache installer %hs (machine %hs) ==\n",
+            RB_RELEASE_STRING, RB_VERSION_STRING);
 
     /* [FIX A2 + FIX 严重-1 2026-10-18] 签名预检：必须先于一切变更。
      * 原位置在"旧残留清理"之后——未签名 sys 喂进来时旧安装已被先行拆除

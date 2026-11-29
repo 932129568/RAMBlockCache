@@ -320,13 +320,47 @@ public sealed class InstallerViewModel : ObservableObject
             }
             catch { /* sc 不可用：忽略 */ }
 
+            // ④ [2026-11-30] Secure Boot. A test-signed driver CANNOT load while
+            //    Secure Boot is on: ramboostsetup.c:439 aborts before the first
+            //    machine change and returns 1, which the user sees only as
+            //    "引擎退出码 1". Surface it HERE so the failure is explainable
+            //    before the install starts. Missing key = legacy BIOS -> continue.
+            try
+            {
+                using var sbk = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Control\SecureBoot\State");
+                if (sbk == null)
+                {
+                    Log.Add("[precheck] Secure Boot：状态未暴露（legacy BIOS / 无 State 键），继续");
+                }
+                else
+                {
+                    var sbv = sbk.GetValue("UEFISecureBootEnabled");
+                    if (sbv is int sbi && sbi == 1)
+                    {
+                        problems.Add("Secure Boot 已开启：本驱动的测试签名无法在 Secure Boot 开启时加载。"
+                                   + "请在 BIOS/UEFI 中关闭 Secure Boot（或改用正式签名分发）后重试。"
+                                   + "安装引擎会在改动任何东西之前拒绝安装，机器保持原状。");
+                    }
+                    else if (sbv is int sbi0)
+                    {
+                        Log.Add($"[precheck] Secure Boot：已关闭（UEFISecureBootEnabled={sbi0}）");
+                    }
+                    else
+                    {
+                        Log.Add("[precheck] Secure Boot：UEFISecureBootEnabled 缺失或类型异常，继续");
+                    }
+                }
+            }
+            catch (Exception ex) { Log.Add($"[precheck] Secure Boot 检查失败：{ex.Message}（引擎会再查一次）"); }
+
             if (problems.Count > 0)
             {
                 Busy = false;
                 Succeeded = false;
                 StatusTitle = "环境检查未通过";
                 ErrorDetail = string.Join(Environment.NewLine, problems);
-                FixSteps = "请清理目标盘空间后重试。";
+                FixSteps = "请按上方提示逐项处理后重试：磁盘空间不足 / Secure Boot 开启 / 上次安装残留。";
                 Page = (int)InstallerPage.Complete;
                 return;
             }

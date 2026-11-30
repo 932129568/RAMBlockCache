@@ -20,7 +20,7 @@ V11 的 38 个文件对仓库编码契约零违规，包自带迁移脚本按设
 |---|---|---|
 | **接线缺口** | V11 移除了 V10 模块，但引用方/配置/测试未随之更新 | P0-1..P0-5、P1-4、P1-5、P3-1 |
 | **架构并存** | V11 新增实现未清理或未替代 V10 同类实现 | P1-1..P1-3 |
-| **环境/运行时** | 缺少构建依赖，端口与自启存在冲突 | P0-6、P2-1..P2-3、P3-2、P3-3 |
+| **环境/运行时** | 缺少构建依赖，端口与自启存在冲突 | P0-6、P2-1..P2-3、P3-2、P3-3、P3-4 |
 
 ---
 
@@ -225,6 +225,32 @@ V11 的 `src/host-native/`（CMake）与 `src/bridge-daemon/`（Cargo）**均未
 根目录新增 `INTEGRATION_ANCHORS.md` / `ITERATION_10_CHANGELOG.md` / `SHA256SUMS.txt`。
 按 `AGENTS.md` §5，审计/修复报告应放 `deliverables/<N>-<slug>-<date>.md`；
 当前放在仓库根，Gate22 不扫（不报错），但与既有命名约定不一致。
+
+### P3-4 · `core.autocrlf=true` 且无 `.gitattributes`（潜在编码契约破坏）
+
+```
+git config core.autocrlf            -> true
+.gitattributes                      -> 不存在（无对冲）
+git ls-files --eol <抽查 6 个文件>   -> 全部 i/lf  w/lf   （当前未被转换）
+```
+
+**当前无害**（index 与工作树都是 LF），但 `autocrlf=true` 会在 **checkout / clone 时把 LF 转成 CRLF**，
+届时会违反本仓编码纪律：
+
+| 扩展名 | 仓库要求 | autocrlf=true 的后果 |
+|---|---|---|
+| `.py` | 无 BOM + **LF** | ❌ 变 CRLF（`verify_encoding_contracts.py` 会判 `.py must use LF`） |
+| `.md` | 无 BOM + **LF** | ❌ 变 CRLF |
+| `.ps1` | BOM + **CRLF** | ✅ 正确 |
+| `.cmd` | ASCII + **CRLF** | ✅ 正确 |
+
+建议（未实施）：加 `.gitattributes` 按扩展名钉死 ——
+`*.py text eol=lf` / `*.md text eol=lf` / `*.ps1 text eol=crlf` / `*.cmd text eol=crlf`。
+
+> **一条自我更正（留档防重犯）**：我最初用 `git show HEAD:<file> | grep -c $'\r'` 判断换行，
+> 得到「48 行含 CR / 260 行含 CR」，据此差点写成「blob 里存的是 CRLF」。
+> 用 `git ls-files --eol` 复核后确认是 **`i/lf w/lf`** —— 前述结果是 Git Bash 管道对 `$'\r'` 的处理假象。
+> **结论：判断 git 换行必须用 `git ls-files --eol`，不要用 grep 数 CR。**
 
 ---
 

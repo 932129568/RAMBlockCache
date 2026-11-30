@@ -1,0 +1,24 @@
+[package]
+name = "rbc-bridge-daemon"
+version = "11.0.0"
+edition = "2021"
+description = "Single-process native Rust control & telemetry daemon replacing Node 27 alpha bridge"
+
+[dependencies]
+# Zero external async runtime bloat: uses std::net::TcpListener + Win32 DeviceIoControl
+# Compatible with 127.0.0.1:5199 loopback contract with < 300 ms cold startup.
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

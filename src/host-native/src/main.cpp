@@ -1,0 +1,361 @@
+#include "dcomp_compositor.hpp"
+#include "desktop_capture.hpp"
+#include "hdr_calibration.hpp"
+#include "glass_renderer.hpp"
+#include "webview_host.hpp"
+#include "driver_bridge_client.hpp"
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <windowsx.h>
+#include <objbase.h>
+#include <vector>
+#include <string>
+#include <cwchar>
+
+namespace {
+
+constexpr wchar_t kWindowClassName[] = L"RAMBlockCache_V11_LiquidHost";
+constexpr UINT kTrayMsgId = WM_APP + 101;
+constexpr UINT kCmdToggleDemoMode = 4001;
+constexpr UINT kCmdRestartDaemon  = 4002;
+constexpr UINT kCmdExit           = 4003;
+
+struct AppState {
+    rbc::DCompCompositor compositor;
+    rbc::DesktopCaptureService capture;
+    rbc::GlassRenderer renderer;
+    rbc::WebViewHost webview;
+    rbc::DriverBridgeClient bridgeClient;
+    rbc::DisplayColorInfo colorInfo;
+    HMONITOR currentMonitor = nullptr;
+    NOTIFYICONDATAW trayIcon{};
+    LARGE_INTEGER qpcFreq{};
+    LARGE_INTEGER lastQpc{};
+};
+
+float ExtractJsonFloat(const std::wstring& obj, const wchar_t* key, float defVal) {
+    std::wstring needle = std::wstring(L"\"") + key + L"\":";
+    size_t pos = obj.find(needle);
+    if (pos == std::wstring::npos) return defVal;
+    pos += needle.size();
+    while (pos < obj.size() && (obj[pos] == L' ' || obj[pos] == L'\t')) ++pos;
+    wchar_t* endPtr = nullptr;
+    float v = wcstof(obj.c_str() + pos, &endPtr);
+    return (endPtr && endPtr != obj.c_str() + pos) ? v : defVal;
+}
+
+std::vector<rbc::GlassCardInput> ParseGlassRoiMessage(const std::wstring& json) {
+    std::vector<rbc::GlassCardInput> cards;
+    if (json.find(L"RBC_GLASS_ROI_SYNC") == std::wstring::npos) return cards;
+    size_t arrStart = json.find(L"\"cards\"");
+    if (arrStart == std::wstring::npos) return cards;
+    size_t cursor = json.find(L'[', arrStart);
+    if (cursor == std::wstring::npos) return cards;
+
+    while (cursor < json.size()) {
+        size_t objStart = json.find(L'{', cursor);
+        if (objStart == std::wstring::npos) break;
+        size_t objEnd = json.find(L'}', objStart);
+        if (objEnd == std::wstring::npos) break;
+        std::wstring slice = json.substr(objStart, objEnd - objStart + 1);
+        rbc::GlassCardInput c{};
+        c.x = ExtractJsonFloat(slice, L"x", 0.0f);
+        c.y = ExtractJsonFloat(slice, L"y", 0.0f);
+        c.width = ExtractJsonFloat(slice, L"width", 0.0f);
+        c.height = ExtractJsonFloat(slice, L"height", 0.0f);
+        c.cornerRadius = ExtractJsonFloat(slice, L"cornerRadius", 18.0f);
+        c.bezelWidth = ExtractJsonFloat(slice, L"bezelWidth", 24.0f);
+        c.glassDepth = ExtractJsonFloat(slice, L"glassDepth", 30.0f);
+        c.profileType = static_cast<uint32_t>(ExtractJsonFloat(slice, L"profileType", 0.0f));
+        c.capsuleMergeK = ExtractJsonFloat(slice, L"capsuleMergeK", 0.0f);
+        if (c.width > 1.0f && c.height > 1.0f) {
+            cards.push_back(c);
+        }
+        cursor = objEnd + 1;
+    }
+    return cards;
+}
+
+void LaunchLocalDaemonIfNeeded(rbc::DriverBridgeClient& client) {
+    if (client.PingHealth(120)) return;
+    wchar_t exePath[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return;
+    std::wstring dir(exePath);
+    size_t slash = dir.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return;
+    dir.resize(slash);
+    std::wstring daemonExe = dir + L"\\rbc-bridge-daemon.exe";
+    if (GetFileAttributesW(daemonExe.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(daemonExe.c_str(), nullptr, nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, dir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+bool IsWindowFullyOccluded(HWND hwnd) {
+    if (IsIconic(hwnd) || !IsWindowVisible(hwnd)) return true;
+
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) {
+        return true;
+    }
+
+    RECT selfRect{};
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &selfRect, sizeof(selfRect)))) {
+        GetWindowRect(hwnd, &selfRect);
+    }
+
+    for (HWND prev = GetWindow(hwnd, GW_HWNDPREV); prev != nullptr; prev = GetWindow(prev, GW_HWNDPREV)) {
+        if (!IsWindowVisible(prev) || IsIconic(prev)) continue;
+        BOOL prevCloaked = FALSE;
+        DwmGetWindowAttribute(prev, DWMWA_CLOAKED, &prevCloaked, sizeof(prevCloaked));
+        if (prevCloaked) continue;
+
+        LONG exStyle = GetWindowLongW(prev, GWL_EXSTYLE);
+        if ((exStyle & WS_EX_TRANSPARENT) || (exStyle & WS_EX_LAYERED)) continue;
+
+        RECT otherRect{};
+        if (FAILED(DwmGetWindowAttribute(prev, DWMWA_EXTENDED_FRAME_BOUNDS, &otherRect, sizeof(otherRect)))) {
+            GetWindowRect(prev, &otherRect);
+        }
+
+        if (otherRect.left <= selfRect.left && otherRect.top <= selfRect.top &&
+            otherRect.right >= selfRect.right && otherRect.bottom >= selfRect.bottom) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ShowTrayContextMenu(HWND hwnd, bool captureExcluded) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | (captureExcluded ? 0 : MF_CHECKED),
+                kCmdToggleDemoMode, L"演示/截图可见模式 (Toggle Demo Capture)");
+    AppendMenuW(menu, MF_STRING, kCmdRestartDaemon, L"重启本地守护进程 (Restart Bridge Daemon)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdExit, L"退出 RAMBlockCache Host");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+}
+
+LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<AppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_NCCREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    case WM_NCHITTEST: {
+        LRESULT hit = DefWindowProcW(hwnd, msg, wParam, lParam);
+        if (hit == HTCLIENT) {
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd, &pt);
+            if (pt.y < 36) return HTCAPTION;
+        }
+        return hit;
+    }
+    case WM_SIZE: {
+        if (state && wParam != SIZE_MINIMIZED) {
+            uint32_t w = LOWORD(lParam);
+            uint32_t h = HIWORD(lParam);
+            state->compositor.Resize(w, h);
+            state->webview.Resize(w, h);
+        }
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        auto* suggested = reinterpret_cast<RECT*>(lParam);
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                     suggested->right - suggested->left, suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        if (state) {
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if (mon != state->currentMonitor) {
+                state->currentMonitor = mon;
+                state->colorInfo = rbc::QueryMonitorColorInfo(mon);
+                state->capture.Initialize(state->compositor.GetDevice(), mon, state->colorInfo.isHdrActive);
+            }
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_MOUSEWHEEL: {
+        if (state) {
+            state->webview.ForwardMouseMessage(msg, wParam, lParam);
+            if (msg == WM_LBUTTONDOWN && state->compositor.GetWidth() > 0 && state->compositor.GetHeight() > 0) {
+                float nx = static_cast<float>(GET_X_LPARAM(lParam)) / state->compositor.GetWidth();
+                float ny = static_cast<float>(GET_Y_LPARAM(lParam)) / state->compositor.GetHeight();
+                state->renderer.InjectWaveImpulse(nx, ny, 0.055f, 0.28f);
+            }
+        }
+        return 0;
+    }
+    case kTrayMsgId: {
+        if (state && (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU)) {
+            ShowTrayContextMenu(hwnd, state->compositor.IsCaptureExcluded());
+        } else if (LOWORD(lParam) == WM_LBUTTONDBLCLK) {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+        return 0;
+    }
+    case WM_COMMAND: {
+        if (state && LOWORD(wParam) == kCmdToggleDemoMode) {
+            state->compositor.SetCaptureExclusion(!state->compositor.IsCaptureExcluded());
+        } else if (state && LOWORD(wParam) == kCmdRestartDaemon) {
+            LaunchLocalDaemonIfNeeded(state->bridgeClient);
+        } else if (LOWORD(wParam) == kCmdExit) {
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    }
+    case WM_DESTROY:
+        if (state && state->trayIcon.cbSize != 0) {
+            Shell_NotifyIconW(NIM_DELETE, &state->trayIcon);
+        }
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = MainWndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.lpszClassName = kWindowClassName;
+    RegisterClassExW(&wc);
+
+    AppState state{};
+    QueryPerformanceFrequency(&state.qpcFreq);
+    QueryPerformanceCounter(&state.lastQpc);
+
+    LaunchLocalDaemonIfNeeded(state.bridgeClient);
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_NOREDIRECTIONBITMAP,
+        kWindowClassName,
+        L"RAMBlockCache V11.0",
+        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820,
+        nullptr, nullptr, hInst, &state
+    );
+    if (!hwnd) {
+        CoUninitialize();
+        return 1;
+    }
+
+    state.trayIcon.cbSize = sizeof(NOTIFYICONDATAW);
+    state.trayIcon.hWnd = hwnd;
+    state.trayIcon.uID = 1;
+    state.trayIcon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    state.trayIcon.uCallbackMessage = kTrayMsgId;
+    state.trayIcon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(state.trayIcon.szTip, L"RAMBlockCache V11.0");
+    Shell_NotifyIconW(NIM_ADD, &state.trayIcon);
+
+    state.currentMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    state.colorInfo = rbc::QueryMonitorColorInfo(state.currentMonitor);
+
+    if (!state.compositor.Initialize(hwnd, 1280, 820, state.colorInfo.isHdrActive)) {
+        CoUninitialize();
+        return 2;
+    }
+    state.capture.Initialize(state.compositor.GetDevice(), state.currentMonitor, state.colorInfo.isHdrActive);
+    state.renderer.Initialize(state.compositor.GetDevice(), state.compositor.GetContext(), nullptr);
+
+    state.renderer.UpdateCards({
+        { 24.0f, 24.0f, 1232.0f, 772.0f, 20.0f, 24.0f, 30.0f, 0, 0.0f }
+    });
+
+    state.webview.Initialize(
+        hwnd,
+        state.compositor.GetDCompDevice(),
+        state.compositor.GetWebVisual(),
+        L"http://127.0.0.1:5199/",
+        [&state](const std::wstring& json) {
+            auto parsed = ParseGlassRoiMessage(json);
+            if (!parsed.empty()) {
+                state.renderer.UpdateCards(parsed);
+            }
+        }
+    );
+
+    ShowWindow(hwnd, nCmdShow);
+
+    MSG msg{};
+    bool running = true;
+    while (running) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                running = false;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!running) break;
+
+        WaitForSingleObjectEx(state.compositor.GetFrameWaitable(), 16, TRUE);
+
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        float dt = static_cast<float>(now.QuadPart - state.lastQpc.QuadPart) /
+                   static_cast<float>(state.qpcFreq.QuadPart);
+        state.lastQpc = now;
+
+        const bool occluded = IsWindowFullyOccluded(hwnd);
+        RECT winRect{};
+        GetClientRect(hwnd, &winRect);
+        MapWindowPoints(hwnd, nullptr, reinterpret_cast<LPPOINT>(&winRect), 2);
+
+        ID3D11ShaderResourceView* desktopSrv = nullptr;
+        bool dirty = false;
+        if (!occluded) {
+            state.capture.AcquireLatestFrame(winRect, &desktopSrv, dirty);
+        }
+
+        ID3D11RenderTargetView* rtv = nullptr;
+        if (state.compositor.BeginFrame(&rtv)) {
+            if (state.renderer.RenderFrame(rtv, desktopSrv,
+                                           state.capture.GetScreenWidth(), state.capture.GetScreenHeight(),
+                                           static_cast<float>(winRect.left), static_cast<float>(winRect.top),
+                                           state.compositor.GetWidth(), state.compositor.GetHeight(),
+                                           state.colorInfo.sdrWhiteScale, dt, occluded, dirty)) {
+                state.compositor.EndFrameAndPresent(false);
+            }
+        }
+    }
+
+    state.webview.Shutdown();
+    state.capture.Shutdown();
+    CoUninitialize();
+    return 0;
+}

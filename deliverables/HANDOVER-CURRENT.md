@@ -6,18 +6,67 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 308**
+> **下一个可用编号 = 309**
 
 ---
 
 ## §0 一句话状态
 
-**Setup 安装包已修掉两个用户点名缺陷并重新签名：`dist\RAMBlockCache-Setup.exe` = 279,057,752 B / sha256 `e5376f50b08f383eb5df60e4d135cf4bfaf2d0e7cb966be1358ec25fd3039764` / 签名 Valid；payload 四件全部 Valid。目标机（11-30 报「引擎退出码 1」那台）**尚未用新包验证**。`0x7F` 原始触发负载（删 901 MB + 同量级复制×2 轮）仍未跑——低 IO 版 11-28 已测出 `P4=100%` / `crash=False`，口径是「未复现」而非「已修复」。现场 `ResumeLetters=D` 残留待收尾。**
+**⚠ 2026-11-30 21:42 起仓库已执行 V11.0 完整覆盖（详见 §0.5）：38/38 文件落地、SHA256 全验、4 项 V10 遗留已隔离；当前 web 侧 14 个 TS 错误 + 3 处构建链断裂（sln / tsconfig.bridge / package.json bridge 脚本）属**预期接线缺口，未修**，未提交。**
+
+**（V11 覆盖之前的状态）Setup 安装包已修掉两个用户点名缺陷并重新签名：`dist\RAMBlockCache-Setup.exe` = 279,057,752 B / sha256 `e5376f50b08f383eb5df60e4d135cf4bfaf2d0e7cb966be1358ec25fd3039764` / 签名 Valid；payload 四件全部 Valid。目标机（11-30 报「引擎退出码 1」那台）**尚未用新包验证**。`0x7F` 原始触发负载（删 901 MB + 同量级复制×2 轮）仍未跑——低 IO 版 11-28 已测出 `P4=100%` / `crash=False`，口径是「未复现」而非「已修复」。现场 `ResumeLetters=D` 残留待收尾。**
 
 现场实测（2026-11-30 20:3x，boot = 11-30 20:17:27）：
 `FilterArmed=0`（已被 `logon_disarm` 自动清零，无需人工恢复）/ `DeploySeq=DeployAck=62` /
 `BootFailCount=0` / `Features\Flags=0` / `WriteBack=0` / `CachePagingIo=0` / `BlockSize=4096` /
 `UpperFilters=volsnap,RAMBlockCache` / 服务 `Running` / `ResumeLetters=D`（**残留**）。
+
+---
+
+## §0.5 V11.0 覆盖包已执行（2026-11-30 21:42）
+
+用户令「完全覆盖，你只需要执行」。包 = `C:\Users\陈\Downloads\RAMBlockCache_V11_0_Complete_Override_Package-v2.zip`
+（38 文件 / 162,145 B），经包自带 `tools/v11/apply_v11_migration.ps1 -RepoRoot . -PackageRoot <解压目录>` 执行。
+
+**结果（逐项实测，非自述）**
+
+| 项 | 结果 |
+|---|---|
+| zip 完整性 | `SHA256SUMS.txt` 37 条 → **OK=37 / BAD=0 / MISSING=0** |
+| 覆盖落地 | **38/38 文件到位，哈希逐字节匹配（OK=38 / DIFF=0）** |
+| 编码契约 | V11 的 38 文件 **零违规**（`.ps1` BOM+CRLF / `.cmd` ASCII 无 BOM+CRLF / `.py` 无 BOM+LF） |
+| V10 隔离 | 4 项移入 `_legacy_quarantine_v10_20261130_214230/`，原位置已清空（4/4 核对） |
+
+隔离的 4 项 V10 遗留：
+`src/ui/controller/RAMBlockCache.Controller`（WPF 工程）· `src/ui/web/bridge/server`（Node 桥接）·
+`src/ui/web/src/components/LiquidGlassFilter.tsx` · `src/ui/web/src/hooks/useLiquidWave.ts`
+
+**校验器已知缺陷（不是包问题）**：`tools/v11/verify_encoding_contracts.py <RepoRoot>` 递归扫全仓，
+把 `archive/` 下历史文件（非本次覆盖）判成 FAIL 并 `throw`。对 V11 的 38 文件单独校验 = **0 违规**。
+
+**当前断链（架构替换的预期代价，**未修**，属接线范围）**
+
+| 位置 | 现象（实测） |
+|---|---|
+| `src/ui/web` `tsc --noEmit` | **14 个 TS 错误**：`App.tsx` 3 处（`LiquidGlassFilter`/`useLiquidWave` 模块缺失 + `useNativeGlassSync(rootRef)` 签名不匹配）；4 个 V10 测试文件引用已隔离模块 |
+| `tsconfig.bridge.json` | `include=['bridge/server','bridge/bridge-env.d.ts']` 路径已空 ⇒ `npm run typecheck:bridge` 必失败 |
+| `build\RAMBlockCache.sln:6/:8` | 引用已隔离的 `RAMBlockCache.Controller` 与 `.Tests` ⇒ `build.ps1 -Target ui` 必失败 |
+| `package.json` `bridge` 脚本 | 指向已隔离的 `bridge/server/index.ts` |
+| `appWiring.contract.test.ts` W1–W3 | 绑定 V10 API（`useNativeGlassSync(rootRef)` + `rbc-host-dcomp`）与 V11 新签名不符 |
+| **`build.ps1 -Target gates`** | **FAIL：32 条**，全部来自 `check_proto_sync.py` —— 它仍在找已隔离的 V10 文件（`Models.cs` ↔ `RB_EVENT_LIST`、`DriverService.cs` ↔ `RB_STATS2`/`RB2_VOLSTATUS_LIST`、`bridge/server/index.ts`、`log-sink.ts`、`Controller\Version.cs`、`RbFeature.cs` 的 `VolReasonText` reason 6–10）。**`check_ps_syntax` PASS（files 96 / fail=0）、Gate22 PASS（max=307 next=308）** |
+
+**V11 引入的架构替换**：WPF controller → `src/host-native/`（C++ D3D11+DComp+WebView2 宿主）；
+Node `bridge/server` → `src/bridge-daemon/`（Rust，监听 127.0.0.1:5199）；
+前端 `useNativeGlassSync` 改为只发 `RBC_GLASS_ROI_SYNC` 与收 `RBC_APCA_POLARITY`，渲染移交原生层。
+
+**隔离目录已删除**（2026-11-30 21:49，用户指令）：`_legacy_quarantine_v10_20261130_214230`
+（376 MB / 1,530 文件）。删前逐项核实：**85 个是源码/配置（全部在 git HEAD 1254e57 里）**，
+1,445 个是 `bin/`（1,189）+ `obj/`（256）构建产物，**OTHER = 0**（无源码、无配置）。
+`.gitignore:111` 已加 `_legacy_quarantine_v10_*/`。
+
+**回滚方式**：`git checkout -- .` —— 85 个 V10 源码可直接恢复（已核 `git ls-tree` 计数 = 85）；
+或 `git reset --hard 1254e57`。**不再需要移动隔离目录**（已删）。
+**未提交**（R1）。
 
 ---
 
@@ -186,6 +235,11 @@ deliverables\RB-write-load.cmd
 | 6 | `RB-write-load.ps1` 的 `P5` 判据与 `-ArmFirst` 冲突 | 武装后 `P5` 必 FAIL（`rc=3`），属预期 | 若要消除，需让 P5 接受 `FilterArmed=1` |
 | 7 | 观察期巡检只到 2026-12-12 | 到期后无人看守 | 到期前续期或改判据 |
 | 8 | `src\driver\x64\Release\*.sys`（`94ace666…`）≠ `dist`（`82b2a89b…`） | 易被误当部署件 | 部署只认 `dist`（见 §5） |
+| **9** | **V11 覆盖后 web 侧 14 个 TS 错误** | `tsc --noEmit` 不通过 ⇒ `npm run build` 失败 | 接线：`App.tsx` 去掉 `LiquidGlassFilter`/`useLiquidWave`、改 `useNativeGlassSync` 调用形态；处理 4 个 V10 遗留测试 |
+| **10** | **V11 覆盖后 3 处构建链断裂** | `build -Target ui` / `typecheck:bridge` / `npm run bridge` 必失败 | 改 `build\RAMBlockCache.sln`（移除 controller 两项目）或恢复项目；改 `tsconfig.bridge.json` include；改 `package.json` 的 `bridge` 脚本 |
+| **11** | **`appWiring.contract.test.ts` W1–W3 绑定 V10 API** | 与 V11 新签名冲突，测试必红 | 按 V11 契约重写或删除该契约文件 |
+| **12** | **`src\host-native\` 与 `src\bridge-daemon\` 未登记进构建** | `build\build.ps1` 不会编译它们 | 按 `INTEGRATION_ANCHORS.md` §2.3 登记 `build\sources.manifest.json`，或走 `setup\Build-OfflineInstallerBundle.ps1` |
+| **13** | ~~`_legacy_quarantine_v10_*` 未被 gitignore~~ | — | ✅ **已处理（2026-11-30 21:49）**：`.gitignore:111` 加规则 + 目录已删（85 源码在 HEAD 可恢复，1,445 个 bin/obj 产物已清） |
 
 ---
 

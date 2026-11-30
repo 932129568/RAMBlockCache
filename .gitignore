@@ -106,3 +106,6 @@ src/ctl/test_*.exe
 # P1 前基线快照的构建产物（一次性 asan/test exe，同目录的 .c/.patch 源码基线仍入库）
 deliverables/c-plan-baseline/**/*.exe
 deliverables/c-plan-baseline/**/*.pdb
+
+# V11.0 覆盖：V10 遗留代码隔离目录（一次性迁移产物，不入库）
+_legacy_quarantine_v10_*/

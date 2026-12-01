@@ -59,6 +59,9 @@ extern "C" {
 typedef uint64_t rb_u64;
 typedef int64_t  rb_i64;
 typedef uint32_t rb_u32;
+#if !defined(RB_KERNEL_BUILD) && !defined(_MSC_VER) && !defined(LONG)
+typedef int32_t LONG;
+#endif
 typedef int (*rb_writeback_fn)(void *user_ctx, rb_u64 file_id,
                                rb_u64 offset, const void *data, size_t len);
 typedef int (*rb_readback_fn)(void *user_ctx, rb_u64 file_id,

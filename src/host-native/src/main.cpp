@@ -96,6 +96,10 @@ void LaunchLocalDaemonIfNeeded(rbc::DriverBridgeClient& client) {
                        CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, dir.c_str(), &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        for (int attempt = 0; attempt < 15; ++attempt) {
+            if (client.PingHealth(60)) break;
+            Sleep(40);
+        }
     }
 }
 
@@ -300,7 +304,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         state.compositor.GetDCompDevice(),
         state.compositor.GetWebVisual(),
         L"http://127.0.0.1:5199/",
-        [&state](const std::wstring& json) {
+        [&state, hwnd](const std::wstring& json) {
+            if (json.find(L"rbc-win-drag") != std::wstring::npos) {
+                ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                return;
+            }
+            if (json.find(L"rbc-win-min") != std::wstring::npos) {
+                ShowWindow(hwnd, SW_MINIMIZE);
+                return;
+            }
+            if (json.find(L"rbc-win-max") != std::wstring::npos) {
+                ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                return;
+            }
+            if (json.find(L"rbc-win-close") != std::wstring::npos) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                return;
+            }
             auto parsed = ParseGlassRoiMessage(json);
             if (!parsed.empty()) {
                 state.renderer.UpdateCards(parsed);

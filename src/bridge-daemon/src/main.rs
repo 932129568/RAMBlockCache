@@ -1,6 +1,6 @@
 //! RAMBlockCache V11.0 - Single-Process Native Rust Control & Telemetry Daemon
 //! Eliminates Node >= 27.0.0-alpha runtime dependency, keeps 127.0.0.1:5199 compatibility,
-//! serves static Web UI assets + full control/telemetry JSON endpoints + Game/Memory Yield policy.
+//! serves static Web UI assets + real Win32 DeviceIoControl (/rb/rpc & /api/*) + Game/Memory Yield policy.
 
 use std::env;
 use std::fs;
@@ -10,6 +10,25 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const RB_MSG_SIZE: usize = 8224;
+const RB_MSG_HEADER_SIZE: usize = 16;
+const IOCTL_RB_REQUEST: u32 = (0x00000022u32 << 16) | (0x800u32 << 2);
+
+const RB_MSG_GET_STATS: u32 = 1;
+const RB_MSG_SET_CONFIG: u32 = 2;
+const RB_MSG_FLUSH: u32 = 3;
+const RB_MSG_GET_CONFIG: u32 = 4;
+const RB_MSG_EXIT_SAFE_MODE: u32 = 5;
+const RB_MSG_SET_VOLUME: u32 = 6;
+const RB_MSG_GET_VOLUMES: u32 = 7;
+const RB_MSG_ATTACH_VOLUME: u32 = 8;
+const RB_MSG_GET_LOG: u32 = 9;
+const RB_MSG_GET_VERSION: u32 = 10;
+const RB_MSG_PANIC: u32 = 11;
+const RB_MSG_PANIC_CLEAR: u32 = 12;
+const RB_MSG_INVALIDATE_RANGE: u32 = 13;
+const RB_MSG_GET_EVENTS: u32 = 14;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -37,6 +56,13 @@ pub struct PolicyState {
     pub total_ram_mb: u64,
     pub yield_threshold_mb: u64,
     pub driver_connected: bool,
+}
+
+#[derive(Debug)]
+enum IoctlError {
+    DriverAbsent(u32),
+    AccessDenied(u32),
+    Failed(u32, String),
 }
 
 fn query_memory_mb() -> (u64, u64) {
@@ -69,29 +95,461 @@ fn is_fullscreen_game_active() -> bool {
     false
 }
 
-fn probe_kernel_driver() -> bool {
+fn send_rb_ioctl(method: u32, payload_init: &[u8]) -> Result<(i32, Vec<u8>), IoctlError> {
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+            ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE,
         };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ,
+            GENERIC_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
         let device_path: Vec<u16> = "\\\\.\\RAMBlockCache\0".encode_utf16().collect();
         let handle = CreateFileW(
             device_path.as_ptr(),
-            0,
+            GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             std::ptr::null(),
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
             std::ptr::null_mut(),
         );
-        if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
-            CloseHandle(handle);
-            return true;
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            let err = GetLastError();
+            if err == ERROR_ACCESS_DENIED {
+                return Err(IoctlError::AccessDenied(err));
+            }
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                return Err(IoctlError::DriverAbsent(err));
+            }
+            return Err(IoctlError::Failed(
+                err,
+                format!("CreateFileW(\\\\.\\RAMBlockCache) failed with Win32={}", err),
+            ));
+        }
+
+        let mut buf = vec![0u8; RB_MSG_SIZE];
+        buf[0..4].copy_from_slice(&method.to_le_bytes());
+        buf[4..8].copy_from_slice(&(RB_MSG_SIZE as u32).to_le_bytes());
+        let copy_len = payload_init.len().min(RB_MSG_SIZE - RB_MSG_HEADER_SIZE);
+        if copy_len > 0 {
+            buf[RB_MSG_HEADER_SIZE..RB_MSG_HEADER_SIZE + copy_len]
+                .copy_from_slice(&payload_init[..copy_len]);
+        }
+
+        let mut returned: u32 = 0;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_RB_REQUEST,
+            buf.as_ptr() as *const _,
+            RB_MSG_SIZE as u32,
+            buf.as_mut_ptr() as *mut _,
+            RB_MSG_SIZE as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        let err = if ok == 0 { GetLastError() } else { 0 };
+        CloseHandle(handle);
+
+        if ok == 0 {
+            return Err(IoctlError::Failed(
+                err,
+                format!("DeviceIoControl(method={}) failed with Win32={}", method, err),
+            ));
+        }
+        let status = i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        Ok((status, buf))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (method, payload_init);
+        Err(IoctlError::DriverAbsent(2))
+    }
+}
+
+fn probe_kernel_driver() -> bool {
+    send_rb_ioctl(RB_MSG_GET_VERSION, &[]).is_ok()
+}
+
+#[inline]
+fn read_u32(b: &[u8], off: usize) -> u32 {
+    if off + 4 > b.len() {
+        return 0;
+    }
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn read_i32(b: &[u8], off: usize) -> i32 {
+    if off + 4 > b.len() {
+        return 0;
+    }
+    i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn read_u64(b: &[u8], off: usize) -> u64 {
+    if off + 8 > b.len() {
+        return 0;
+    }
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+fn read_utf16_z(b: &[u8], off: usize, max_wchars: usize) -> String {
+    let mut units = Vec::with_capacity(max_wchars);
+    for i in 0..max_wchars {
+        let p = off + i * 2;
+        if p + 2 > b.len() {
+            break;
+        }
+        let u = u16::from_le_bytes([b[p], b[p + 1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
         }
     }
-    false
+    out
+}
+
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{}\"", key);
+    let idx = json.find(&pat)?;
+    let rest = &json[idx + pat.len()..];
+    let colon = rest.find(':')?;
+    let val_str = rest[colon + 1..].trim_start();
+    let end = val_str
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(val_str.len());
+    if end == 0 {
+        return None;
+    }
+    val_str[..end].parse::<u64>().ok()
+}
+
+fn extract_json_str<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{}\"", key);
+    let idx = json.find(&pat)?;
+    let rest = &json[idx + pat.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let inner = &after[1..];
+    let end = inner.find('"')?;
+    Some(&inner[..end])
+}
+
+fn decode_version_json(data: &[u8]) -> String {
+    let proto = read_u32(data, 0);
+    let major = read_u32(data, 4);
+    let minor = read_u32(data, 8);
+    let build = read_u32(data, 12);
+    let is_blk = read_u32(data, 16);
+    let rsvd = read_u32(data, 20);
+    let flags = read_u64(data, 24);
+    let name = json_escape(&read_utf16_z(data, 32, 16));
+    let test_signed = read_u32(data, 64);
+    let rsvd2 = read_u32(data, 68);
+    let signer = json_escape(&read_utf16_z(data, 72, 32));
+    format!(
+        r#"{{"ProtocolVersion":{},"Major":{},"Minor":{},"Build":{},"IsBlockFilter":{},"Reserved":{},"DriverFlags":{},"Name":"{}","TestSigned":{},"Reserved2":{},"Signer":"{}"}}"#,
+        proto, major, minor, build, is_blk, rsvd, flags, name, test_signed, rsvd2, signer
+    )
+}
+
+fn decode_stats_json(data: &[u8]) -> String {
+    let mut stripe_read = String::from("[");
+    let mut stripe_write = String::from("[");
+    for i in 0..64 {
+        if i > 0 {
+            stripe_read.push(',');
+            stripe_write.push(',');
+        }
+        stripe_read.push_str(&read_u64(data, 152 + i * 8).to_string());
+        stripe_write.push_str(&read_u64(data, 664 + i * 8).to_string());
+    }
+    stripe_read.push(']');
+    stripe_write.push(']');
+
+    format!(
+        concat!(
+            r#"{{"ReadReq":{},"ReadHit":{},"ReadBytes":{},"ReadHitBytes":{},"#,
+            r#""WriteReq":{},"WriteBytes":{},"WriteCached":{},"WbFlush":{},"WbBytes":{},"#,
+            r#""EvictBytes":{},"CurBytes":{},"DirtyBytes":{},"ChunkCount":{},"#,
+            r#""InstanceCount":{},"CacheSizeMB":{},"EffectiveCacheMB":{},"WriteBackMode":{},"#,
+            r#""Enabled":{},"SafeMode":{},"RmwReads":{},"TrimCount":{},"#,
+            r#""IdleReclaimBytes":{},"LostDirtyBytes":{},"#,
+            r#""StripeRead":{},"StripeWrite":{},"StripeCount":{},"PressureLevel":{},"#,
+            r#""DynamicLimitMB":{},"AvailablePhysMB":{},"PeakBytes":{},"#,
+            r#""ReadaheadBytes":{},"ReadaheadHitBytes":{},"PressureShrinkBytes":{},"ReadaheadActive":{},"#,
+            r#""PanicActive":{},"BootFails":{},"DirtySnapshotMB":{},"#,
+            r#""CacheReadLatencyUs":{},"DiskReadLatencyUs":{},"#,
+            r#""CacheReadLatP50Us":{},"CacheReadLatP95Us":{},"CacheReadLatP99Us":{},"#,
+            r#""DiskReadLatP50Us":{},"DiskReadLatP95Us":{},"DiskReadLatP99Us":{},"#,
+            r#""EngineBlockSize":{},"GeometryRebuildCount":{},"GeometryRebuildLastStatus":{},"GeometryRebuildInProgress":{},"LastGeometryRebuildUtc":{}}}"#
+        ),
+        read_u64(data, 0),
+        read_u64(data, 8),
+        read_u64(data, 16),
+        read_u64(data, 24),
+        read_u64(data, 32),
+        read_u64(data, 40),
+        read_u64(data, 48),
+        read_u64(data, 56),
+        read_u64(data, 64),
+        read_u64(data, 72),
+        read_u64(data, 80),
+        read_u64(data, 88),
+        read_u64(data, 96),
+        read_u32(data, 104),
+        read_u32(data, 108),
+        read_u32(data, 112),
+        read_u32(data, 116),
+        read_u32(data, 120),
+        read_u32(data, 124),
+        read_u32(data, 128),
+        read_u32(data, 132),
+        read_u64(data, 136),
+        read_u64(data, 144),
+        stripe_read,
+        stripe_write,
+        read_u32(data, 1176),
+        read_u32(data, 1180),
+        read_u32(data, 1184),
+        read_u64(data, 1192),
+        read_u64(data, 1200),
+        read_u64(data, 1208),
+        read_u64(data, 1216),
+        read_u64(data, 1224),
+        read_u32(data, 1232),
+        read_u32(data, 1236),
+        read_u32(data, 1240),
+        read_u32(data, 1244),
+        read_u32(data, 1248),
+        read_u32(data, 1252),
+        read_u32(data, 1256),
+        read_u32(data, 1260),
+        read_u32(data, 1264),
+        read_u32(data, 1268),
+        read_u32(data, 1272),
+        read_u32(data, 1276),
+        read_u32(data, 1280),
+        read_u32(data, 1284),
+        read_u32(data, 1288),
+        read_u32(data, 1292),
+        read_u64(data, 1296),
+    )
+}
+
+fn decode_config_json(data: &[u8]) -> String {
+    let mut vols = Vec::new();
+    for i in 0..8 {
+        let s = read_utf16_z(data, 64 + i * 8, 4);
+        if !s.is_empty() {
+            vols.push(format!("\"{}\"", json_escape(&s)));
+        }
+    }
+    format!(
+        concat!(
+            r#"{{"Enabled":{},"ReadCacheEnabled":{},"WriteCacheEnabled":{},"WriteBack":{},"#,
+            r#""CacheSizeMB":{},"FlushIntervalMs":{},"DirtyHighPct":{},"DirtyLowPct":{},"#,
+            r#""SystemVolumeCached":{},"IdleReclaimEnabled":{},"IdleReclaimSec":{},"ParallelFlush":{},"#,
+            r#""CachePagingIo":{},"WriteRelease":{},"Frozen":{},"IdleFlush":{},"#,
+            r#""VolumeFilter":[{}],"ReadaheadEnabled":{},"ReadaheadWindowKB":{},"#,
+            r#""AutoMemory":{},"MemReserveMB":{},"AutoUsePct":{},"BlockSize":{},"TinyLFU":{}}}"#
+        ),
+        read_u32(data, 0),
+        read_u32(data, 4),
+        read_u32(data, 8),
+        read_u32(data, 12),
+        read_u32(data, 16),
+        read_u32(data, 20),
+        read_u32(data, 24),
+        read_u32(data, 28),
+        read_u32(data, 32),
+        read_u32(data, 36),
+        read_u32(data, 40),
+        read_u32(data, 44),
+        read_u32(data, 48),
+        read_u32(data, 52),
+        read_u32(data, 56),
+        read_u32(data, 60),
+        vols.join(","),
+        read_u32(data, 128),
+        read_u32(data, 132),
+        read_u32(data, 136),
+        read_u32(data, 140),
+        read_u32(data, 144),
+        read_u32(data, 148),
+        read_u32(data, 152),
+    )
+}
+
+fn decode_volumes_json(data: &[u8]) -> String {
+    let count = read_u32(data, 0).min(8) as usize;
+    let mut items = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = 8 + i * 56;
+        let letter = read_utf16_z(data, base, 1);
+        items.push(format!(
+            r#"{{"Letter":"{}","Attached":{},"ReadEnabled":{},"WriteEnabled":{},"IsSystem":{},"CapacityMB":{},"FreeMB":{},"Bound":{},"WriteMode":{},"LogicalSectorBytes":{},"PhysicalSectorBytes":{}}}"#,
+            json_escape(&letter),
+            read_u32(data, base + 4),
+            read_u32(data, base + 8),
+            read_u32(data, base + 12),
+            read_u32(data, base + 16),
+            read_u64(data, base + 24),
+            read_u64(data, base + 32),
+            read_u32(data, base + 40),
+            read_u32(data, base + 44),
+            read_u32(data, base + 48),
+            read_u32(data, base + 52),
+        ));
+    }
+    format!(r#"{{"Count":{},"Items":[{}]}}"#, count, items.join(","))
+}
+
+fn decode_logs_json(data: &[u8]) -> String {
+    let count = read_u32(data, 0).min(64) as usize;
+    let cursor = read_u32(data, 4);
+    let mut items = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = 8 + i * 120;
+        let ticks = read_u64(data, base);
+        let level = read_u32(data, base + 8);
+        let src = read_u32(data, base + 12);
+        let status = read_i32(data, base + 16);
+        let text = json_escape(&read_utf16_z(data, base + 20, 48));
+        items.push(format!(
+            r#"{{"Ticks":{},"Level":{},"Src":{},"Status":{},"Text":"{}"}}"#,
+            ticks, level, src, status, text
+        ));
+    }
+    format!(r#"{{"Count":{},"Cursor":{},"Items":[{}]}}"#, count, cursor, items.join(","))
+}
+
+fn decode_events_json(data: &[u8]) -> String {
+    let cursor = read_u64(data, 0);
+    let count = read_u32(data, 8).min(64) as usize;
+    let rsvd = read_u32(data, 12);
+    let mut items = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = 16 + i * 128;
+        let seq = read_u64(data, base);
+        let op_type = read_u32(data, base + 8);
+        let percent = read_u32(data, base + 12);
+        let cancelable = read_u32(data, base + 16);
+        let phase = read_u32(data, base + 20);
+        let recovered = read_u64(data, base + 24);
+        let stage = json_escape(&read_utf16_z(data, base + 32, 48));
+        items.push(format!(
+            r#"{{"Seq":{},"OpType":{},"Percent":{},"Cancelable":{},"Phase":{},"RecoveredBytes":{},"StageText":"{}"}}"#,
+            seq, op_type, percent, cancelable, phase, recovered, stage
+        ));
+    }
+    format!(
+        r#"{{"Cursor":{},"Count":{},"Reserved":{},"Items":[{}]}}"#,
+        cursor,
+        count,
+        rsvd,
+        items.join(",")
+    )
+}
+
+fn encode_config_payload(body: &str) -> [u8; 156] {
+    let mut out = [0u8; 156];
+    let fields: [(&str, usize); 22] = [
+        ("Enabled", 0),
+        ("ReadCacheEnabled", 4),
+        ("WriteCacheEnabled", 8),
+        ("WriteBack", 12),
+        ("CacheSizeMB", 16),
+        ("FlushIntervalMs", 20),
+        ("DirtyHighPct", 24),
+        ("DirtyLowPct", 28),
+        ("SystemVolumeCached", 32),
+        ("IdleReclaimEnabled", 36),
+        ("IdleReclaimSec", 40),
+        ("ParallelFlush", 44),
+        ("CachePagingIo", 48),
+        ("WriteRelease", 52),
+        ("Frozen", 56),
+        ("IdleFlush", 60),
+        ("ReadaheadEnabled", 128),
+        ("ReadaheadWindowKB", 132),
+        ("AutoMemory", 136),
+        ("MemReserveMB", 140),
+        ("AutoUsePct", 144),
+        ("BlockSize", 148),
+    ];
+    for (k, off) in fields {
+        if let Some(v) = extract_json_u64(body, k) {
+            out[off..off + 4].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+    }
+    if let Some(v) = extract_json_u64(body, "TinyLFU") {
+        out[152..156].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    out
+}
+
+fn encode_volume_op_payload(body: &str, attach_mode: bool) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    if let Some(letter) = extract_json_str(body, "Letter") {
+        if let Some(ch) = letter.chars().next() {
+            let u = ch as u16;
+            out[0..2].copy_from_slice(&u.to_le_bytes());
+        }
+    }
+    let key2 = if attach_mode { "Attach" } else { "ReadEnabled" };
+    if let Some(v) = extract_json_u64(body, key2) {
+        out[4..8].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    let key3 = if attach_mode { "ReadEnabled" } else { "WriteEnabled" };
+    if let Some(v) = extract_json_u64(body, key3) {
+        out[8..12].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    let key4 = if attach_mode { "WriteEnabled" } else { "WriteMode" };
+    if let Some(v) = extract_json_u64(body, key4) {
+        out[12..16].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    if attach_mode {
+        if let Some(v) = extract_json_u64(body, "WriteMode") {
+            out[16..20].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+    }
+    out
 }
 
 fn resolve_web_root() -> PathBuf {
@@ -155,27 +613,168 @@ fn send_response(mut stream: TcpStream, status: &str, content_type: &str, body: 
     let _ = stream.write_all(body);
 }
 
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len: usize = 0;
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() > 128 * 1024 {
+                    return None;
+                }
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0).min(128 * 1024);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(hend) = header_end {
+                    if raw.len() >= hend + content_len {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let hend = header_end?;
+    let hdr_str = String::from_utf8_lossy(&raw[..hend - 4]);
+    let first_line = hdr_str.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let raw_path = parts.next()?.to_string();
+    let body_end = (hend + content_len).min(raw.len());
+    let body = String::from_utf8_lossy(&raw[hend..body_end]).into_owned();
+    Some((method, raw_path, body))
+}
+
+fn handle_rb_rpc(stream: TcpStream, req_body: &str) {
+    let Some(method_u64) = extract_json_u64(req_body, "method") else {
+        send_response(
+            stream,
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            br#"{"status":-1,"message":"missing method"}"#,
+        );
+        return;
+    };
+    let method = method_u64 as u32;
+    let payload: Vec<u8> = match method {
+        RB_MSG_SET_CONFIG => encode_config_payload(req_body).to_vec(),
+        RB_MSG_SET_VOLUME => encode_volume_op_payload(req_body, false).to_vec(),
+        RB_MSG_ATTACH_VOLUME => encode_volume_op_payload(req_body, true).to_vec(),
+        RB_MSG_INVALIDATE_RANGE => {
+            let mut p = [0u8; 24];
+            if let Some(letter) = extract_json_str(req_body, "Letter") {
+                if let Some(ch) = letter.chars().next() {
+                    p[0..2].copy_from_slice(&(ch as u16).to_le_bytes());
+                }
+            }
+            if let Some(off) = extract_json_u64(req_body, "Offset") {
+                p[8..16].copy_from_slice(&off.to_le_bytes());
+            }
+            if let Some(len) = extract_json_u64(req_body, "Length") {
+                p[16..24].copy_from_slice(&len.to_le_bytes());
+            }
+            p.to_vec()
+        }
+        RB_MSG_GET_EVENTS => {
+            let mut p = [0u8; 16];
+            let cursor = extract_json_u64(req_body, "Cursor").unwrap_or(0);
+            let max_c = extract_json_u64(req_body, "MaxCount").unwrap_or(64).min(64) as u32;
+            p[0..8].copy_from_slice(&cursor.to_le_bytes());
+            p[8..12].copy_from_slice(&max_c.to_le_bytes());
+            p.to_vec()
+        }
+        _ => Vec::new(),
+    };
+
+    match send_rb_ioctl(method, &payload) {
+        Ok((status, raw)) => {
+            let data = &raw[RB_MSG_HEADER_SIZE..];
+            let data_json = if status == 0 {
+                match method {
+                    RB_MSG_GET_VERSION => decode_version_json(data),
+                    RB_MSG_GET_STATS => decode_stats_json(data),
+                    RB_MSG_GET_CONFIG => decode_config_json(data),
+                    RB_MSG_GET_VOLUMES => decode_volumes_json(data),
+                    RB_MSG_GET_LOG => decode_logs_json(data),
+                    RB_MSG_GET_EVENTS => decode_events_json(data),
+                    _ => "null".to_string(),
+                }
+            } else {
+                "null".to_string()
+            };
+            let resp = format!(r#"{{"status":{},"data":{}}}"#, status, data_json);
+            send_response(stream, "200 OK", "application/json; charset=utf-8", resp.as_bytes());
+        }
+        Err(IoctlError::AccessDenied(w)) => {
+            let resp = format!(
+                r#"{{"status":-1,"win32":{},"message":"权限不足，需要管理员权限"}}"#,
+                w
+            );
+            send_response(stream, "403 Forbidden", "application/json; charset=utf-8", resp.as_bytes());
+        }
+        Err(IoctlError::DriverAbsent(w)) => {
+            let resp = format!(
+                r#"{{"status":-1,"win32":{},"message":"驱动未加载或桥接未以管理员运行"}}"#,
+                w
+            );
+            send_response(
+                stream,
+                "503 Service Unavailable",
+                "application/json; charset=utf-8",
+                resp.as_bytes(),
+            );
+        }
+        Err(IoctlError::Failed(w, msg)) => {
+            let resp = format!(
+                r#"{{"status":-1,"win32":{},"message":"{}"}}"#,
+                w,
+                json_escape(&msg)
+            );
+            send_response(
+                stream,
+                "500 Internal Server Error",
+                "application/json; charset=utf-8",
+                resp.as_bytes(),
+            );
+        }
+    }
+}
+
 fn handle_client(
     mut stream: TcpStream,
     start_time: Instant,
     web_root: &Path,
     cfg_lock: &Arc<Mutex<RuntimeConfig>>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    let Some((method, raw_path, req_body)) = read_http_request(&mut stream) else {
+        return;
     };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let raw_path = parts.next().unwrap_or("/");
     let path_only = raw_path.split('?').next().unwrap_or("/");
 
     if method == "OPTIONS" {
         send_response(stream, "204 No Content", "text/plain", b"");
+        return;
+    }
+
+    if method == "POST" && path_only == "/rb/rpc" {
+        handle_rb_rpc(stream, &req_body);
         return;
     }
 
@@ -192,7 +791,7 @@ fn handle_client(
         && policy.available_ram_mb < policy.yield_threshold_mb)
         || (cfg.game_mode_auto_yield && policy.game_mode_active);
 
-    if method == "GET" && path_only == "/api/health" {
+    if method == "GET" && (path_only == "/api/health" || path_only == "/rb/health") {
         let uptime_ms = start_time.elapsed().as_millis();
         let body = format!(
             r#"{{"ok":true,"version":"11.0.0","runtime":"native-rust-v11","nodeRequired":false,"uptimeMs":{},"driverConnected":{},"gameMode":{},"availRamMb":{},"totalRamMb":{}}}"#,
@@ -225,8 +824,12 @@ fn handle_client(
         } else {
             "user-mode-standby"
         };
+        let stats_json = match send_rb_ioctl(RB_MSG_GET_STATS, &[]) {
+            Ok((0, raw)) => decode_stats_json(&raw[RB_MSG_HEADER_SIZE..]),
+            _ => "null".to_string(),
+        };
         let body = format!(
-            r#"{{"ok":true,"version":"11.0.0","mode":"{}","driverConnected":{},"bootGuardDecision":"RB_BOOT_ALLOW_UNCONFIGURED","l2CheckpointSlots":2,"l2Crc32cEnabled":true,"gameModeActive":{},"memoryYieldTriggered":{},"availableRamMb":{},"totalRamMb":{},"glassQualityTier":"{}","translucency":{:.2}}}"#,
+            r#"{{"ok":true,"version":"11.0.0","mode":"{}","driverConnected":{},"gameModeActive":{},"memoryYieldTriggered":{},"availableRamMb":{},"totalRamMb":{},"glassQualityTier":"{}","translucency":{:.2},"driverStats":{}}}"#,
             mode_str,
             policy.driver_connected,
             policy.game_mode_active,
@@ -234,33 +837,41 @@ fn handle_client(
             policy.available_ram_mb,
             policy.total_ram_mb,
             cfg.glass_quality_tier,
-            cfg.translucency
+            cfg.translucency,
+            stats_json
         );
         send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
         return;
     }
 
     if method == "GET" && path_only == "/api/volumes" {
-        let body = format!(
-            r#"{{"ok":true,"driverConnected":{},"volumes":[]}}"#,
-            policy.driver_connected
-        );
-        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+        match send_rb_ioctl(RB_MSG_GET_VOLUMES, &[]) {
+            Ok((0, raw)) => {
+                let vols = decode_volumes_json(&raw[RB_MSG_HEADER_SIZE..]);
+                let body = format!(r#"{{"ok":true,"driverConnected":true,"data":{}}}"#, vols);
+                send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+            }
+            _ => {
+                let body = format!(
+                    r#"{{"ok":false,"driverConnected":{},"data":null}}"#,
+                    policy.driver_connected
+                );
+                send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+            }
+        }
         return;
     }
 
     if path_only == "/api/config" {
         if method == "POST" {
-            if let Some(body_idx) = req.find("\r\n\r\n") {
-                let payload = &req[body_idx + 4..];
-                if let Ok(mut guard) = cfg_lock.lock() {
-                    if payload.contains("\"minimal\"") {
-                        guard.glass_quality_tier = "minimal".to_string();
-                    } else if payload.contains("\"premium\"") {
-                        guard.glass_quality_tier = "premium".to_string();
-                    } else if payload.contains("\"standard\"") {
-                        guard.glass_quality_tier = "standard".to_string();
+            if let Ok(mut guard) = cfg_lock.lock() {
+                if let Some(tier) = extract_json_str(&req_body, "glassQualityTier") {
+                    if matches!(tier, "minimal" | "standard" | "premium") {
+                        guard.glass_quality_tier = tier.to_string();
                     }
+                }
+                if let Some(thr) = extract_json_u64(&req_body, "yieldThresholdMb") {
+                    guard.yield_threshold_mb = thr.clamp(256, 65536);
                 }
             }
         }
@@ -309,17 +920,47 @@ fn handle_client(
     );
 }
 
+fn bind_with_retry(addr: &str, max_attempts: u32) -> Result<TcpListener, std::io::Error> {
+    let mut last_err = None;
+    for attempt in 1..=max_attempts {
+        match TcpListener::bind(addr) {
+            Ok(l) => return Ok(l),
+            Err(e) => {
+                eprintln!(
+                    "[rbc-bridge-daemon] bind {} attempt {}/{} failed: {}",
+                    addr, attempt, max_attempts, e
+                );
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "bind failed")))
+}
+
 fn main() {
     let start_time = Instant::now();
     let running = Arc::new(AtomicBool::new(true));
     let web_root = Arc::new(resolve_web_root());
     let cfg_lock = Arc::new(Mutex::new(RuntimeConfig::default()));
 
-    let listener = TcpListener::bind("127.0.0.1:5199")
-        .expect("Failed to bind 127.0.0.1:5199 for RAMBlockCache V11 native daemon");
-    listener
-        .set_nonblocking(true)
-        .expect("Failed to set non-blocking mode");
+    let port: u16 = env::var("RBC_BRIDGE_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5199);
+    let addr = format!("127.0.0.1:{}", port);
+
+    let listener = match bind_with_retry(&addr, 5) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[rbc-bridge-daemon] FATAL: unable to listen on {}: {}", addr, e);
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = listener.set_nonblocking(true) {
+        eprintln!("[rbc-bridge-daemon] FATAL: set_nonblocking failed: {}", e);
+        std::process::exit(1);
+    }
 
     while running.load(Ordering::Relaxed) {
         match listener.accept() {

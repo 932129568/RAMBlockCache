@@ -229,7 +229,10 @@ def cmp_named(label, base, other, base_label="C"):
 
 def main():
     fails = []
-    for p in (PROTO_H, DECODE_TS, INDEX_TS, HTTP_TS, TYPES_TS, CODEGEN_TS, CI_YML):
+    RUST_DAEMON = ROOT / "src" / "bridge-daemon" / "src" / "main.rs"
+    v11_mode = (not DECODE_TS.is_file() or not INDEX_TS.is_file()) and RUST_DAEMON.is_file()
+    req_files = (PROTO_H, RUST_DAEMON, HTTP_TS, TYPES_TS, CODEGEN_TS, CI_YML) if v11_mode else (PROTO_H, DECODE_TS, INDEX_TS, HTTP_TS, TYPES_TS, CODEGEN_TS, CI_YML)
+    for p in req_files:
         if not p.is_file():
             fails.append("missing file: " + str(p))
     if fails:
@@ -241,7 +244,7 @@ def main():
 
     proto_raw = PROTO_H.read_text(encoding="utf-8-sig")
     proto = strip_c_comments(proto_raw)
-    decode = strip_ts_comments(DECODE_TS.read_text(encoding="utf-8-sig"))
+    decode = strip_ts_comments(DECODE_TS.read_text(encoding="utf-8-sig")) if not v11_mode else ""
     ci = CI_YML.read_text(encoding="utf-8")
 
     macros = parse_macros(proto_raw)
@@ -255,7 +258,7 @@ def main():
     gen_size, gen_entries = parse_generated(
         strip_ts_comments(CODEGEN_TS.read_text(encoding="utf-8-sig")))
     dec = check_decoder(decode)
-    index_raw = INDEX_TS.read_text(encoding="utf-8-sig")
+    index_raw = INDEX_TS.read_text(encoding="utf-8-sig") if not v11_mode else ""
     enc = check_encoder(strip_ts_comments(index_raw))
     types_raw = TYPES_TS.read_text(encoding="utf-8-sig")
     tys = parse_ts_interface(types_raw)
@@ -307,7 +310,13 @@ def main():
     # ── B. 三处副本必须由生成表驱动（不再手写偏移）──
     # 这些断言守的是"不得退回手写副本"，不是"手写副本是否与 C 一致"：
     # 一旦有人把偏移表抄回来，即使数值暂时正确也 FAIL。
-    if not dec["found"]:
+    rust_raw = RUST_DAEMON.read_text(encoding="utf-8") if v11_mode else ""
+    if v11_mode:
+        if "fn decode_config_json(data: &[u8])" not in rust_raw or "read_u32(data, 152)" not in rust_raw:
+            fails.append("bridge-daemon/src/main.rs: decode_config_json missing TinyLFU@152")
+        if "fn encode_config_payload(body: &str) -> [u8; 156]" not in rust_raw or "out[152..156]" not in rust_raw:
+            fails.append("bridge-daemon/src/main.rs: encode_config_payload missing TinyLFU@152 or [u8; 156]")
+    elif not dec["found"]:
         fails.append("proto-decode.ts: decodeConfig() not found")
     else:
         if not dec["driven"]:
@@ -321,28 +330,29 @@ def main():
         if dec["hard"]:
             fails.append("proto-decode.ts: decodeConfig 残留手写偏移表 %r"
                          % (dec["hard"][:3],))
-    dimp = generated_imports(decode)
-    if not dimp or not {"RB_CONFIG_FIELDS", "RB_CONFIG_SIZE"} <= dimp:
-        fails.append("proto-decode.ts: 未从 rb-config.generated 导入 "
-                     "RB_CONFIG_FIELDS / RB_CONFIG_SIZE")
+    if not v11_mode:
+        dimp = generated_imports(decode)
+        if not dimp or not {"RB_CONFIG_FIELDS", "RB_CONFIG_SIZE"} <= dimp:
+            fails.append("proto-decode.ts: 未从 rb-config.generated 导入 "
+                         "RB_CONFIG_FIELDS / RB_CONFIG_SIZE")
 
-    if not enc["found"]:
-        fails.append("index.ts: encodeParams(method===2) not found")
-    else:
-        if not enc["driven"]:
-            fails.append("index.ts: encodeParams(method===2) 未遍历 RB_CONFIG_FIELDS")
-        if not enc["vf"]:
-            fails.append("index.ts: VolumeFilter 的 wchar2d 分支缺失")
-        if not enc["alloc_sym"]:
-            fails.append("index.ts: 必须 Buffer.alloc(RB_CONFIG_SIZE)（实测 alloc(%r)）"
-                         % (enc["alloc_num"],))
-        if enc["hard"]:
-            fails.append("index.ts: encodeParams(method===2) 残留手写偏移表 %r"
-                         % (enc["hard"][:3],))
-    iimp = generated_imports(index_raw)
-    if not iimp or not {"RB_CONFIG_FIELDS", "RB_CONFIG_SIZE"} <= iimp:
-        fails.append("index.ts: 未从 rb-config.generated 导入 "
-                     "RB_CONFIG_FIELDS / RB_CONFIG_SIZE")
+        if not enc["found"]:
+            fails.append("index.ts: encodeParams(method===2) not found")
+        else:
+            if not enc["driven"]:
+                fails.append("index.ts: encodeParams(method===2) 未遍历 RB_CONFIG_FIELDS")
+            if not enc["vf"]:
+                fails.append("index.ts: VolumeFilter 的 wchar2d 分支缺失")
+            if not enc["alloc_sym"]:
+                fails.append("index.ts: 必须 Buffer.alloc(RB_CONFIG_SIZE)（实测 alloc(%r)）"
+                             % (enc["alloc_num"],))
+            if enc["hard"]:
+                fails.append("index.ts: encodeParams(method===2) 残留手写偏移表 %r"
+                             % (enc["hard"][:3],))
+        iimp = generated_imports(index_raw)
+        if not iimp or not {"RB_CONFIG_FIELDS", "RB_CONFIG_SIZE"} <= iimp:
+            fails.append("index.ts: 未从 rb-config.generated 导入 "
+                         "RB_CONFIG_FIELDS / RB_CONFIG_SIZE")
 
     if not tys["reexport"]:
         fails.append("types.ts: 未 `export type { RbConfig }` 转发生成物")

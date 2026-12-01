@@ -10,9 +10,7 @@ import ToastHost from '@components/ToastHost';
 import GlobalAlertBanner from '@components/GlobalAlertBanner';
 import { Badge, BrandMark, Button, Icons } from '@components/ui';
 import { DUR, EASE, pageEnter, useMotion } from '@lib/motion';
-import { LiquidGlassFilter } from '../components/LiquidGlassFilter';
 import { useLiquidGlassPointer } from '../hooks/useLiquidGlassPointer';
-import { useLiquidWave } from '../hooks/useLiquidWave';
 import { useNativeGlassSync } from '../hooks/useNativeGlassSync';
 import { useVisibilityAwarePoll } from '../hooks/useVisibilityAwarePoll';
 import { useWindowChrome } from '../hooks/useWindowChrome';
@@ -58,10 +56,7 @@ export default function App() {
    * <html> 加 .rbc-host-dcomp，useLiquidWave 的退让守卫正是读这个类；反过来的
    * 话首帧会白跑一轮 CPU 水波并 putImageData 一次，出现一帧双层波纹。
    * 非 DComp 宿主（WPF / 浏览器直开）下它全程 inert —— 监听照挂、回调首行 return。 */
-  useNativeGlassSync(rootRef);
-  /* [U2] 指针划过卡片的浅水波：只在壳内扫描，页面懒加载后由 MutationObserver 补挂。
-   * [299] 原生宿主开闸后本 hook 自动退让，不再步进 Float32Array / 不再 putImageData。 */
-  useLiquidWave({ root: rootRef });
+  useNativeGlassSync('[data-rbc-glass]');
 
   /* [284] 宿主窗口控制：拖动 / 最小化 / 最大化 / 关闭。
    * WebView2 吃掉命中测试，WPF 侧 WindowChrome(CaptionHeight=0) 又没有系统标题栏，
@@ -87,8 +82,9 @@ export default function App() {
   useHotkeys(
     navCombos,
     (_e, h) => {
-      const idx = Number(h.keys?.[0]) - 1;
-      const target = NAV[idx];
+      const keyNum = Number(h.keys?.[0]);
+      const idx = Number.isFinite(keyNum) ? keyNum - 1 : -1;
+      const target = idx >= 0 ? NAV[idx] : undefined;
       if (target) navigate(target.to);
     },
     { preventDefault: true },
@@ -115,7 +111,6 @@ export default function App() {
     >
       {/* Layer 0 桌面透光透色基底 + SVG 折射滤镜定义（均为脱离文档流的装饰节点） */}
       <div className="rbc-desktop-bleed-canvas" aria-hidden="true" />
-      <LiquidGlassFilter />
       <StatsPoller />
       <ConfirmDialog />
       <ToastHost />
@@ -403,7 +398,8 @@ function StaleChunkRecovery() {
     const KEY = 'rbc.staleChunkRetryAt';
     let last = 0;
     try {
-      last = Number(window.sessionStorage.getItem(KEY) ?? 0);
+      const rawLast = Number(window.sessionStorage.getItem(KEY) ?? 0);
+      last = Number.isFinite(rawLast) ? rawLast : 0;
     } catch {
       /* 隐私模式下 sessionStorage 可能抛，退化为"每次都 reload"一次机会 */
     }

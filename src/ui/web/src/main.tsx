@@ -13,6 +13,7 @@ import './styles/window-chrome.css';
  * 都被契约测试钉死了数量，分层是页面级用法，只能另起文件。放在最后导入，
  * 保证 Tier 3 的"不透明背板"与强制色退化规则排在既有玻璃规则之后。 */
 import './styles/tiers.css';
+import './styles/liquid-glass-v11.css';
 
 const queryClient = new QueryClient({
   defaultOptions: {

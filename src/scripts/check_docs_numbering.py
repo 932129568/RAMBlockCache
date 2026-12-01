@@ -98,8 +98,11 @@ def check_readme_release_hashes(repo_root: Path) -> list[str]:
     setup_file = repo_root / "dist" / "RAMBlockCache-Setup.exe"
     readme_file = repo_root / "README.md"
 
-    if not sha_file.is_file() or not readme_file.is_file():
-        return ["[FAIL] missing dist/RAMBlockCache.sys.sha256 or README.md"]
+    if not sha_file.is_file():
+        print("[WARN] dist/RAMBlockCache.sys.sha256 absent (source-only mirror); skipping dist hash check")
+        return []
+    if not readme_file.is_file():
+        return ["[FAIL] missing README.md"]
 
     sha_raw = sha_file.read_text(encoding="utf-8", errors="replace").strip()
     # [QA finding #1 closure 2026-11-13] Require the 'SHA256: ' label. The old

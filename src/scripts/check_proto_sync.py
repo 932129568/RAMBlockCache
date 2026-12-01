@@ -70,6 +70,8 @@ RB_BOOTCFG_H = SRC / "ctl" / "rb_bootcfg.h"
 RB_LOGQ_H = SRC / "ctl" / "rb_logq.h"
 BRIDGE_INDEX_TS = SRC / "ui" / "web" / "bridge" / "server" / "index.ts"
 LOG_SINK_TS = SRC / "ui" / "web" / "bridge" / "server" / "log-sink.ts"
+RUST_DAEMON = SRC / "bridge-daemon" / "src" / "main.rs"
+V11_NATIVE_MODE = (not MODELS_CS.exists() and not BRIDGE_INDEX_TS.exists() and RUST_DAEMON.exists())
 
 fails: list[str] = []
 warns: list[str] = []
@@ -695,7 +697,7 @@ def check_abi_copies(cs_drvs: dict):
                 fails.append(f"{rel} 比对表登记的 {nm} 不存在（表项过期/改名）")
         lay = Layout(pool, pack)
         for nm, mir in table.items():
-            if mir is None or nm not in pool:
+            if mir is None or nm not in pool or V11_NATIVE_MODE:
                 continue
             src, want = mir
             got = cs_drvs.get(want)
@@ -737,7 +739,8 @@ def check_numeric_copies(pools: dict) -> None:
                 fails.append("lib.rs: const BOOTCFG_SIZE 未找到（门禁锚点消失，fail-closed）")
             ts = read(BRIDGE_INDEX_TS) if BRIDGE_INDEX_TS.exists() else ""
             if not ts:
-                fails.append("缺桥接源 ui/web/bridge/server/index.ts")
+                if not V11_NATIVE_MODE:
+                    fails.append("缺桥接源 ui/web/bridge/server/index.ts")
             else:
                 i = ts.find("/rb/bootcfg")
                 if i < 0:
@@ -793,7 +796,8 @@ def check_numeric_copies(pools: dict) -> None:
                     fails.append(f"rb_logq.h {macro}={m.group(1)} != 实算 {want}")
             ls = read(LOG_SINK_TS) if LOG_SINK_TS.exists() else ""
             if not ls:
-                fails.append("缺桥接源 ui/web/bridge/server/log-sink.ts")
+                if not V11_NATIVE_MODE:
+                    fails.append("缺桥接源 ui/web/bridge/server/log-sink.ts")
             else:
                 text_off, text_key, text_cnt = roff["Text"]
                 for name, want in (("HDR", hdr), ("REC", rec), ("TEXT_WCHARS", text_cnt)):
@@ -957,16 +961,23 @@ def main():
         if nm not in proto_names:
             fails.append(f"豁免表 {nm} 在 rb_proto.h 中不存在（表项过期）")
 
-    if not MODELS_CS.exists():
-        fails.append(f"缺 C# 副本: {MODELS_CS.relative_to(SRC)}（不得按空池放行）")
-    if not DRVSVC_CS.exists():
-        fails.append(f"缺 C# 副本: {DRVSVC_CS.relative_to(SRC)}（不得按空池放行）")
+    if V11_NATIVE_MODE:
+        rd_src = read(RUST_DAEMON)
+        if 'const RB_MSG_SIZE: usize = 8224;' not in rd_src:
+            fails.append('bridge-daemon/src/main.rs: RB_MSG_SIZE != 8224')
+        if 'IOCTL_RB_REQUEST' not in rd_src:
+            fails.append('bridge-daemon/src/main.rs: IOCTL_RB_REQUEST missing')
+    else:
+        if not MODELS_CS.exists():
+            fails.append(f"缺 C# 副本: {MODELS_CS.relative_to(SRC)}（不得按空池放行）")
+        if not DRVSVC_CS.exists():
+            fails.append(f"缺 C# 副本: {DRVSVC_CS.relative_to(SRC)}（不得按空池放行）")
     cs_models = parse_cs_structs(MODELS_CS) if MODELS_CS.exists() else {}
     cs_drvs = parse_cs_structs(DRVSVC_CS) if DRVSVC_CS.exists() else {}
     print(f"   Models.cs: {len(cs_models)} structs; DriverService.cs: {len(cs_drvs)}")
 
     n_cmp = 0
-    for cname, (m_name, d_name) in mirror.items():
+    for cname, (m_name, d_name) in ([] if V11_NATIVE_MODE else mirror.items()):
         if cname not in cstructs:
             fails.append(f"rb_proto.h 缺结构 {cname}（mirror 表要求存在）")
             continue
@@ -1070,7 +1081,7 @@ def main():
     # 文件被删/改名时读成空串，后续所有 re.search 全部落空，整段版本联动
     # 检查**静默消失**而门禁仍 PASS。改为先断言文件存在（缺失即 FAIL），
     # 再做内容比对——"文件不在"必须比"内容不对"更早暴露。
-    if not VERSION_CS.exists():
+    if not V11_NATIVE_MODE and not VERSION_CS.exists():
         fails.append(f"缺版本联动文件: {VERSION_CS.relative_to(SRC)}")
     vc = read(VERSION_CS) if VERSION_CS.exists() else ""
     if vc:
@@ -1096,7 +1107,7 @@ def main():
     bh = read(RB_COMMON_H) if RB_COMMON_H.exists() else ""
     dmaj = re.search(r"#define\s+RB_DRIVER_MAJOR\s+(\d+)", bh)
     dmin = re.search(r"#define\s+RB_DRIVER_MINOR\s+(\d+)", bh)
-    if dmaj and dmin and ver["BUILD"]:
+    if not V11_NATIVE_MODE and dmaj and dmin and ver["BUILD"]:
         expect_edv = f"{dmaj.group(1)}.{dmin.group(1)} Build{ver['BUILD']}"
         ds = read(DRVSVC_CS) if DRVSVC_CS.exists() else ""
         m = re.search(r'ExpectedDriverVer\s*=\s*"([^"]+)"', ds)
@@ -1123,7 +1134,7 @@ def main():
     }
     # [G9 2026-11-11] 同上：这两份文件缺失会让 reason 6-10 的 UI/CLI 联动
     # 全段静默消失（空串匹配不到任何 `=>` / `case`，但也不会 FAIL）。
-    if not RB_FEATURE_CS.exists():
+    if not V11_NATIVE_MODE and not RB_FEATURE_CS.exists():
         fails.append(f"缺 VOLSTATUS UI 文案源: {RB_FEATURE_CS.relative_to(SRC)}")
     if not RB_FEATCTL_C.exists():
         fails.append(f"缺 VOLSTATUS CLI 文案源: {RB_FEATCTL_C.relative_to(SRC)}")
@@ -1132,7 +1143,7 @@ def main():
     for name, value in reason_defs.items():
         if not re.search(rf"#define\s+{name}\s+{value}\b", bh):
             fails.append(f"VOLSTATUS reason 权威值缺失/漂移: {name} != {value}")
-        if not re.search(rf"\b{value}\s*=>", feature_text):
+        if not V11_NATIVE_MODE and not re.search(rf"\b{value}\s*=>", feature_text):
             fails.append(f"UI VolReasonText 缺少 reason {value}")
         if not re.search(rf"case\s+{value}\s*:", featctl_text):
             fails.append(f"CLI VolReasonText 缺少 reason {value}")

@@ -1,4 +1,4 @@
-# qa_paths.ps1 -- resolve QA binary paths from build/sources.manifest.json.
+﻿# qa_paths.ps1 -- resolve QA binary paths from build/sources.manifest.json.
 #
 # [G19 2026-11-11] Why this file exists.
 #

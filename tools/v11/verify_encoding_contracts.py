@@ -7,8 +7,11 @@ UTF8_BOM = b"\xef\xbb\xbf"
 
 def check_tree(root: Path) -> int:
     errors = []
+    skip_parts = {"archive", ".git", "node_modules", "target", "x64", "bin", "obj"}
     for p in sorted(root.rglob("*")):
         if not p.is_file():
+            continue
+        if any(part in skip_parts for part in p.relative_to(root).parts):
             continue
         raw = p.read_bytes()
         ext = p.suffix.lower()

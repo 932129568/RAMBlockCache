@@ -103,7 +103,7 @@ static int evict_victim(rb_stream *s, rb_u64 start, rb_u64 epoch)
             chunk_unlink_account(s,c,0);          /* 摘链+记账；内存留给锁外回调后释放 */
             evict_ext =(PVOID)(uintptr_t)s->file_id;
             evict_lba =(ULONG64)start;
-            evict_len =(ULONG)eng->chunk_size;
+            evict_len = eng->chunk_size;
             evict_src =c->data;
             evict_hits=(ULONG64)c->hits;
             have_evict=1;
@@ -250,7 +250,8 @@ rb_u64 rb_engine_apply_pressure(rb_engine *eng, int level)
 {
     rb_u64 before, freed;
     if(!eng)return 0;
-    if(level<0)level=0; if(level>3)level=3;
+    if(level<0)level=0;
+    if(level>3)level=3;
     RB_ASTORE32(&eng->pressure_level,(rb_u32)level);
     if(level==0){ RB_ASTORE32(&eng->readahead_active,0); return 0; }
     RB_ASTORE32(&eng->readahead_active,0);

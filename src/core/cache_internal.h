@@ -10,12 +10,17 @@
  */
 #ifndef RAMBOOST_CACHE_INTERNAL_H
 #define RAMBOOST_CACHE_INTERNAL_H
+#if !defined(RB_KERNEL_BUILD) && !defined(_MSC_VER) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 
 #ifdef RB_KERNEL_BUILD
 #include <fltKernel.h>
 static __inline PVOID RBKAllocAligned(SIZE_T sz)
 {
-    SIZE_T total = sz + 4096 - 1 + sizeof(PVOID);
+    SIZE_T total;
+    if (sz == 0 || sz > ((SIZE_T)-1 - 4095 - sizeof(PVOID))) return NULL;
+    total = sz + 4096 - 1 + sizeof(PVOID);
     PVOID raw = ExAllocatePool2(POOL_FLAG_NON_PAGED, total, 'bRBF');
     ULONG_PTR aligned;
     if (raw == NULL) return NULL;
@@ -37,6 +42,8 @@ static __inline VOID RBKFreeAligned(PVOID p)
 #define CORE_FREE_LOCK(p)    ExFreePoolWithTag((p),'bRBL')
 static __inline void RB_YIELD(void)
 { LARGE_INTEGER d; d.QuadPart = -10000LL; KeDelayExecutionThread(KernelMode, FALSE, &d); }
+static __inline void RB_SLEEP_1MS(void)
+{ LARGE_INTEGER d; d.QuadPart = -10000LL; KeDelayExecutionThread(KernelMode, FALSE, &d); }
 #else
 #include <stdlib.h>
 #ifndef CORE_MALLOC_NP
@@ -49,9 +56,25 @@ static __inline void RB_YIELD(void)
 #ifdef _MSC_VER
 #include <windows.h>
 static __inline void RB_YIELD(void){ Sleep(0); }
+static __inline void RB_SLEEP_1MS(void){ Sleep(1); }
 #else
+#include <stdint.h>
+#include <time.h>
 #include <unistd.h>
-static __inline void RB_YIELD(void){ usleep(200); }
+#ifndef PVOID
+typedef void *PVOID;
+typedef uint32_t ULONG;
+typedef uint64_t ULONG64;
+typedef uint8_t BOOLEAN;
+#ifndef TRUE
+#define TRUE 1
+#endif
+#ifndef FALSE
+#define FALSE 0
+#endif
+#endif
+static __inline void RB_YIELD(void){ struct timespec ts = {0, 200000}; nanosleep(&ts, NULL); }
+static __inline void RB_SLEEP_1MS(void){ struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); }
 #endif
 #endif
 #include "cache.h"

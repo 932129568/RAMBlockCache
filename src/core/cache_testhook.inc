@@ -90,7 +90,8 @@ size_t rb_engine_flush_parallel(rb_engine *eng, int force)
     RB_M_UNLOCK(&eng->streams_lock);
     { int n=eng->wb_snap_n, nw=eng->wb_nwork, i;
       pthread_t th[16]; struct wb_arg ar[16];
-      if(nw>16)nw=16; if(nw<1)nw=1;
+      if(nw>16)nw=16;
+      if(nw<1)nw=1;
       if(n==0){ RB_M_UNLOCK(&eng->wb_collect_lock); return 0; }
       for(i=0;i<nw;i++){
           ar[i].eng=eng; ar[i].written=0;

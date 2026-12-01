@@ -256,19 +256,9 @@
       "kind": "dotnet",
       "description": ".NET WPF products (solution: build/RAMBlockCache.sln)",
       "sources": [
-        "src/ui/controller/RAMBlockCache.Controller/Interop/DwmLiquidGlassHelper.cs",
-        "src/ui/installer/RAMBlockCache.Setup/Interop/DwmLiquidGlassHelper.cs",
-        "src/ui/controller/RAMBlockCache.Controller/Services/ThinHostModeGuard.cs"
+        "src/ui/installer/RAMBlockCache.Setup/Interop/DwmLiquidGlassHelper.cs"
       ],
       "projects": [
-        {
-          "name": "RAMBlockCache.Controller",
-          "path": "src/ui/controller/RAMBlockCache.Controller/RAMBlockCache.Controller.csproj"
-        },
-        {
-          "name": "RAMBlockCache.Controller.Tests",
-          "path": "src/ui/controller/RAMBlockCache.Controller.Tests/RAMBlockCache.Controller.Tests.csproj"
-        },
         {
           "name": "RAMBlockCache.Setup",
           "path": "src/ui/installer/RAMBlockCache.Setup/RAMBlockCache.Setup.csproj"
@@ -291,13 +281,11 @@
     },
     "web": {
       "kind": "node",
-      "description": "React SPA + Node bridge + Rust napi plugin",
+      "description": "React SPA + V11 Rust bridge-daemon",
       "workDir": "src/ui/web",
       "sources": [
         "src/ui/web/src/styles/liquid-glass.css",
         "src/ui/web/src/styles/liquid-glass.contract.test.ts",
-        "src/ui/web/src/components/LiquidGlassFilter.tsx",
-        "src/ui/web/src/components/LiquidGlassFilter.test.tsx",
         "src/ui/web/src/utils/l2Diagnostics.ts",
         "src/ui/web/src/utils/l2Diagnostics.test.ts",
         "src/ui/web/src/hooks/useLiquidGlassPointer.ts",
@@ -306,7 +294,8 @@
         "src/ui/web/src/hooks/useVisibilityAwarePoll.test.ts",
         "src/ui/web/src/hooks/useNativeGlassSync.ts",
         "src/ui/web/src/hooks/useNativeGlassSync.test.ts",
-        "src/ui/web/src/styles/dcomp-host.contract.test.ts"
+        "src/ui/web/src/styles/dcomp-host.contract.test.ts",
+        "src/ui/web/src/styles/liquid-glass-v11.css"
       ],
       "commands": {
         "build": "npm run build",
@@ -489,6 +478,33 @@
         }
       ],
       "shaderDir": "src/ui/native-host/shaders"
+    },
+    "bridge-daemon": {
+      "kind": "rust-exe",
+      "description": "rbc-bridge-daemon.exe - V11 native Rust control & telemetry daemon",
+      "workDir": "src/bridge-daemon",
+      "outDir": "src/bridge-daemon/target/release",
+      "output": "rbc-bridge-daemon.exe",
+      "sources": [
+        "src/main.rs"
+      ]
+    },
+    "host-native-v11": {
+      "kind": "win32-cmake-or-msvc",
+      "description": "RAMBlockCacheHost.exe - V11 D3D11 + DComp + WebView2 liquid-glass host",
+      "workDir": "src/host-native",
+      "outDir": "src/host-native/build",
+      "output": "RAMBlockCacheHost.exe",
+      "sources": [
+        "src/main.cpp",
+        "src/dcomp_compositor.cpp",
+        "src/desktop_capture.cpp",
+        "src/hdr_calibration.cpp",
+        "src/glass_renderer.cpp",
+        "src/spring_solver.cpp",
+        "src/webview_host.cpp",
+        "src/driver_bridge_client.cpp"
+      ]
     }
   },
   "tests": {

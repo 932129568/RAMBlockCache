@@ -64,7 +64,9 @@ def strip_ts_comments(text):
 
 def main():
     fails = []
-    paths = (PROTO_H, DECODE_TS, TYPES_TS, HTTP_TS, STAT_TEST, CTL_C, CI_YML,
+    RUST_DAEMON = ROOT / "src" / "bridge-daemon" / "src" / "main.rs"
+    v11_mode = not DECODE_TS.is_file() and RUST_DAEMON.is_file()
+    paths = (PROTO_H, RUST_DAEMON if v11_mode else DECODE_TS, TYPES_TS, HTTP_TS, STAT_TEST, CTL_C, CI_YML,
              RBCTL_C, CTL_CONN)
     for p in paths:
         if not p.is_file():
@@ -77,7 +79,8 @@ def main():
         return 1
 
     proto = PROTO_H.read_text(encoding="utf-8-sig")
-    decode = strip_ts_comments(DECODE_TS.read_text(encoding="utf-8-sig"))
+    decode = strip_ts_comments(DECODE_TS.read_text(encoding="utf-8-sig")) if not v11_mode else ""
+    rust_src = RUST_DAEMON.read_text(encoding="utf-8-sig") if v11_mode else ""
     types = TYPES_TS.read_text(encoding="utf-8-sig")
     http = HTTP_TS.read_text(encoding="utf-8-sig")
     test = STAT_TEST.read_text(encoding="utf-8-sig")
@@ -101,31 +104,42 @@ def main():
         fails.append("rb_proto.h: LastGeometryRebuildUtc must be uint64_t (u64@1296)")
 
     # --- 2) decodeStats: exact offsets + TIERED length guards (1280B safe) ---
-    m = re.search(r"export function decodeStats\(p: Buffer\)\s*\{(.*?)\n\}",
-                  decode, re.S)
-    if not m:
-        fails.append("proto-decode.ts: decodeStats() body not found")
+    if v11_mode:
+        rm = re.search(r"fn decode_stats_json\(data: &\[u8\]\) -> String \{(.*?)\n\}", rust_src, re.S)
+        if not rm:
+            fails.append("bridge-daemon/src/main.rs: decode_stats_json() not found")
+        else:
+            rbody = rm.group(1)
+            for name, off, kind, _guard in FIELDS:
+                fn_name = "read_u32" if kind == "u32" else "read_u64"
+                if name not in rbody or f"{fn_name}(data, {off})" not in rbody:
+                    fails.append("bridge-daemon/src/main.rs: %s (%s@%d) missing/mismatched" % (name, fn_name, off))
     else:
-        body = m.group(1)
-        for name, off, kind, guard in FIELDS:
-            if kind == "u32":
-                read_pat = r"%s\s*=\s*p\.length\s*>=\s*%d\s*\?\s*p\.readUInt32LE\(%d\)\s*:\s*0" % (
-                    re.escape(name), guard, off)
-            else:
-                read_pat = r"%s\s*=\s*p\.length\s*>=\s*%d\s*\?\s*readU64\(p,\s*%d\)\s*:\s*0" % (
-                    re.escape(name), guard, off)
-            if not re.search(read_pat, body):
-                fails.append("proto-decode.ts: decodeStats %s read@%d with guard >=%d missing/mismatched"
-                             % (name, off, guard))
-        # exactly five tiered guards, one per trailing field
-        guards = re.findall(r"p\.length\s*>=\s*(\d+)", body)
-        if guards != [str(f[3]) for f in FIELDS]:
-            fails.append("proto-decode.ts: decodeStats tiered guards %r, expected %r"
-                         % (guards, [str(f[3]) for f in FIELDS]))
-        # 1280B old reply must be safe: no unguarded read of any trailing field
-        for name, off, _kind, _guard in FIELDS:
-            for bad in re.findall(r"%s\s*=\s*p\.(?:readUInt32LE|readBigUInt64LE)\(%d\)" % (re.escape(name), off), body):
-                fails.append("proto-decode.ts: decodeStats %s has UNGUARDED read@%d (1280B RangeError)" % (name, off))
+        m = re.search(r"export function decodeStats\(p: Buffer\)\s*\{(.*?)\n\}",
+                      decode, re.S)
+        if not m:
+            fails.append("proto-decode.ts: decodeStats() body not found")
+        else:
+            body = m.group(1)
+            for name, off, kind, guard in FIELDS:
+                if kind == "u32":
+                    read_pat = r"%s\s*=\s*p\.length\s*>=\s*%d\s*\?\s*p\.readUInt32LE\(%d\)\s*:\s*0" % (
+                        re.escape(name), guard, off)
+                else:
+                    read_pat = r"%s\s*=\s*p\.length\s*>=\s*%d\s*\?\s*readU64\(p,\s*%d\)\s*:\s*0" % (
+                        re.escape(name), guard, off)
+                if not re.search(read_pat, body):
+                    fails.append("proto-decode.ts: decodeStats %s read@%d with guard >=%d missing/mismatched"
+                                 % (name, off, guard))
+            # exactly five tiered guards, one per trailing field
+            guards = re.findall(r"p\.length\s*>=\s*(\d+)", body)
+            if guards != [str(f[3]) for f in FIELDS]:
+                fails.append("proto-decode.ts: decodeStats tiered guards %r, expected %r"
+                             % (guards, [str(f[3]) for f in FIELDS]))
+            # 1280B old reply must be safe: no unguarded read of any trailing field
+            for name, off, _kind, _guard in FIELDS:
+                for bad in re.findall(r"%s\s*=\s*p\.(?:readUInt32LE|readBigUInt64LE)\(%d\)" % (re.escape(name), off), body):
+                    fails.append("proto-decode.ts: decodeStats %s has UNGUARDED read@%d (1280B RangeError)" % (name, off))
 
     # --- 3) types.ts RbStats interface: five fields typed number ---
     mi = re.search(r"export interface RbStats\s*\{(.*?)\n\}", types, re.S)

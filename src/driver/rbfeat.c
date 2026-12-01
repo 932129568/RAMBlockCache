@@ -916,10 +916,13 @@ NTSTATUS RbFeatDispatch(PIRP Irp)
     case RB2_IOCTL_REFRESH:
         Rb2ReloadFlags(); RbL2LazyOpen(); st = STATUS_SUCCESS; break;
     case RB2_IOCTL_SHRINK:
-        if (in >= 4 && s_Shrink) {
-            v = *(ULONG *)Irp->AssociatedIrp.SystemBuffer; if (v > 100) v = 100;
+        if (!s_Shrink) { st = STATUS_NOT_SUPPORTED; }
+        else if (in < sizeof(ULONG) || !Irp->AssociatedIrp.SystemBuffer) { st = STATUS_BUFFER_TOO_SMALL; }
+        else {
+            v = *(ULONG *)Irp->AssociatedIrp.SystemBuffer;
+            if (v > 100) v = 100;
             st = s_Shrink(v);
-        } else st = STATUS_NOT_SUPPORTED;
+        }
         break;
     case RB2_IOCTL_SNAPSHOT:
         RbHotSnapshot(); st = STATUS_SUCCESS; break;

@@ -40,20 +40,29 @@ ROOT_WHITELIST = {
     # 未跟踪状态是预期（仓库纪律"先不提交"），而本门禁遍历文件系统而非 git
     # 索引，故必须显式登记——否则本地 gates 会因它而误红（CI 干净 checkout
     # 时不存在该文件，两边结论本该一致）。
-    "AGENTS.md",
+    "AGENTS.md", ".gitattributes",
     "KNOWN_ISSUES.md", "README.md",
     "archive", "build", "certs", "deliverables", "dist", "docs", "src",
-    "tests", "tools",
+    "setup", "tests", "tools",
 }
 
 FORBIDDEN_DIR_PARTS = {"node_modules", "obj", "bin", "x64", "Debug", "Release"}
 
 def tracked_files():
-    out = subprocess.run(
-        ["git", "-C", str(ROOT), "ls-files", "-z"],
-        capture_output=True, check=True,
-    ).stdout.decode("utf-8", errors="replace").split("\0")
-    return [f for f in out if f]
+    if (ROOT / ".git").exists():
+        out = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files", "-z"],
+            capture_output=True, check=True,
+        ).stdout.decode("utf-8", errors="replace").split("\0")
+        return [f for f in out if f]
+    res = []
+    for p in ROOT.rglob("*"):
+        if p.is_file():
+            rel = p.relative_to(ROOT).as_posix()
+            if any(seg in {".git", "node_modules", "target"} for seg in rel.split("/")):
+                continue
+            res.append(rel)
+    return res
 
 # --- 1. root whitelist -------------------------------------------------------
 for p in ROOT.iterdir():

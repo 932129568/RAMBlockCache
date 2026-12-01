@@ -15,8 +15,8 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:e2e": "playwright test",
-    "bridge": "node bridge/server/index.ts",
-    "bridge:pretty": "node bridge/server/index.ts | pino-pretty"
+    "bridge": "cargo run --manifest-path ../../bridge-daemon/Cargo.toml --release",
+    "bridge:dev": "cargo run --manifest-path ../../bridge-daemon/Cargo.toml"
   },
   "dependencies": {
     "@hookform/resolvers": "^7.0.0",

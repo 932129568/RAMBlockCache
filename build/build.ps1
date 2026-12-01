@@ -1,4 +1,4 @@
-# build.ps1 -- THE single build entry point for the repository.
+﻿# build.ps1 -- THE single build entry point for the repository.
 #
 # Product chains (everything else is a shim that calls this script):
 #   driver     RAMBlockCache.sys        (cl+link, reads sources.manifest.json)

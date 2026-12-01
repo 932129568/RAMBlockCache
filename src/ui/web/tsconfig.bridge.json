@@ -18,8 +18,8 @@
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "paths": {
-      "@protocol/*": ["../src/protocol/*"]
+      "@protocol/*": ["./src/protocol/*"]
     }
   },
-  "include": ["bridge/server", "bridge/bridge-env.d.ts"]
+  "include": ["src/bridge", "bridge/bridge-env.d.ts"]
 }

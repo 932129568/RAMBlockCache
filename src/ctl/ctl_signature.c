@@ -67,7 +67,7 @@ int cli_signature(int argc, char **argv)
             fprintf(stderr, "[错误] 取系统目录失败\n");
             return 1;
         }
-        wcscat(path, L"\\drivers\\RAMBlockCache.sys");
+        wcscat_s(path, MAX_PATH, L"\\drivers\\RAMBlockCache.sys");
     }
 
     memset(&wf, 0, sizeof(wf));

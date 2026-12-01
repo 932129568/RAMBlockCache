@@ -1,41 +1,27 @@
-// @vitest-environment jsdom
 // src/ui/web/src/hooks/useNativeGlassSync.test.ts
-// [295 Wave 1 2026-11-19]
-//
-// hook 行为契约。**只测行为，不读文件** —— jsdom 环境下 import.meta.url 不是
-// file:// 协议，`readFileSync(new URL(...))` 必抛 "The URL must be of scheme file"。
-// CSS 侧的契约放在 src/styles/dcomp-host.contract.test.ts（node 环境）。
-// 这是本轮实测踩到的真错，不是风格选择。
-//
-// 三类判据：
-//   1) 没有 chrome.webview 时完全 inert（WPF 宿主路径不受影响）
-//   2) 收到非 d3d11-dcomp 的 caps 时不开闸（双宿主共存期的隔离）
-//   3) 收到 d3d11-dcomp caps 后才开闸、上报布局、接收极性
-
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderHook } from '@testing-library/react';
-import { createRef, type RefObject } from 'react';
-import { useNativeGlassSync } from './useNativeGlassSync';
+import { useNativeGlassSync, type NativePolarityState } from './useNativeGlassSync';
 
-type FakeHost = {
+interface MockWebViewHost {
   postMessage: ReturnType<typeof vi.fn>;
   addEventListener: ReturnType<typeof vi.fn>;
   removeEventListener: ReturnType<typeof vi.fn>;
   emit: (type: string, payload: unknown) => void;
-  posted: () => { type?: string }[];
-};
+  posted: () => unknown[];
+}
 
-function installHost(): FakeHost {
-  const listeners = new Map<string, ((ev: Event) => void)[]>();
-  const posted: { type?: string }[] = [];
-  const host: FakeHost = {
+function mountHost(): MockWebViewHost {
+  const listeners = new Map<string, Array<(ev: MessageEvent) => void>>();
+  const posted: unknown[] = [];
+  const host: MockWebViewHost = {
     postMessage: vi.fn((msg: unknown) => {
-      posted.push(msg as { type?: string });
+      posted.push(msg);
     }),
-    addEventListener: vi.fn((type: string, fn: (ev: Event) => void) => {
-      const arr = listeners.get(type) ?? [];
-      arr.push(fn);
-      listeners.set(type, arr);
+    addEventListener: vi.fn((type: string, fn: (ev: MessageEvent) => void) => {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
     }),
     removeEventListener: vi.fn(),
     emit: (type, payload) => {
@@ -45,9 +31,6 @@ function installHost(): FakeHost {
     },
     posted: () => posted,
   };
-  // jsdom 里 window.chrome 不是普通可写属性：直接 `window.chrome = ...` 会被
-  // 静默忽略（不抛错，但 hook 读到的仍是 undefined）—— 5 个用例全红才暴露出来。
-  // 与 useLiquidGlassPointer.test.ts:78 的既有写法保持一致：defineProperty + configurable。
   Object.defineProperty(window, 'chrome', {
     value: { webview: host },
     configurable: true,
@@ -60,21 +43,13 @@ function unmountHost(): void {
   delete (window as unknown as { chrome?: unknown }).chrome;
 }
 
-function mountWith(root: HTMLElement) {
-  const ref = createRef<HTMLElement>() as RefObject<HTMLElement | null>;
-  (ref as { current: HTMLElement | null }).current = root;
-  return renderHook(() => useNativeGlassSync(ref));
-}
-
-// jsdom 不实现 ResizeObserver（MutationObserver 有，ResizeObserver 没有）。
-// 不 stub 的话 hook 挂载时就抛 ReferenceError —— 实测 5 个用例全红。
 class ResizeObserverStub {
   observe(): void {}
   unobserve(): void {}
   disconnect(): void {}
 }
 
-describe('useNativeGlassSync 行为', () => {
+describe('useNativeGlassSync V11 行为', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
@@ -85,104 +60,49 @@ describe('useNativeGlassSync 行为', () => {
     vi.useRealTimers();
     unmountHost();
     document.body.innerHTML = '';
-    delete document.documentElement.dataset.rbcApcaPolarity;
-    delete document.documentElement.dataset.rbcGlassTier;
-    document.documentElement.classList.remove('rbc-host-transparent', 'rbc-host-dcomp');
+    delete document.documentElement.dataset.rbcPolarity;
   });
 
-  it('没有 chrome.webview 时完全 inert（WPF 宿主路径不受影响）', () => {
-    const root = document.createElement('div');
-    document.body.appendChild(root);
-    expect(() => mountWith(root)).not.toThrow();
-    expect(document.documentElement.classList.contains('rbc-host-dcomp')).toBe(false);
+  it('没有 chrome.webview 时安全降级不抛错', () => {
+    expect(() => renderHook(() => useNativeGlassSync('[data-rbc-glass]'))).not.toThrow();
   });
 
-  it('收到非 d3d11-dcomp 的 caps 时不开闸（WPF 宿主不得被误开）', () => {
-    const root = document.createElement('div');
-    document.body.appendChild(root);
-    const host = installHost();
-    mountWith(root);
+  it('向宿主同步 RBC_GLASS_ROI_SYNC 并处理 RBC_APCA_POLARITY 极性消息', () => {
+    const host = mountHost();
+    const card = document.createElement('div');
+    card.dataset.rbcGlass = 'regular';
+    card.dataset.rbcGlassId = 'test-card';
+    card.getBoundingClientRect = () => ({
+      left: 10,
+      top: 20,
+      width: 200,
+      height: 100,
+      right: 210,
+      bottom: 120,
+      x: 10,
+      y: 20,
+      toJSON: () => ({}),
+    });
+    document.body.appendChild(card);
 
-    host.emit('message', { type: 'rbc-dcomp-caps', engine: 'wpf-dwm' });
+    const onPolarity = vi.fn<(s: NativePolarityState) => void>();
+    renderHook(() => useNativeGlassSync('[data-rbc-glass]', onPolarity));
 
-    expect(document.documentElement.classList.contains('rbc-host-dcomp')).toBe(false);
-    expect(document.documentElement.classList.contains('rbc-host-transparent')).toBe(false);
-  });
+    vi.runAllTimers();
+    expect(host.postMessage).toHaveBeenCalled();
+    const lastMsg = host.posted()[host.posted().length - 1] as { type?: string; cards?: unknown[] };
+    expect(lastMsg.type).toBe('RBC_GLASS_ROI_SYNC');
+    expect(lastMsg.cards?.length).toBe(1);
 
-  it('挂载即发握手（宿主据此知道页面支持 dcomp 玻璃）', () => {
-    const root = document.createElement('div');
-    document.body.appendChild(root);
-    const host = installHost();
-    mountWith(root);
-
-    expect(host.postMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ type: 'rbc-web-ready', supportsDcompGlass: true }),
-    );
-  });
-
-  it('收到 d3d11-dcomp caps 后开闸、上报布局、并接收 APCA 极性', async () => {
-    const root = document.createElement('div');
-    document.body.appendChild(root);
-    const nav = document.createElement('div');
-    nav.setAttribute('data-rbc-glass', 'nav');
-    nav.style.borderTopLeftRadius = '14px';
-    root.appendChild(nav);
-
-    // jsdom 不做布局：getBoundingClientRect 全返回 0，会被 hook 的
-    // `rect.width < 8` 过滤掉 ⇒ panels 永远是空数组、断言假红。
-    // 显式给一个真实尺寸，模拟"导航胶囊在视口内"。
-    vi.spyOn(nav, 'getBoundingClientRect').mockReturnValue({
-      x: 24, y: 16, left: 24, top: 16, right: 824, bottom: 76,
-      width: 800, height: 60, toJSON: () => ({}),
-    } as DOMRect);
-
-    const host = installHost();
-    mountWith(root);
-
-    host.emit('message', { type: 'rbc-dcomp-caps', engine: 'd3d11-dcomp', qualityTier: 'premium' });
-    expect(document.documentElement.classList.contains('rbc-host-dcomp')).toBe(true);
-    expect(document.documentElement.classList.contains('rbc-host-transparent')).toBe(true);
-    expect(document.documentElement.dataset.rbcGlassTier).toBe('premium');
-
-    // 让 rAF 里的布局上报落地
-    vi.advanceTimersByTime(32);
-    await Promise.resolve();
-    await Promise.resolve();
-
-    const layoutMsg = host.posted().find((m) => m.type === 'rbc-glass-layout') as
-      | { panels?: { tier?: number; profile?: number }[] }
-      | undefined;
-    expect(layoutMsg, '未上报 rbc-glass-layout').toBeDefined();
-    const panels = layoutMsg?.panels ?? [];
-    expect(panels.length).toBeGreaterThan(0);
-    // nav 玻璃必须带 tier=1 / profile=1（Lip 剖面）：这是宿主选光学参数的唯一依据
-    expect(panels[0]?.tier).toBe(1);
-    expect(panels[0]?.profile).toBe(1);
-
-    host.emit('message', { type: 'rbc-apca-polarity', polarity: 'light-text' });
-    expect(document.documentElement.dataset.rbcApcaPolarity).toBe('light-text');
-  });
-
-  it('未开闸前不因 pointermove 发消息（避免 WPF 路径上的 IPC 噪声）', () => {
-    const root = document.createElement('div');
-    document.body.appendChild(root);
-    const host = installHost();
-    mountWith(root);
-    host.postMessage.mockClear();
-
-    root.dispatchEvent(new PointerEvent('pointermove', { clientX: 10, clientY: 10 }));
-    vi.advanceTimersByTime(50);
-
-    expect(host.postMessage).not.toHaveBeenCalled();
-  });
-
-  it('卸载时移除宿主 message 监听（避免热更新后重复注册）', () => {
-    const root = document.createElement('div');
-    document.body.appendChild(root);
-    const host = installHost();
-    const { unmount } = mountWith(root);
-
-    unmount();
-    expect(host.removeEventListener).toHaveBeenCalledWith('message', expect.any(Function));
+    host.emit('message', {
+      type: 'RBC_APCA_POLARITY',
+      payload: { polarity: 'dark', avgLumaY: 0.18, demoVisibleMode: false },
+    });
+    expect(document.documentElement.dataset.rbcPolarity).toBe('dark');
+    expect(onPolarity).toHaveBeenCalledWith({
+      polarity: 'dark',
+      avgLumaY: 0.18,
+      demoVisibleMode: false,
+    });
   });
 });

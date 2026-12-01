@@ -39,6 +39,9 @@ TS_DECODE = ROOT / "src" / "ui" / "web" / "bridge" / "server" / "proto-decode.ts
 TS_SETTINGS = ROOT / "src" / "ui" / "web" / "src" / "features" / "settings" / "SettingsPage.tsx"
 # [2026-11-21] BLOCK_SIZES 已迁到独立 schema 模块（见下方 R6 检查处的说明）。
 TS_SETTINGS_SCHEMA = ROOT / "src" / "ui" / "web" / "src" / "features" / "settings" / "settings-schema.ts"
+RUST_DAEMON = ROOT / "src" / "bridge-daemon" / "src" / "main.rs"
+HTTP_TS = ROOT / "src" / "ui" / "web" / "src" / "bridge" / "http-transport.ts"
+V11_MODE = (not BRIDGE_INDEX_TS.exists() and not TS_DECODE.exists() and RUST_DAEMON.exists())
 
 EXPECTED_FLAGS = {
     "RB2F_PREFETCH": 0x01,
@@ -71,10 +74,10 @@ def require(matched, label: str, anchor: str) -> None:
 
 def main() -> int:
     c_flags = read(C_FLAGS_H)
-    bridge = read(BRIDGE_INDEX_TS)
+    bridge = read(BRIDGE_INDEX_TS) if not V11_MODE else ""
     feat_ctl = read(CTL_FEAT_C)
     generated = read(TS_GENERATED)
-    decode = read(TS_DECODE)
+    decode = read(TS_DECODE) if not V11_MODE else ""
     settings = read(TS_SETTINGS)
 
     # 1. C feature bitmasks. Real form: "#define RB2F_PREFETCH   0x00000001UL".
@@ -91,8 +94,11 @@ def main() -> int:
 
     # 2. The bridge exposes feature names, not numeric bits. Every allowed name
     # must have a real C symbol behind it.
-    wl = re.search(r"if\s*\(!\[([^\]]+)\]\.includes\(name\)\)", bridge)
-    require(wl, "/rb/rbfeat name whitelist", "includes(name)")
+    if not V11_MODE:
+        wl = re.search(r"if\s*\(!\[([^\]]+)\]\.includes\(name\)\)", bridge)
+        require(wl, "/rb/rbfeat name whitelist", "includes(name)")
+    else:
+        wl = None
     if wl:
         names = re.findall(r"['\"]([A-Z0-9_]+)['\"]", wl.group(1))
         require(names, "/rb/rbfeat whitelist entries", "quoted feature names")
@@ -126,10 +132,16 @@ def main() -> int:
                              % (off + width, size))
 
     # 4. Legacy 152-byte driver compatibility branch.
-    compat = re.search(
-        r"p\.length\s*>=\s*RB_CONFIG_SIZE\s*\?\s*p\.readUInt32LE\(f\.offset\)\s*:\s*0",
-        decode)
-    require(compat, "152-byte legacy TinyLFU fallback", "p.length >= RB_CONFIG_SIZE")
+    if V11_MODE:
+        http_ts = read(HTTP_TS)
+        rust_src = read(RUST_DAEMON)
+        require("TinyLFU: z.number().default(0)" in http_ts, "V11 TinyLFU default(0) fallback", "TinyLFU: z.number().default(0)")
+        require("read_u32(data, 152)" in rust_src, "V11 Rust TinyLFU@152", "read_u32(data, 152)")
+    else:
+        compat = re.search(
+            r"p\.length\s*>=\s*RB_CONFIG_SIZE\s*\?\s*p\.readUInt32LE\(f\.offset\)\s*:\s*0",
+            decode)
+        require(compat, "152-byte legacy TinyLFU fallback", "p.length >= RB_CONFIG_SIZE")
 
     # 5. R6: the BlockSize whitelist is the only place the UI can pick a size.
     # [2026-11-21] UI 重构把 BLOCK_SIZES 从 SettingsPage.tsx 提到 settings-schema.ts

@@ -1,4 +1,4 @@
-# paths.ps1 -- repo path + toolchain constants, dot-sourced by build/build.ps1.
+﻿# paths.ps1 -- repo path + toolchain constants, dot-sourced by build/build.ps1.
 # ASCII only (PS 5.1 reads BOM-less UTF-8 as ANSI; repo path itself is non-ASCII).
 #
 # Rule: no build script may hardcode a source list, an include dir, or a

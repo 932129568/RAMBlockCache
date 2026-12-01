@@ -33,6 +33,7 @@
  *   （块粒度门保证 BlockSize*16 == 64KB），故切片边界与 core chunk 边界一致。
  */
 #include "rb_common.h"
+#include "include/rb_v11_l2_checkpoint.h"
 #include "rb_common2.h"
 
 /* [FIX O9-OBREF 2026-11-09] ZwCreateEvent 的原型只在本机 WDK 的 km\ntifs.h，

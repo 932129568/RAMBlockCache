@@ -156,9 +156,8 @@ VOID RbRefreshMemoryBudget(VOID)
          *   · 可用内存 < 保留          → CRIT(3)：驱逐 + 刷脏
          * 这样"应用吃内存 → 预算下降 → 缓存主动退让"形成闭环。 */
         {
-            rb_u64 cur_b = rb_engine_get_stats ? 0 : 0;   /* 占位，下面用 engine 统计 */
             ULONG lvl = 0;
-            rb_u64 budget_bytes = (rb_u64)budget * 1024ull * 1024ull;
+            rb_u64 budget_bytes = ((rb_u64)budget) << 20;
             if (reserve && avail < reserve) lvl = 3;
             else if (reserve && avail < reserve * 2) lvl = 2;
             else if (budget_bytes && g_Rb.Engine) {

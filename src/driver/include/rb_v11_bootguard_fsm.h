@@ -1,7 +1,15 @@
 #ifndef RB_V11_BOOTGUARD_FSM_H
 #define RB_V11_BOOTGUARD_FSM_H
 
+#ifdef RB_KERNEL_BUILD
+#include <fltKernel.h>
+typedef UINT8  uint8_t;
+typedef UINT32 uint32_t;
+typedef INT32  int32_t;
+typedef UINT64 uint64_t;
+#else
 #include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {

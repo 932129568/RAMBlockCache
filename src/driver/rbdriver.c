@@ -25,6 +25,7 @@
  *     > g_Rb.ZombieLock / g_LogLock / 各 worker 队列自旋锁（短临界区、不嵌套阻塞）。
  */
 #include "rb_common.h"
+#include "include/rb_v11_bootguard_fsm.h"
 #include "rb_common2.h"   /* [V10.3] 特性层 */
 
 RB_GLOB g_Rb;
@@ -438,6 +439,19 @@ VOID RbBootFailLoad(VOID)
     if (armed && fails >= 1 && !grace) {
         InterlockedExchange(&s_selfDisable, 1);   /* [150] 原子置位（读侧见 RbSelfDisabled） */
         RbLog(2, __LINE__, 0, L"self-disable: armed boot failed, not attaching any volume");
+    }
+    {
+        RB_V11_BOOTGUARD_STATE v11bg;
+        v11bg.BootEpoch = depSeq;
+        v11bg.BootFailCount = fails;
+        v11bg.HasConfiguredVolumes = 1u;
+        v11bg.AttachedVolumeCount = 0u;
+        v11bg.LastCleanShutdown = clean;
+        v11bg.LastCleanWithheld = RbRegGetDW(L"LastCleanWithheld", 0);
+        v11bg.LastPersistExitCode = (int32_t)RbRegGetDW(L"ShutdownPersistWhyPrev", 0xFF);
+        if (RbV11EvaluateBootGuard(&v11bg) == RB_BOOT_BYPASS_SAFE_MODE && !grace) {
+            g_Rb.BootLoopGuard = TRUE;
+        }
     }
     if (g_Rb.BootLoopGuard) {
         g_Rb.SafeMode = 1;           /* 保守：全程 write-through */

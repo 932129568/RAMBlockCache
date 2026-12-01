@@ -120,6 +120,9 @@ static size_t clean_slot_locked(rb_stream *s, const rb_fslot *sl)
 }
 /* 原 clean_slot（单槽版）保留供其他调用方：自行按条纹取/放 WLOCK，
  * 体内转为 clean_slot_locked（语义不变）。 */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
 static void clean_slot(rb_stream *s, const rb_fslot *sl)
 {
     rb_u32 k=stripe_of(sl->start);
@@ -349,7 +352,7 @@ void wb_drain(rb_stream *s)
 #elif defined(_MSC_VER)
         Sleep(1);
 #else
-        usleep(1000);
+        RB_SLEEP_1MS();
 #endif
     }
 }

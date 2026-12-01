@@ -475,7 +475,7 @@ NTSTATUS RbEnsureEngine(VOID)
     if (g_Rb.Engine == NULL) {
         rb_config cfg;
         RtlZeroMemory(&cfg, sizeof(cfg));
-        cfg.max_bytes   = (rb_u64)g_Rb.Config.CacheSizeMB * 1024 * 1024;
+        cfg.max_bytes   = ((rb_u64)g_Rb.Config.CacheSizeMB) << 20;
         cfg.block_size  = g_Rb.Config.BlockSize;
         cfg.user_ctx    = NULL;
         cfg.writeback   = RbWritebackCb;

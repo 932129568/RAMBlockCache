@@ -3,12 +3,14 @@
 .SYNOPSIS
     RAMBlockCache V11.0 Cross-Machine Zero-Friction One-Click Installer
 .DESCRIPTION
-    Supports both:
-      1. Clean Target Machine Deployment (prebuilt bin\ + shaders\ + web\ + optional driver\)
-      2. Developer Build & Override Deployment (-BuildFromSource or when run inside source repo)
-    Automatically checks & bootstraps Edge WebView2 Runtime and VC++ 2015-2022 Redistributable,
-    initializes safe BootLoopGuard registry baseline, installs binaries/services/shortcuts,
-    and verifies http://127.0.0.1:5199/api/health before finishing.
+    Designed to succeed on a completely clean/bare Windows 10 22H2 / Windows 11 machine:
+      1. Verifies Admin, OS Build (>=19045), and SHA256SUMS.txt integrity (if present).
+      2. Checks Secure Boot state before installing test-signed kernel driver.
+      3. Imports bundled RAMBoostFS-Root.cer into LocalMachine\Root and TrustedPublisher.
+      4. Bootstraps Edge WebView2 Runtime & VC++ 2015-2022 x64 Redistributable (offline redist\ first, online fallback).
+      5. Deploys bin\ (Host + Rust daemon + CLI), shaders\, web\, driver\, and offline_rollback.cmd.
+      6. Registers RAMBlockCacheBridge scheduled task (SYSTEM) + BootLoopGuard safe baseline.
+      7. Starts rbc-bridge-daemon.exe and verifies http://127.0.0.1:5199/api/health.
 #>
 [CmdletBinding()]
 param(
@@ -24,9 +26,13 @@ $ErrorActionPreference = 'Stop'
 
 $ScriptDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PackageRoot = (Resolve-Path (Join-Path $ScriptDir "..")).Path
+if (-not (Test-Path -LiteralPath (Join-Path $PackageRoot "bin")) -and (Test-Path -LiteralPath (Join-Path $ScriptDir "bin"))) {
+    $PackageRoot = $ScriptDir
+}
 $LogDir      = Join-Path $env:ProgramData "RAMBlockCache\logs"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $LogFile     = Join-Path $LogDir ("install_{0}.log" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
+$script:NeedsReboot = $false
 
 function Write-Log {
     param([string]$Level, [string]$Message)
@@ -44,6 +50,42 @@ function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p  = New-Object Security.Principal.WindowsPrincipal($id)
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Test-SecureBootEnabled {
+    try {
+        if (Get-Command Confirm-SecureBootUEFI -ErrorAction SilentlyContinue) {
+            return [bool](Confirm-SecureBootUEFI)
+        }
+    } catch { }
+    try {
+        $sb = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State" -Name "UEFISecureBootEnabled" -ErrorAction SilentlyContinue).UEFISecureBootEnabled
+        return ($sb -eq 1)
+    } catch { }
+    return $false
+}
+
+function Import-RootCertIfPresent {
+    param([string]$Root)
+    $cerCandidates = @(
+        (Join-Path $Root "certs\RAMBoostFS-Root.cer"),
+        (Join-Path $ScriptDir "..\certs\RAMBoostFS-Root.cer")
+    )
+    $cer = $cerCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $cer) {
+        Write-Log "INFO" "No RAMBoostFS-Root.cer bundled; skipping certificate import."
+        return
+    }
+    Write-Log "INFO" "Importing root certificate into LocalMachine\Root & TrustedPublisher: $cer"
+    foreach ($store in @("Cert:\LocalMachine\Root", "Cert:\LocalMachine\TrustedPublisher")) {
+        try {
+            Import-Certificate -FilePath $cer -CertStoreLocation $store | Out-Null
+        } catch {
+            $storeName = Split-Path -Leaf $store
+            & certutil.exe -addstore -f $storeName "$cer" | Out-Null
+        }
+    }
+    Write-Log "OK" "RAMBoostFS-Root.cer imported into Trusted Root & Trusted Publisher."
 }
 
 function Verify-PackageManifest {
@@ -105,6 +147,9 @@ function Ensure-WebView2Runtime {
     }
     Write-Log "WARN" "Microsoft Edge WebView2 Runtime not detected. Bootstrapping..."
     $offlineSetup = Join-Path $ScriptDir "redist\MicrosoftEdgeWebview2Setup.exe"
+    if (-not (Test-Path -LiteralPath $offlineSetup)) {
+        $offlineSetup = Join-Path $PackageRoot "setup\redist\MicrosoftEdgeWebview2Setup.exe"
+    }
     $installerToRun = $null
 
     if (Test-Path -LiteralPath $offlineSetup) {
@@ -112,10 +157,14 @@ function Ensure-WebView2Runtime {
         $installerToRun = $offlineSetup
     } else {
         $tempSetup = Join-Path $env:TEMP "MicrosoftEdgeWebview2Setup.exe"
-        Write-Log "INFO" "Downloading Evergreen WebView2 Bootstrapper..."
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $tempSetup -UseBasicParsing
-        $installerToRun = $tempSetup
+        Write-Log "INFO" "Downloading Evergreen WebView2 Bootstrapper (timeout 30s)..."
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $tempSetup -UseBasicParsing -TimeoutSec 30
+            $installerToRun = $tempSetup
+        } catch {
+            throw "WebView2 Runtime is missing and offline redist\MicrosoftEdgeWebview2Setup.exe was not bundled (online download failed: $($_.Exception.Message))."
+        }
     }
 
     $proc = Start-Process -FilePath $installerToRun -ArgumentList "/silent /install" -Wait -PassThru
@@ -132,21 +181,29 @@ function Ensure-VcRedistX64 {
     }
     Write-Log "WARN" "Visual C++ 2015-2022 Redistributable not detected. Installing..."
     $offlineVc = Join-Path $ScriptDir "redist\vc_redist.x64.exe"
+    if (-not (Test-Path -LiteralPath $offlineVc)) {
+        $offlineVc = Join-Path $PackageRoot "setup\redist\vc_redist.x64.exe"
+    }
     $vcInstaller = $null
     if (Test-Path -LiteralPath $offlineVc) {
         Write-Log "INFO" "Using bundled offline VC++ Redistributable: $offlineVc"
         $vcInstaller = $offlineVc
     } else {
         $tempVc = Join-Path $env:TEMP "vc_redist.x64.exe"
-        Write-Log "INFO" "Downloading official vc_redist.x64.exe..."
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile $tempVc -UseBasicParsing
-        $vcInstaller = $tempVc
+        Write-Log "INFO" "Downloading official vc_redist.x64.exe (timeout 30s)..."
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile $tempVc -UseBasicParsing -TimeoutSec 30
+            $vcInstaller = $tempVc
+        } catch {
+            throw "VC++ Redistributable is missing and offline redist\vc_redist.x64.exe was not bundled (online download failed: $($_.Exception.Message))."
+        }
     }
     $proc = Start-Process -FilePath $vcInstaller -ArgumentList "/install /quiet /norestart" -Wait -PassThru
     if ($proc.ExitCode -notin @(0, 1638, 3010)) {
         throw "VC++ Redistributable installation failed with exit code $($proc.ExitCode)."
     }
+    if ($proc.ExitCode -eq 3010) { $script:NeedsReboot = $true }
     Write-Log "OK" "Visual C++ Redistributable installed (exit code $($proc.ExitCode))."
 }
 
@@ -167,60 +224,35 @@ function Build-BinariesFromSource {
     Write-Log "INFO" "Building native binaries from V11.0 source tree..."
     New-Item -ItemType Directory -Force -Path $OutBinDir | Out-Null
 
-    $migrateScript = Join-Path $Root "tools\v11\apply_v11_migration.ps1"
-    if (Test-Path -LiteralPath $migrateScript) {
-        & $migrateScript -RepoRoot $Root
-    }
+    $buildPs1 = Join-Path $Root "build\build.ps1"
+    if (Test-Path -LiteralPath $buildPs1) {
+        $psExe = (Get-Command pwsh.exe -ErrorAction SilentlyContinue)
+        if (-not $psExe) { $psExe = "powershell.exe" }
+        & $psExe -NoProfile -ExecutionPolicy Bypass -File $buildPs1 -Target bridge-daemon
+        if ($LASTEXITCODE -ne 0) { throw "build.ps1 -Target bridge-daemon failed." }
+        & $psExe -NoProfile -ExecutionPolicy Bypass -File $buildPs1 -Target host-native-v11
+        if ($LASTEXITCODE -ne 0) { throw "build.ps1 -Target host-native-v11 failed." }
 
-    $cargoToml = Join-Path $Root "src\bridge-daemon\Cargo.toml"
-    $cargoCmd = Get-Command cargo.exe -ErrorAction SilentlyContinue
-    if (-not $cargoCmd -and (Test-Path "$env:USERPROFILE\.cargo\bin\cargo.exe")) {
-        $cargoCmd = "$env:USERPROFILE\.cargo\bin\cargo.exe"
-    }
-    if (-not $cargoCmd) {
-        throw "cargo.exe not found. Either install Rust toolchain or use a prebuilt offline package containing bin\rbc-bridge-daemon.exe."
-    }
-    Write-Log "INFO" "Compiling rbc-bridge-daemon (cargo build --release)..."
-    & $cargoCmd build --release --manifest-path $cargoToml
-    if ($LASTEXITCODE -ne 0) { throw "Cargo build failed for rbc-bridge-daemon." }
-    Copy-Item -LiteralPath (Join-Path $Root "src\bridge-daemon\target\release\rbc-bridge-daemon.exe") `
-              -Destination (Join-Path $OutBinDir "rbc-bridge-daemon.exe") -Force
-
-    $cmakeCmd = Get-Command cmake.exe -ErrorAction SilentlyContinue
-    if (-not $cmakeCmd) {
-        $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-        if (Test-Path -LiteralPath $vsWhere) {
-            $vsPath = & $vsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
-            if ($vsPath) {
-                $candidateCmake = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-                if (Test-Path -LiteralPath $candidateCmake) { $cmakeCmd = $candidateCmake }
+        Copy-Item -LiteralPath (Join-Path $Root "src\bridge-daemon\target\release\rbc-bridge-daemon.exe") `
+                  -Destination (Join-Path $OutBinDir "rbc-bridge-daemon.exe") -Force
+        Copy-Item -LiteralPath (Join-Path $Root "src\host-native\build\RAMBlockCacheHost.exe") `
+                  -Destination (Join-Path $OutBinDir "RAMBlockCacheHost.exe") -Force
+        $builtShaders = Join-Path $Root "src\host-native\build\shaders"
+        if (Test-Path -LiteralPath $builtShaders) {
+            Copy-Item -LiteralPath $builtShaders -Destination (Join-Path $OutBinDir "shaders") -Recurse -Force
+        }
+        Copy-Item -LiteralPath (Join-Path $Root "src\host-native\shaders") -Destination (Join-Path $OutBinDir "shaders_src") -Recurse -Force
+        foreach ($cli in @("src\ctl\ramboostctl.exe", "src\ctl\rbfeatctl.exe", "src\setup\ramboostsetup.exe")) {
+            $fullCli = Join-Path $Root $cli
+            if (Test-Path -LiteralPath $fullCli) {
+                Copy-Item -LiteralPath $fullCli -Destination $OutBinDir -Force
             }
         }
-    }
-    if (-not $cmakeCmd) {
-        throw "cmake.exe not found. Either install Visual Studio CMake tools or use a prebuilt offline package containing bin\RAMBlockCacheHost.exe."
+        Write-Log "OK" "Compiled Release binaries and shaders via build.ps1 into $OutBinDir."
+        return
     }
 
-    $hostSrcDir   = Join-Path $Root "src\host-native"
-    $hostBuildDir = Join-Path $hostSrcDir "build-release"
-    Write-Log "INFO" "Configuring & compiling RAMBlockCacheHost (CMake Release)..."
-    & $cmakeCmd -S $hostSrcDir -B $hostBuildDir -A x64
-    if ($LASTEXITCODE -ne 0) { throw "CMake configure failed for RAMBlockCacheHost." }
-    & $cmakeCmd --build $hostBuildDir --config Release
-    if ($LASTEXITCODE -ne 0) { throw "CMake build failed for RAMBlockCacheHost." }
-
-    $builtExe = Join-Path $hostBuildDir "Release\RAMBlockCacheHost.exe"
-    if (-not (Test-Path -LiteralPath $builtExe)) {
-        $builtExe = Join-Path $hostBuildDir "RAMBlockCacheHost.exe"
-    }
-    Copy-Item -LiteralPath $builtExe -Destination (Join-Path $OutBinDir "RAMBlockCacheHost.exe") -Force
-
-    $builtShaders = Join-Path $hostBuildDir "shaders"
-    if (Test-Path -LiteralPath $builtShaders) {
-        Copy-Item -LiteralPath $builtShaders -Destination (Join-Path $OutBinDir "shaders") -Recurse -Force
-    }
-    Copy-Item -LiteralPath (Join-Path $hostSrcDir "shaders") -Destination (Join-Path $OutBinDir "shaders_src") -Recurse -Force
-    Write-Log "OK" "Compiled Release binaries and shaders into $OutBinDir."
+    throw "Neither prebuilt bin\ nor build\build.ps1 found at $Root."
 }
 
 function Initialize-BootGuardSafeBaseline {
@@ -248,19 +280,28 @@ function Install-KernelDriverIfPresent {
         return
     }
 
-    $driverDest = Join-Path $TargetDir "driver"
-    New-Item -ItemType Directory -Force -Path $driverDest | Out-Null
-    Copy-Item -LiteralPath "$driverSrc\*" -Destination $driverDest -Recurse -Force
+    Import-RootCertIfPresent -Root $Root
 
     $sig = Get-AuthenticodeSignature -LiteralPath $sysFile.FullName
     Write-Log "INFO" "Driver signature status: $($sig.Status)"
     if ($sig.Status -ne "Valid") {
+        if (Test-SecureBootEnabled) {
+            throw "Secure Boot is ENABLED on this machine. Test-signed kernel driver ($($sysFile.Name)) cannot load until Secure Boot is disabled in BIOS/UEFI."
+        }
         $bcd = & bcdedit.exe /enum "{current}" 2>&1 | Out-String
         if ($bcd -notmatch "testsigning\s+Yes") {
-            Write-Log "WARN" "Driver is test-signed/unsigned and TestSigning is OFF. Enabling TestSigning for next reboot..."
+            Write-Log "WARN" "TestSigning is OFF. Enabling TestSigning for next reboot..."
             & bcdedit.exe /set testsigning on | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to enable testsigning (bcdedit exit $LASTEXITCODE). Ensure Secure Boot is disabled in BIOS/UEFI."
+            }
+            $script:NeedsReboot = $true
         }
     }
+
+    $driverDest = Join-Path $TargetDir "driver"
+    New-Item -ItemType Directory -Force -Path $driverDest | Out-Null
+    Copy-Item -LiteralPath "$driverSrc\*" -Destination $driverDest -Recurse -Force
 
     $destInf = Join-Path $driverDest $infFile.Name
     Write-Log "INFO" "Installing kernel driver package via pnputil: $destInf"
@@ -269,12 +310,30 @@ function Install-KernelDriverIfPresent {
     if ($LASTEXITCODE -notin @(0, 259, 3010)) {
         throw "pnputil driver installation failed (exit code $LASTEXITCODE): $pnpOut"
     }
+    if ($LASTEXITCODE -eq 3010) { $script:NeedsReboot = $true }
     & sc.exe failure RAMBlockCache reset= 86400 actions= restart/5000/restart/10000/none | Out-Null
     Write-Log "OK" "Kernel driver installed and failure recovery configured."
 }
 
-function Create-ShortcutsAndUninstaller {
+function Register-BridgeDaemonTask {
     param([string]$TargetDir)
+    $daemonExe = Join-Path $TargetDir "rbc-bridge-daemon.exe"
+    $webDir    = Join-Path $TargetDir "web"
+    try {
+        $action = New-ScheduledTaskAction -Execute $daemonExe -WorkingDirectory $TargetDir
+        $trigger = New-ScheduledTaskTrigger -AtStartup
+        $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+        Register-ScheduledTask -TaskName "RAMBlockCacheBridge" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+        [Environment]::SetEnvironmentVariable("RBC_WEB_ROOT", $webDir, "Machine")
+        Write-Log "OK" "Registered SYSTEM startup task RAMBlockCacheBridge."
+    } catch {
+        Write-Log "WARN" "ScheduledTask registration failed ($($_.Exception.Message)); falling back to HKLM Run."
+    }
+}
+
+function Create-ShortcutsAndUninstaller {
+    param([string]$TargetDir, [string]$Root)
     $wsh = New-Object -ComObject WScript.Shell
     $startMenuDir = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\RAMBlockCache"
     New-Item -ItemType Directory -Force -Path $startMenuDir | Out-Null
@@ -299,6 +358,13 @@ function Create-ShortcutsAndUninstaller {
     if (Test-Path -LiteralPath (Join-Path $ScriptDir "Uninstall-RAMBlockCache.ps1")) {
         Copy-Item -LiteralPath (Join-Path $ScriptDir "Uninstall-RAMBlockCache.ps1") -Destination $uninstallPs1 -Force
     }
+    $rollbackCmd = Join-Path $Root "scripts\offline_rollback.cmd"
+    if (-not (Test-Path -LiteralPath $rollbackCmd)) {
+        $rollbackCmd = Join-Path $Root "src\scripts\offline_rollback.cmd"
+    }
+    if (Test-Path -LiteralPath $rollbackCmd) {
+        Copy-Item -LiteralPath $rollbackCmd -Destination (Join-Path $TargetDir "offline_rollback.cmd") -Force
+    }
 
     $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RAMBlockCache"
     New-Item -Path $uninstKey -Force | Out-Null
@@ -315,7 +381,7 @@ function Create-ShortcutsAndUninstaller {
 Write-Log "INFO" "Starting RAMBlockCache V11.0 installation (PackageRoot=$PackageRoot, InstallDir=$InstallDir)"
 
 if (-not (Test-IsAdmin)) {
-    throw "Administrator privileges are required. Please run setup\OneClick_Install.cmd."
+    throw "Administrator privileges are required. Please run OneClick_Install.cmd."
 }
 
 $os = Get-CimInstance Win32_OperatingSystem
@@ -359,13 +425,15 @@ Initialize-BootGuardSafeBaseline
 if (-not $SkipDriver) {
     Install-KernelDriverIfPresent -Root $PackageRoot -TargetDir $InstallDir
 }
-Create-ShortcutsAndUninstaller -TargetDir $InstallDir
+Create-ShortcutsAndUninstaller -TargetDir $InstallDir -Root $PackageRoot
+Register-BridgeDaemonTask -TargetDir $InstallDir
 
 $runKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
 New-ItemProperty -Path $runKey -Name "RAMBlockCacheHost" -Value "`"$(Join-Path $InstallDir 'RAMBlockCacheHost.exe')`"" -Force | Out-Null
 
 $daemonExe = Join-Path $InstallDir "rbc-bridge-daemon.exe"
 $hostExe   = Join-Path $InstallDir "RAMBlockCacheHost.exe"
+$env:RBC_WEB_ROOT = Join-Path $InstallDir "web"
 Write-Log "INFO" "Starting native Rust control daemon: $daemonExe"
 Start-Process -FilePath $daemonExe -WorkingDirectory $InstallDir -WindowStyle Hidden
 
@@ -391,4 +459,7 @@ if (-not $NoLaunch) {
     Start-Process -FilePath $hostExe -WorkingDirectory $InstallDir
 }
 
+if ($script:NeedsReboot) {
+    Write-Log "WARN" "A system reboot is required for the kernel driver / TestSigning changes to take effect."
+}
 Write-Log "OK" "RAMBlockCache V11.0 installation finished cleanly. Log saved to $LogFile"

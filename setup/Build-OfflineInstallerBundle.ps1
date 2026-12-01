@@ -18,50 +18,89 @@ if (Test-Path -LiteralPath $OutBundle) {
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $OutBundle "bin") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $OutBundle "setup\redist") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $OutBundle "certs") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $OutBundle "scripts") | Out-Null
 
-Copy-Item -LiteralPath (Join-Path $RepoRoot "setup\OneClick_Install.cmd") -Destination (Join-Path $OutBundle "OneClick_Install.cmd") -Force
+# Place OneClick wrappers at both root and setup\ so either entry works
+foreach ($dstDir in @($OutBundle, (Join-Path $OutBundle "setup"))) {
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "setup\OneClick_Install.cmd") -Destination (Join-Path $dstDir "OneClick_Install.cmd") -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "setup\OneClick_Uninstall.cmd") -Destination (Join-Path $dstDir "OneClick_Uninstall.cmd") -Force
+}
 Copy-Item -LiteralPath (Join-Path $RepoRoot "setup\Install-RAMBlockCache.ps1") -Destination (Join-Path $OutBundle "setup\Install-RAMBlockCache.ps1") -Force
-Copy-Item -LiteralPath (Join-Path $RepoRoot "setup\OneClick_Uninstall.cmd") -Destination (Join-Path $OutBundle "setup\OneClick_Uninstall.cmd") -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "setup\Uninstall-RAMBlockCache.ps1") -Destination (Join-Path $OutBundle "setup\Uninstall-RAMBlockCache.ps1") -Force
 
-$cargoToml = Join-Path $RepoRoot "src\bridge-daemon\Cargo.toml"
-& cargo build --release --manifest-path $cargoToml
-if ($LASTEXITCODE -ne 0) { throw "Cargo build failed." }
+$buildPs1 = Join-Path $RepoRoot "build\build.ps1"
+$psExe = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+if (-not $psExe) { $psExe = "powershell.exe" }
+
+Write-Host "[1/5] Building rbc-bridge-daemon.exe..."
+& $psExe -NoProfile -ExecutionPolicy Bypass -File $buildPs1 -Target bridge-daemon
+if ($LASTEXITCODE -ne 0) { throw "bridge-daemon build failed." }
 Copy-Item -LiteralPath (Join-Path $RepoRoot "src\bridge-daemon\target\release\rbc-bridge-daemon.exe") `
           -Destination (Join-Path $OutBundle "bin\rbc-bridge-daemon.exe") -Force
 
-$hostSrc   = Join-Path $RepoRoot "src\host-native"
-$hostBuild = Join-Path $hostSrc "build-release"
-& cmake -S $hostSrc -B $hostBuild -A x64
-if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
-& cmake --build $hostBuild --config Release
-if ($LASTEXITCODE -ne 0) { throw "CMake build failed." }
-
-$exePath = Join-Path $hostBuild "Release\RAMBlockCacheHost.exe"
-if (-not (Test-Path -LiteralPath $exePath)) { $exePath = Join-Path $hostBuild "RAMBlockCacheHost.exe" }
-Copy-Item -LiteralPath $exePath -Destination (Join-Path $OutBundle "bin\RAMBlockCacheHost.exe") -Force
-
-if (Test-Path -LiteralPath (Join-Path $hostBuild "shaders")) {
-    Copy-Item -LiteralPath (Join-Path $hostBuild "shaders") -Destination (Join-Path $OutBundle "bin\shaders") -Recurse -Force
+Write-Host "[2/5] Building RAMBlockCacheHost.exe + shaders (no CMake required)..."
+& $psExe -NoProfile -ExecutionPolicy Bypass -File $buildPs1 -Target host-native-v11
+if ($LASTEXITCODE -ne 0) { throw "host-native-v11 build failed." }
+Copy-Item -LiteralPath (Join-Path $RepoRoot "src\host-native\build\RAMBlockCacheHost.exe") `
+          -Destination (Join-Path $OutBundle "bin\RAMBlockCacheHost.exe") -Force
+if (Test-Path -LiteralPath (Join-Path $RepoRoot "src\host-native\build\shaders")) {
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "src\host-native\build\shaders") -Destination (Join-Path $OutBundle "bin\shaders") -Recurse -Force
 }
-Copy-Item -LiteralPath (Join-Path $hostSrc "shaders") -Destination (Join-Path $OutBundle "bin\shaders_src") -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "src\host-native\shaders") -Destination (Join-Path $OutBundle "bin\shaders_src") -Recurse -Force
+
+Write-Host "[3/5] Building CLI tools & staging Web UI..."
+& $psExe -NoProfile -ExecutionPolicy Bypass -File $buildPs1 -Target ctl
+if ($LASTEXITCODE -ne 0) { throw "ctl build failed." }
+foreach ($cli in @("src\ctl\ramboostctl.exe", "src\ctl\rbfeatctl.exe")) {
+    $p = Join-Path $RepoRoot $cli
+    if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $OutBundle "bin") -Force }
+}
 
 $webDist = Join-Path $RepoRoot "src\ui\web\dist"
+if (-not (Test-Path -LiteralPath $webDist)) {
+    & $psExe -NoProfile -ExecutionPolicy Bypass -File $buildPs1 -Target web
+    if ($LASTEXITCODE -ne 0) { throw "web build failed." }
+}
 if (Test-Path -LiteralPath $webDist) {
     Copy-Item -LiteralPath $webDist -Destination (Join-Path $OutBundle "web") -Recurse -Force
 }
 
-$driverPayload = Join-Path $RepoRoot "build\output\driver"
-if (Test-Path -LiteralPath $driverPayload) {
-    Copy-Item -LiteralPath $driverPayload -Destination (Join-Path $OutBundle "driver") -Recurse -Force
+Write-Host "[4/5] Staging kernel driver, root certificate & rollback scripts..."
+$sysCand = @(
+    (Join-Path $RepoRoot "dist\RAMBlockCache.sys"),
+    (Join-Path $RepoRoot "src\driver\x64\Release\RAMBlockCache.sys")
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+$infPath = Join-Path $RepoRoot "src\driver\RAMBlockCache.inf"
+if ($sysCand -and (Test-Path -LiteralPath $infPath)) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $OutBundle "driver") | Out-Null
+    Copy-Item -LiteralPath $sysCand -Destination (Join-Path $OutBundle "driver\RAMBlockCache.sys") -Force
+    Copy-Item -LiteralPath $infPath -Destination (Join-Path $OutBundle "driver\RAMBlockCache.inf") -Force
+}
+$cerPath = Join-Path $RepoRoot "certs\RAMBoostFS-Root.cer"
+if (Test-Path -LiteralPath $cerPath) {
+    Copy-Item -LiteralPath $cerPath -Destination (Join-Path $OutBundle "certs\RAMBoostFS-Root.cer") -Force
+}
+foreach ($sc in @("offline_rollback.cmd", "boot_guard.ps1", "logon_disarm.ps1")) {
+    $sp = Join-Path $RepoRoot "src\scripts\$sc"
+    if (Test-Path -LiteralPath $sp) { Copy-Item -LiteralPath $sp -Destination (Join-Path $OutBundle "scripts\$sc") -Force }
 }
 
+Write-Host "[5/5] Staging redistributables & generating SHA256SUMS.txt..."
+$localRedist = Join-Path $RepoRoot "setup\redist"
+if (Test-Path -LiteralPath $localRedist) {
+    Copy-Item -LiteralPath "$localRedist\*" -Destination (Join-Path $OutBundle "setup\redist") -Recurse -Force
+}
 if ($IncludeRedistributables) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" `
-                      -OutFile (Join-Path $OutBundle "setup\redist\MicrosoftEdgeWebview2Setup.exe") -UseBasicParsing
-    Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" `
-                      -OutFile (Join-Path $OutBundle "setup\redist\vc_redist.x64.exe") -UseBasicParsing
+    $wv2 = Join-Path $OutBundle "setup\redist\MicrosoftEdgeWebview2Setup.exe"
+    $vcr = Join-Path $OutBundle "setup\redist\vc_redist.x64.exe"
+    if (-not (Test-Path -LiteralPath $wv2)) {
+        Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $wv2 -UseBasicParsing -TimeoutSec 60
+    }
+    if (-not (Test-Path -LiteralPath $vcr)) {
+        Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile $vcr -UseBasicParsing -TimeoutSec 60
+    }
 }
 
 $manifestLines = @("# RAMBlockCache V11.0 Offline Setup Bundle SHA-256 Manifest", "")
@@ -73,4 +112,10 @@ Get-ChildItem -LiteralPath $OutBundle -Recurse -File | Sort-Object FullName | Fo
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllLines((Join-Path $OutBundle "SHA256SUMS.txt"), $manifestLines, $utf8NoBom)
 
-Write-Host "[OK] Offline cross-machine installer bundle ready at: $OutBundle" -ForegroundColor Green
+$outZip = Join-Path $RepoRoot "dist\RAMBlockCache_V11_0_Offline_Setup.zip"
+if (Test-Path -LiteralPath $outZip) { Remove-Item -LiteralPath $outZip -Force }
+Compress-Archive -Path "$OutBundle\*" -DestinationPath $outZip -CompressionLevel Optimal
+
+Write-Host "[OK] Offline cross-machine installer bundle ready:" -ForegroundColor Green
+Write-Host "     Folder: $OutBundle"
+Write-Host "     ZIP   : $outZip"

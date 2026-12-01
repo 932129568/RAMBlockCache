@@ -12,7 +12,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-Write-Host "[INFO] Stopping RAMBlockCache processes and services..."
+Write-Host "[INFO] Stopping RAMBlockCache processes, tasks, and services..."
+Unregister-ScheduledTask -TaskName "RAMBlockCacheBridge" -Confirm:$false -ErrorAction SilentlyContinue
 Stop-Service -Name "RBCBridgeDaemon" -Force -ErrorAction SilentlyContinue
 foreach ($procName in @("RAMBlockCacheHost", "rbc-bridge-daemon")) {
     Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

@@ -109,3 +109,22 @@ deliverables/c-plan-baseline/**/*.pdb
 
 # V11.0 覆盖：V10 遗留代码隔离目录（一次性迁移产物，不入库）
 _legacy_quarantine_v10_*/
+
+# ── 远端瘦身（2026-12-01 用户指令：只保留最新，不上传没必要的东西）──────────
+# 判据：GitHub 只承载「当前源码 + 构建链 + 最近 3 期交付物 + 交接册/冻结基线」。
+# 历史编号交付物按区间截断（48–305），306 及以后仍正常入库；文件留在本机磁盘，
+# 只是不再进入索引。一次性日志/原型/归档同理。
+deliverables/[4-9][0-9]-*.md
+deliverables/[12][0-9][0-9]-*.md
+deliverables/30[0-5]-*.md
+deliverables/shots-*/
+deliverables/design/final/
+deliverables/product-strategy/
+deliverables/c-plan-baseline/
+deliverables/RB-b2-postboot-*.txt
+deliverables/fill_log.txt
+deliverables/validate_log.txt
+deliverables/_s4_matrix.txt
+deliverables/ux-prototype-ramblockcache-v1.html
+deliverables/源码包清单.md
+archive/

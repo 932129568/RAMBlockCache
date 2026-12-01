@@ -663,6 +663,8 @@ function Build-HostNativeV11 {
     $od = Join-Path $wd 'build'
     New-Item -ItemType Directory -Force -Path $od | Out-Null
     Set-ToolchainEnv 'user'
+    $winrtInc = Join-Path $WinSdk "Include\$SdkVer\winrt"
+    Assert-Path (Join-Path $winrtInc 'wrl\client.h') 'wrl/client.h'
     $fxc = Join-Path $WinSdk "bin\$SdkVer\x64\fxc.exe"
     Assert-Path $fxc 'fxc.exe'
     $csoDir = Join-Path $od 'shaders'
@@ -698,13 +700,13 @@ function Build-HostNativeV11 {
             $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\cl.exe') @(
                 '/nologo', '/c', '/std:c++20', '/O2', '/W4', '/EHsc', '/utf-8',
                 '/DUNICODE', '/D_UNICODE', '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN',
-                '/Isrc', "/Fo$obj", $c
+                '/Isrc', ("/I" + $winrtInc), "/Fo$obj", $c
             ) (Join-Path $env:TEMP "rbc-v11-$stem.log")
             if ($rc -ne 0) { Fail "host-native-v11 compile failed: $c" }
             $objs += $obj
         }
         $exe = Join-Path $od 'RAMBlockCacheHost.exe'
-        $libs = @('d3d11.lib','dxgi.lib','dcomp.lib','dwmapi.lib','d3dcompiler.lib','winhttp.lib','shell32.lib','user32.lib','gdi32.lib','ole32.lib','shcore.lib')
+        $libs = @('d3d11.lib','dxgi.lib','dcomp.lib','dwmapi.lib','d3dcompiler.lib','winhttp.lib','shell32.lib','user32.lib','gdi32.lib','ole32.lib','oleaut32.lib','shcore.lib','advapi32.lib','psapi.lib','windowscodecs.lib','runtimeobject.lib')
         $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\link.exe') (@('/nologo', "/OUT:$exe", '/SUBSYSTEM:WINDOWS', '/MACHINE:X64', '/OPT:REF', '/OPT:ICF') + $objs + $libs) (Join-Path $env:TEMP 'rbc-v11-link.log')
         if ($rc -ne 0) { Fail 'host-native-v11 link failed' }
         foreach ($o in $objs) { Remove-Item -LiteralPath $o -Force -ErrorAction SilentlyContinue }

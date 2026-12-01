@@ -53,6 +53,11 @@ src/ui/web/.vite/
 src/ui/web/bridge/native/build/
 src/ui/web/bridge/native/target/
 
+# Rust: bridge-daemon 构建产物与本地锁文件（V11 覆盖包不发 Cargo.lock，
+# 由 cargo build 在本地生成；入库会造成依赖版本被动固定，故不入库）
+src/bridge-daemon/target/
+src/bridge-daemon/Cargo.lock
+
 # Python bytecode / per-target build dirs
 **/__pycache__/
 src/core/build/

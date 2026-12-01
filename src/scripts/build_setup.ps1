@@ -55,6 +55,12 @@ function Resolve-Node27 {
 }
 $tool = Resolve-Node27
 
+if (-not (Test-Path -LiteralPath $ctl)) {
+    Write-Host "== V11 native mode: delegating to setup\Build-OfflineInstallerBundle.ps1 =="
+    $v11Bundle = Join-Path $root "setup\Build-OfflineInstallerBundle.ps1"
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $v11Bundle
+    exit $LASTEXITCODE
+}
 Write-Host "== [1/4] publish controller (self-contained) =="
 & $dotnet publish $ctl -c Release -r win-x64 --self-contained true -v q
 if ($LASTEXITCODE -ne 0) { throw "controller publish failed (exit=$LASTEXITCODE)" }

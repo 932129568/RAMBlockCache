@@ -167,7 +167,6 @@ VOID RbRefreshMemoryBudget(VOID)
                 else if (st.cur_bytes > budget_bytes / 10 * 9) lvl = 1;
             }
             rb_engine_apply_pressure(g_Rb.Engine, (int)lvl);
-            (void)cur_b;
         }
     }
 }

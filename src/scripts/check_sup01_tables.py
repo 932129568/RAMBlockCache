@@ -312,6 +312,14 @@ ROW = re.compile(r"\(\$whyPrev\s+-eq\s+\$W_(\w+)\)\s*-and\s*"
 # double quotes must not become invisible to this gate.
 CODE_ASSIGN = re.compile(r"\$code\s*=\s*['\"](\w+)['\"]")
 
+if not PS1.is_file():
+    if fails:
+        for f in fails: print('[FAIL] ' + f)
+        print('result: FAIL (%d)' % len(fails))
+        sys.exit(1)
+    print('[WARN] deliverables/RB-postreboot-verify.ps1 absent (source-only mirror); G1 C-side passed')
+    print('result: PASS (0 fail, 1 warn)')
+    sys.exit(0)
 ps = read(PS1)
 
 

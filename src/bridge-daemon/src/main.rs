@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 const RB_MSG_SIZE: usize = 8224;
 const RB_MSG_HEADER_SIZE: usize = 16;
 const IOCTL_RB_REQUEST: u32 = (0x00000022u32 << 16) | (0x800u32 << 2);
+const IOCTL_RB_EXCLUDE: u32 = (0x00000022u32 << 16) | (0x808u32 << 2);
+const IOCTL_RB_BOOTCFG: u32 = (0x00000022u32 << 16) | (0x80Au32 << 2);
+const RB_BOOTCFG_SIZE: usize = 80;
 
 const RB_MSG_GET_STATS: u32 = 1;
 const RB_MSG_SET_CONFIG: u32 = 2;
@@ -169,6 +172,130 @@ fn send_rb_ioctl(method: u32, payload_init: &[u8]) -> Result<(i32, Vec<u8>), Ioc
     {
         let _ = (method, payload_init);
         Err(IoctlError::DriverAbsent(2))
+    }
+}
+
+
+fn send_raw_ioctl(ioctl_code: u32, in_out: &mut [u8]) -> Result<u32, IoctlError> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+            ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ,
+            GENERIC_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        let device_path: Vec<u16> = "\\\\.\\RAMBlockCache\0".encode_utf16().collect();
+        let handle = CreateFileW(
+            device_path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            let err = GetLastError();
+            if err == ERROR_ACCESS_DENIED {
+                return Err(IoctlError::AccessDenied(err));
+            }
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                return Err(IoctlError::DriverAbsent(err));
+            }
+            return Err(IoctlError::Failed(err, format!("CreateFileW failed Win32={}", err)));
+        }
+        let mut returned: u32 = 0;
+        let ok = DeviceIoControl(
+            handle,
+            ioctl_code,
+            in_out.as_ptr() as *const _,
+            in_out.len() as u32,
+            in_out.as_mut_ptr() as *mut _,
+            in_out.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        let err = if ok == 0 { GetLastError() } else { 0 };
+        CloseHandle(handle);
+        if ok == 0 {
+            return Err(IoctlError::Failed(err, format!("DeviceIoControl(0x{:x}) failed Win32={}", ioctl_code, err)));
+        }
+        Ok(returned)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ioctl_code, in_out);
+        Err(IoctlError::DriverAbsent(2))
+    }
+}
+
+fn resolve_logs_dir() -> PathBuf {
+    if let Ok(pd) = env::var("ProgramData") {
+        let p = PathBuf::from(pd).join("RAMBlockCache").join("logs");
+        if p.is_dir() {
+            return p;
+        }
+        return p;
+    }
+    PathBuf::from("logs")
+}
+
+fn find_rbfeatctl_exe() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("rbfeatctl.exe");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            let dev = dir.join("..").join("..").join("..").join("ctl").join("rbfeatctl.exe");
+            if dev.is_file() {
+                return Some(dev);
+            }
+        }
+    }
+    let rel = PathBuf::from("src").join("ctl").join("rbfeatctl.exe");
+    if rel.is_file() {
+        return Some(rel);
+    }
+    None
+}
+
+fn run_rbfeatctl(args: &[&str]) -> (i32, String) {
+    let Some(exe) = find_rbfeatctl_exe() else {
+        return (-1, "rbfeatctl.exe not found".to_string());
+    };
+    match std::process::Command::new(exe).args(args).output() {
+        Ok(out) => {
+            let code = out.status.code().unwrap_or(-1);
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !out.stderr.is_empty() {
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            (code, text)
+        }
+        Err(e) => (-1, format!("spawn rbfeatctl.exe failed: {}", e)),
+    }
+}
+
+fn send_ioctl_err(stream: TcpStream, e: IoctlError) {
+    match e {
+        IoctlError::AccessDenied(w) => {
+            let resp = format!(r#"{{"ok":false,"status":-1,"win32":{},"message":"权限不足，需要管理员权限"}}"#, w);
+            send_response(stream, "403 Forbidden", "application/json; charset=utf-8", resp.as_bytes());
+        }
+        IoctlError::DriverAbsent(w) => {
+            let resp = format!(r#"{{"ok":false,"status":-1,"win32":{},"message":"驱动未加载或桥接未以管理员运行"}}"#, w);
+            send_response(stream, "503 Service Unavailable", "application/json; charset=utf-8", resp.as_bytes());
+        }
+        IoctlError::Failed(w, msg) => {
+            let resp = format!(r#"{{"ok":false,"status":-1,"win32":{},"message":"{}"}}"#, w, json_escape(&msg));
+            send_response(stream, "500 Internal Server Error", "application/json; charset=utf-8", resp.as_bytes());
+        }
     }
 }
 
@@ -777,6 +904,166 @@ fn handle_client(
         handle_rb_rpc(stream, &req_body);
         return;
     }
+
+    if method == "GET" && path_only == "/rb/logs" {
+        let dir = resolve_logs_dir();
+        let exists = dir.is_dir();
+        let mut items = Vec::new();
+        if exists {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                            let meta = ent.metadata().ok();
+                            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                            let mtime = meta
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            items.push(format!(
+                                r#"{{"name":"{}","size":{},"mtime":{}}}"#,
+                                json_escape(name), size, mtime
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let body = format!(
+            r#"{{"dir":"{}","exists":{},"files":[{}]}}"#,
+            json_escape(&dir.to_string_lossy()),
+            exists,
+            items.join(",")
+        );
+        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+        return;
+    }
+
+    if method == "POST" && path_only == "/rb/logs/open" {
+        let dir = resolve_logs_dir();
+        #[cfg(windows)]
+        let ok = std::process::Command::new("explorer.exe").arg(&dir).spawn().is_ok();
+        #[cfg(not(windows))]
+        let ok = dir.is_dir();
+        let body = if ok {
+            r#"{"ok":true}"#.to_string()
+        } else {
+            r#"{"ok":false,"error":"unable to open log directory"}"#.to_string()
+        };
+        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+        return;
+    }
+
+    if method == "GET" && path_only.starts_with("/rb/logs/") {
+        let name = path_only.trim_start_matches("/rb/logs/");
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"ok":false,"error":"invalid_filename"}"#);
+            return;
+        }
+        let full = resolve_logs_dir().join(name);
+        match fs::read(&full) {
+            Ok(bytes) => {
+                const MAX_TAIL: usize = 65536;
+                let truncated = bytes.len() > MAX_TAIL;
+                let slice = if truncated { &bytes[bytes.len() - MAX_TAIL..] } else { &bytes[..] };
+                let text = String::from_utf8_lossy(slice);
+                let body = format!(
+                    r#"{{"name":"{}","size":{},"truncated":{},"text":"{}"}}"#,
+                    json_escape(name), bytes.len(), truncated, json_escape(&text)
+                );
+                send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+            }
+            Err(_) => {
+                send_response(stream, "404 Not Found", "application/json; charset=utf-8", br#"{"ok":false,"error":"log_not_found"}"#);
+            }
+        }
+        return;
+    }
+
+    if path_only == "/rb/bootcfg" {
+        let mut buf = [0u8; RB_BOOTCFG_SIZE];
+        if method == "GET" {
+            buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // Get = 1
+        } else if method == "POST" {
+            buf[0..4].copy_from_slice(&0u32.to_le_bytes()); // Get = 0
+            let aa = extract_json_u64(&req_body, "AutoAttach").unwrap_or(0xFF) as u32;
+            let rb = extract_json_u64(&req_body, "ResumeOnBoot").unwrap_or(0xFF) as u32;
+            buf[4..8].copy_from_slice(&aa.to_le_bytes());
+            buf[8..12].copy_from_slice(&rb.to_le_bytes());
+        } else {
+            send_response(stream, "405 Method Not Allowed", "application/json; charset=utf-8", br#"{"ok":false}"#);
+            return;
+        }
+        match send_raw_ioctl(IOCTL_RB_BOOTCFG, &mut buf) {
+            Ok(_) => {
+                let aa = read_u32(&buf, 4);
+                let rb = read_u32(&buf, 8);
+                let letters = read_utf16_z(&buf, 16, 32);
+                let body = format!(
+                    r#"{{"ok":true,"AutoAttach":{},"ResumeOnBoot":{},"ResumeLetters":"{}"}}"#,
+                    aa, rb, json_escape(&letters)
+                );
+                send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+            }
+            Err(e) => send_ioctl_err(stream, e),
+        }
+        return;
+    }
+
+    if path_only == "/rb/rbfeat" {
+        if method == "GET" {
+            let (code, out) = run_rbfeatctl(&["status"]);
+            let body = format!(r#"{{"code":{},"out":"{}","l2":"{}"}}"#, code, json_escape(&out), json_escape(&out));
+            send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+            return;
+        }
+        if method == "POST" {
+            let name = extract_json_str(&req_body, "name").unwrap_or("");
+            let allowed = ["PREFETCH", "HOT", "THERMAL", "ETW", "MEMGUARD", "L2"];
+            if !allowed.contains(&name) {
+                send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"code":-1,"out":"invalid feature name"}"#);
+                return;
+            }
+            let on = req_body.contains(""on":true") || extract_json_u64(&req_body, "on") == Some(1);
+            let action = if on { "on" } else { "off" };
+            let (code, out) = run_rbfeatctl(&[action, name]);
+            let body = format!(r#"{{"code":{},"out":"{}"}}"#, code, json_escape(&out));
+            send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+            return;
+        }
+    }
+
+    if method == "POST" && path_only == "/rb/l2" {
+        let letter = extract_json_str(&req_body, "letter").unwrap_or("");
+        let gb = extract_json_u64(&req_body, "gb").unwrap_or(0);
+        let enable = req_body.contains(""enable":true") || extract_json_u64(&req_body, "enable") == Some(1);
+        let (code, out) = if enable && !letter.is_empty() && gb > 0 {
+            let gb_s = gb.to_string();
+            run_rbfeatctl(&["l2", "on", letter, &gb_s])
+        } else {
+            run_rbfeatctl(&["l2", "off"])
+        };
+        let body = format!(r#"{{"code":{},"out":"{}"}}"#, code, json_escape(&out));
+        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+        return;
+    }
+
+    if method == "POST" && path_only == "/rb/excl" {
+        let mut req = [0u8; 32];
+        if let Some(letter) = extract_json_str(&req_body, "letter").or_else(|| extract_json_str(&req_body, "Letter")) {
+            if let Some(ch) = letter.chars().next() {
+                req[0..4].copy_from_slice(&(ch as u32).to_le_bytes());
+            }
+        }
+        match send_raw_ioctl(IOCTL_RB_EXCLUDE, &mut req) {
+            Ok(_) => send_response(stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true,"code":0}"#),
+            Err(e) => send_ioctl_err(stream, e),
+        }
+        return;
+    }
+
 
     let cfg = cfg_lock.lock().map(|g| g.clone()).unwrap_or_default();
     let (avail_mb, total_mb) = query_memory_mb();

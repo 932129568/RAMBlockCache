@@ -2,7 +2,10 @@
 #define RB_V11_L2_CHECKPOINT_H
 
 #ifdef RB_KERNEL_BUILD
-#include <fltKernel.h>
+/* 同 rb_v11_bootguard_fsm.h：非 minifilter，<fltKernel.h> 会引入 ntifs.h 与已包含
+ * 的 wdm.h 在 PEPROCESS/PETHREAD/WdmlibRtlInitUnicodeStringEx 上重定义（C2371/C2375）。
+ * 本头只需要 UINT8/UINT32/INT32/UINT64，ntddk.h 已提供。 */
+#include <ntddk.h>
 typedef UINT8  uint8_t;
 typedef UINT32 uint32_t;
 typedef INT32  int32_t;

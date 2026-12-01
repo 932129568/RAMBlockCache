@@ -4,9 +4,13 @@
 用内存给磁盘加速：热数据驻留 RAM，读命中免下盘；**默认直写**保数据安全，回写须逐卷显式开启。
 
 > 当前状态：**2026-11-06「F1 TinyLFU 准入」批**已签名发布、分发解锁。
-> 已知问题与遗留项见 [KNOWN_ISSUES.md](KNOWN_ISSUES.md)；交接清单逐项终态见
-> [65 号文档](deliverables/65-handover-closure-2026-11-06.md)；Driver Verifier 收获周期见
-> [64 号协议](deliverables/64-verifier-harvest-2026-11-06.md)。
+> 已知问题与遗留项见 [KNOWN_ISSUES.md](KNOWN_ISSUES.md)；当前交接见
+> [HANDOVER-CURRENT.md](deliverables/HANDOVER-CURRENT.md)。
+> （历史 64/65 号交接文档不再随仓库分发，见下方说明。）
+
+> **本仓库自 2026-12-01 起只作源码镜像**：`dist/`、`src/setup/*.exe`、`deliverables/`
+> 下的历史交付物与证据、`docs/` 均不随仓库分发，只保留交接册 / 冻结基线 / 308 号问题清单。
+> 下文「发布基线」的哈希与体积是登记值，对应二进制在本机，不在仓库里。
 
 ## 当前发布基线
 

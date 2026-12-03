@@ -68,7 +68,10 @@ bool DCompCompositor::Initialize(HWND hwnd, uint32_t width, uint32_t height, boo
     dcompDevice_->CreateVisual(&webVisual_);
 
     glassVisual_->SetContent(swapChain_.Get());
-    glassVisual_->SetStretch(DCOMPOSITION_STRETCH_NONE);
+    /* [2026-12-04] 原为 glassVisual_->SetStretch(DCOMPOSITION_STRETCH_NONE)，但
+     * IDCompositionVisual 没有 SetStretch，dcomp.h 里也没有 DCOMPOSITION_STRETCH_NONE
+     * （cl 报 C2039 / C2065）。DirectComposition 不做拉伸，内容按原始像素尺寸合成，
+     * 因此该调用本身无对应语义，删除即可。 */
     glassVisual_->SetOffsetX(0.0f);
     glassVisual_->SetOffsetY(0.0f);
 

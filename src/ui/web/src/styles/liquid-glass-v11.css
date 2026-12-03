@@ -47,3 +47,53 @@ body,
     border-color: ButtonBorder !important;
   }
 }
+
+/* Tactile click & keyboard focus feedback (zero JS frame overhead) */
+.rbc-btn,
+button[role="switch"] {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+}
+
+.rbc-btn {
+  transition:
+    transform 65ms cubic-bezier(0.2, 0.9, 0.3, 1),
+    filter 65ms ease,
+    box-shadow 120ms ease,
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.rbc-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  filter: brightness(1.03);
+}
+
+.rbc-btn:active:not(:disabled) {
+  transform: translateY(0) scale(0.96) !important;
+  filter: brightness(0.95);
+}
+
+button[role="switch"]:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.rbc-btn:focus-visible,
+button[role="switch"]:focus-visible {
+  outline: 2px solid var(--rbc-accent, #0f86e0);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rbc-btn,
+  button[role="switch"],
+  button[role="switch"] > span {
+    transition: none !important;
+  }
+  .rbc-btn:hover:not(:disabled),
+  .rbc-btn:active:not(:disabled),
+  button[role="switch"]:active:not(:disabled) {
+    transform: none !important;
+  }
+}

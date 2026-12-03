@@ -71,7 +71,7 @@ function Build-Driver {
         # Passing -LiteralPath explicitly is semantically identical and also
         # handles the empty-set case that the old pipeline form left implicit.
         foreach ($o in @(Get-ChildItem -LiteralPath $objRel -Filter '*.obj' -File -ErrorAction SilentlyContinue)) {
-            Remove-Item -LiteralPath $o.FullName -Force -ErrorAction SilentlyContinue
+            Delete-FileSilent $o.FullName
         }
         # Deterministic link [154]: link.exe REUSES an existing PDB and bumps the
         # CodeView RSDS Age, so the image differs on every rebuild even with
@@ -80,10 +80,10 @@ function Build-Driver {
         # stays content-derived. Verified: two consecutive links byte-identical.
         # Same reason as above: both pdb sweeps are explicit foreach loops.
         foreach ($p in @(Get-ChildItem -LiteralPath $outRel -Filter '*.pdb' -File -ErrorAction SilentlyContinue)) {
-            Remove-Item -LiteralPath $p.FullName -Force -ErrorAction SilentlyContinue
+            Delete-FileSilent $p.FullName
         }
         foreach ($p in @(Get-ChildItem -LiteralPath '.' -Filter '*.pdb' -File -ErrorAction SilentlyContinue)) {
-            Remove-Item -LiteralPath $p.FullName -Force -ErrorAction SilentlyContinue
+            Delete-FileSilent $p.FullName
         }
 
         $inc = @()
@@ -194,7 +194,7 @@ function Build-Core([ValidateSet('both', 'release', 'asan')][string]$Mode = 'bot
             if ($Mode -ne 'asan') {
                 $exe = "$buildRel\$($h.name).exe"
                 $log = "$buildRel\$($h.name).rc.log"
-                Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+                Delete-FileSilent (Join-Path $PWD $exe)
                 $rc = Invoke-Native 'cl.exe' (@($c.compile.release) + $inc + $defs + $srcArgs + @("/Fe:$exe", "/Fo$buildRel\")) $log
                 if ($rc -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
                     Get-Content -LiteralPath $log | Select-Object -First 10
@@ -206,7 +206,7 @@ function Build-Core([ValidateSet('both', 'release', 'asan')][string]$Mode = 'bot
             if ($Mode -ne 'release') {
                 $exe = "$buildRel\asan_$($h.name).exe"
                 $log = "$buildRel\asan_$($h.name).rc.log"
-                Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+                Delete-FileSilent (Join-Path $PWD $exe)
                 $rc = Invoke-Native 'cl.exe' (@($c.compile.asan) + $inc + $defs + $srcArgs + @("/Fe:$exe", "/Fo$buildRel\")) $log
                 if ($rc -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
                     Get-Content -LiteralPath $log | Select-Object -First 10
@@ -265,7 +265,7 @@ function Build-Ctl {
                 Get-Content -LiteralPath $log -ErrorAction SilentlyContinue | Select-Object -First 10
                 Fail "ctl build failed: $($p.output)"
             }
-            Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+            Delete-FileSilent (Join-Path $PWD $log)
             if ($p.requiredStrings) {
                 $txt = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $wd $p.output)))
                 foreach ($k in $p.requiredStrings) {
@@ -320,9 +320,9 @@ function Build-Setup {
             Copy-Item -LiteralPath $tmpExe -Destination $dest -Force
         }
         finally {
-            Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath 'rbc_setup_build.obj' -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+            Delete-FileSilent (Join-Path $PWD $tmpExe)
+            Delete-FileSilent (Join-Path $PWD 'rbc_setup_build.obj')
+            Delete-FileSilent (Join-Path $PWD $log)
         }
         Write-Sha256 $dest | Out-Null
         Write-Host "  OUT=$dest"
@@ -365,12 +365,16 @@ function Build-Web {
     )) {
         $stalePath = Join-Path $wd $rel
         if (Test-Path -LiteralPath $stalePath) {
-            Remove-Item -LiteralPath $stalePath -Force -ErrorAction SilentlyContinue
+            Delete-FileSilent $stalePath
             Write-Host "  [clean] removed stale V10 test: $rel"
         }
     }
     Push-Location $wd
     try {
+        if (-not (Test-Path -LiteralPath (Join-Path $wd 'node_modules'))) {
+            & npm ci --no-audit --no-fund --loglevel=error
+            if ($LASTEXITCODE -ne 0) { Fail "npm ci failed (exit $LASTEXITCODE)" }
+        }
         & npm run build
         if ($LASTEXITCODE -ne 0) { Fail "npm run build failed (exit $LASTEXITCODE)" }
     }
@@ -507,6 +511,36 @@ function Invoke-Gates {
 # --------------------------------------------------------------------------
 # clean
 # --------------------------------------------------------------------------
+function Delete-FileSilent([string]$FilePath) {
+    try {
+        if ([System.IO.File]::Exists($FilePath)) {
+            [System.IO.File]::SetAttributes($FilePath, [System.IO.FileAttributes]::Normal)
+            [System.IO.File]::Delete($FilePath)
+        }
+    } catch { }
+}
+
+function Remove-PathSafe([string]$TargetPath) {
+    if (-not (Test-Path -LiteralPath $TargetPath)) { return $true }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            if ([System.IO.Directory]::Exists($TargetPath)) {
+                [System.IO.Directory]::Delete($TargetPath, $true)
+            } elseif ([System.IO.File]::Exists($TargetPath)) {
+                [System.IO.File]::SetAttributes($TargetPath, [System.IO.FileAttributes]::Normal)
+                [System.IO.File]::Delete($TargetPath)
+            }
+            return $true
+        } catch {
+            Start-Sleep -Milliseconds (150 * $attempt)
+        }
+    }
+    if ([System.IO.Directory]::Exists($TargetPath)) {
+        & cmd.exe /c "rd /s /q `"$TargetPath`"" > $null 2>&1
+    }
+    return (-not (Test-Path -LiteralPath $TargetPath))
+}
+
 function Invoke-Clean {
     Step 'clean: intermediates only'
     $targets = @(
@@ -519,8 +553,11 @@ function Invoke-Clean {
     foreach ($rel in $targets) {
         $p = Join-Path $RepoRoot ($rel -replace '/', '\')
         if (Test-Path -LiteralPath $p) {
-            Remove-Item -LiteralPath $p -Recurse -Force
-            Write-Host "  removed $rel"
+            if (Remove-PathSafe $p) {
+                Write-Host "  removed $rel"
+            } else {
+                Write-Host "  [warn] partial lock on $rel (will overwrite on rebuild)" -ForegroundColor Yellow
+            }
         }
     }
     Write-Host '  NOTE: dist/, signed .sys, CLI exes and node_modules are preserved.'
@@ -635,7 +672,7 @@ function Build-NativeHost {
             Get-Content -LiteralPath $linkLog -ErrorAction SilentlyContinue | Select-Object -First 15
             Fail 'native-host link failed'
         }
-        foreach ($o in $objs) { Remove-Item -LiteralPath $o -Force -ErrorAction SilentlyContinue }
+        foreach ($o in $objs) { Delete-FileSilent $o }
         Write-Sha256 $exe | Out-Null
         Write-Host "  OUT=$exe"
         Write-Host '  NATIVE-HOST BUILD OK'
@@ -648,9 +685,14 @@ function Build-BridgeDaemon {
     Step 'bridge-daemon: cargo build --release'
     $wd = Join-Path $RepoRoot 'src\bridge-daemon'
     Assert-Path $wd 'src/bridge-daemon dir'
+    $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
+    $cargoExe = if ($cargo) { $cargo.Source } else { Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
+    if (-not (Test-Path -LiteralPath $cargoExe)) {
+        Fail "cargo.exe not found in PATH or $env:USERPROFILE\.cargo\bin"
+    }
     Push-Location $wd
     try {
-        & cargo build --release
+        & $cargoExe build --release
         if ($LASTEXITCODE -ne 0) { Fail "cargo build --release failed (exit $LASTEXITCODE)" }
         Write-Host '  BRIDGE-DAEMON BUILD OK'
     }
@@ -709,7 +751,7 @@ function Build-HostNativeV11 {
         $libs = @('d3d11.lib','dxgi.lib','dcomp.lib','dwmapi.lib','d3dcompiler.lib','winhttp.lib','shell32.lib','user32.lib','gdi32.lib','ole32.lib','oleaut32.lib','shcore.lib','advapi32.lib','psapi.lib','windowscodecs.lib','runtimeobject.lib')
         $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\link.exe') (@('/nologo', "/OUT:$exe", '/SUBSYSTEM:WINDOWS', '/MACHINE:X64', '/OPT:REF', '/OPT:ICF') + $objs + $libs) (Join-Path $env:TEMP 'rbc-v11-link.log')
         if ($rc -ne 0) { Fail 'host-native-v11 link failed' }
-        foreach ($o in $objs) { Remove-Item -LiteralPath $o -Force -ErrorAction SilentlyContinue }
+        foreach ($o in $objs) { Delete-FileSilent $o }
         Write-Sha256 $exe | Out-Null
         Write-Host "  OUT=$exe"
         Write-Host '  HOST-NATIVE-V11 BUILD OK'

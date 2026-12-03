@@ -130,7 +130,10 @@ export function L2Manager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: () 
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ op, letter, gb }),
     })
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => {
         if (d.code !== 0) toast('danger', `L2 ${op} 失败`, String(d.out ?? '').slice(0, 160));
         reload();
@@ -182,7 +185,7 @@ export function L2Manager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: () 
            * WPF 侧也 clamp 在 1–128；Web 放行 512 会让用户以为配了 256GB。 */
           max={L2_MAX_GB}
           value={gb}
-          onChange={(e) => setGb(Math.max(1, Math.min(L2_MAX_GB, Number(e.target.value) || 1)))}
+          onChange={(e) => { const v = Number(e.target.value); setGb(Math.max(1, Math.min(L2_MAX_GB, Number.isFinite(v) && v > 0 ? v : 1))); }}
           aria-label="L2 容量 GB"
         />
         <span className="text-[11px]" style={{ color: 'var(--rbc-text-tertiary)' }}>
@@ -212,7 +215,10 @@ export function ExclManager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: (
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ op, name, ...extra }),
     })
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => {
         if (d.code !== 0) toast('danger', `排除集 ${op} 失败`, String(d.out ?? '').slice(0, 160));
         reload();

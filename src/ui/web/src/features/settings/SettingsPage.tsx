@@ -64,7 +64,10 @@ export default function SettingsPage() {
   const [rbfeatBusy, setRbfeatBusy] = useState<string | undefined>(undefined);
   const loadRbfeat = (): void => {
     fetch('/rb/rbfeat')
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) =>
         setRbfeat({
           stats: d.stats ?? null,
@@ -85,7 +88,10 @@ export default function SettingsPage() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, on }),
     })
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => {
         if (d.code !== 0) toast('danger', `RB2 ${name} 切换失败`, String(d.out ?? '').slice(0, 160));
         loadRbfeat();
@@ -205,6 +211,7 @@ export default function SettingsPage() {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(next),
       });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = (await r.json()) as { ok?: boolean; error?: string };
       if (j.ok) toast('ok', '开机策略已更新', '下次开机生效');
       else toast('danger', '更新失败', j.error ?? '未知错误');

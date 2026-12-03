@@ -3,9 +3,9 @@
  * 动效原则：按压回弹（scale .96/.965）、悬停位移 1px；减弱动效时直接不注册交互属性。
  */
 
-import { motion } from 'motion/react';
 import type { ReactNode } from 'react';
-import { DUR, EASE, useMotion } from '@lib/motion';
+/* [2026-12-04] 移除未使用的 `@lib/motion` 导入（DUR/EASE/useMotion 在本文件已无消费者，
+ * v5 覆盖包删掉使用处后留下该语句，tsc --noEmit 报 TS6192 → npm run build 直接失败）。 */
 
 /* ============================ Hint ============================ */
 /* [UI-HINT 2026-11-09] 悬停详解：可见文案只留"是什么+提升"，鼠标靠近显示完整说明 */
@@ -82,7 +82,7 @@ export function Toggle({
       aria-disabled={disabled}
       disabled={disabled}
       onClick={() => { if (!disabled) onChange(!checked); }}
-      className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full"
+      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full ${disabled ? "cursor-not-allowed opacity-45" : "cursor-pointer"}`}
       style={{
         background: checked ? 'var(--rbc-accent)' : 'var(--rbc-border-strong)',
         boxShadow: checked ? 'var(--rbc-glow-accent)' : 'inset 0 1px 3px rgba(16,24,40,0.18)',
@@ -125,37 +125,22 @@ export function Button({
   ariaLabel?: string | undefined;
   icon?: ReactNode;
 }) {
-  const { reduce } = useMotion();
   const cls = {
     primary: 'rbc-btn-primary',
     secondary: 'rbc-btn-secondary',
     ghost: 'rbc-btn-ghost',
     danger: 'rbc-btn-danger',
   }[tone];
-  /* [A7 2026-11-11] 交互反馈统一走 motion 原语：
-   * - 悬停位移 1px + 按压 0.96 保持不变（已在真机验证过手感）；
-   * - 新增 transition 显式声明，避免 motion 用默认 spring 覆盖 CSS 的
-   *   background/border 过渡节奏（两套时长不一致时按钮会"手感和颜色不同步"）；
-   * - 减弱动效时整体省略（而不是 duration:0）——直接不注册交互属性，
-   *   连事件监听都不挂，零开销且绝无残留 transform。 */
-  const interaction = disabled || reduce
-    ? {}
-    : {
-        whileHover: { y: -1 },
-        whileTap: { scale: 0.96 },
-        transition: { duration: DUR.instant, ease: EASE.standard },
-      };
   return (
-    <motion.button
+    <button
       type={type}
       onClick={onClick}
       disabled={disabled}
       aria-label={ariaLabel}
-      {...interaction}
       className={`rbc-btn ${cls}`}
     >
       {icon}
       {children}
-    </motion.button>
+    </button>
   );
 }

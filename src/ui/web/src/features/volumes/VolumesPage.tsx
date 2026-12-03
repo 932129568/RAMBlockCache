@@ -72,6 +72,7 @@ export default function VolumesPage() {
     queryKey: ['rb', 'l2-owner'],
     queryFn: async () => {
       const res = await fetch('/rb/rbfeat');
+      if (!res.ok) return null;
       const data = (await res.json()) as { l2?: string };
       return parseL2Config(String(data.l2 ?? ''));
     },

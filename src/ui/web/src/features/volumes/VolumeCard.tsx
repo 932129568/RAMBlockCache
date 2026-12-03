@@ -143,7 +143,7 @@ export default function VolumeCard({
             aria-label={`卷 ${v.Letter} 写模式`}
             value={v.WriteMode}
             disabled={!bound || busy}
-            onChange={(e) => onWriteMode(Number(e.target.value) as RbWriteMode)}
+            onChange={(e) => { const m = Number(e.target.value); if (Number.isFinite(m)) onWriteMode(m as RbWriteMode); }}
             className="rbc-input text-xs"
             title={WRITEMODE_HINT[v.WriteMode] ?? '跟随全局写模式'}
           >

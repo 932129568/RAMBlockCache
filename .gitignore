@@ -58,6 +58,9 @@ src/ui/web/bridge/native/target/
 src/bridge-daemon/target/
 src/bridge-daemon/Cargo.lock
 
+# C++/WinRT 宿主（host-native-v11）本地构建产物：cl/fxc 直接输出 exe + obj
+src/host-native/build/
+
 # Python bytecode / per-target build dirs
 **/__pycache__/
 src/core/build/

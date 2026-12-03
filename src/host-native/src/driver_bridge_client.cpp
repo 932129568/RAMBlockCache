@@ -1,22 +1,46 @@
 #include "driver_bridge_client.hpp"
 #include <winhttp.h>
+#include <mutex>
 #include <vector>
 
 namespace rbc {
 
 namespace {
+struct LoopbackSession {
+    std::mutex mu;
+    HINTERNET hSession = nullptr;
+    HINTERNET hConnect = nullptr;
+
+    ~LoopbackSession() {
+        if (hConnect) WinHttpCloseHandle(hConnect);
+        if (hSession) WinHttpCloseHandle(hSession);
+    }
+
+    HINTERNET EnsureConnect(uint32_t timeoutMs) {
+        if (!hSession) {
+            hSession = WinHttpOpen(L"RAMBlockCacheHost/11.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        }
+        if (!hSession) return nullptr;
+        WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+        if (!hConnect) {
+            hConnect = WinHttpConnect(hSession, L"127.0.0.1", 5199, 0);
+        }
+        return hConnect;
+    }
+};
+
+LoopbackSession& GetLoopbackSession() {
+    static LoopbackSession s;
+    return s;
+}
+
 std::string HttpGetLoopback(const wchar_t* path, uint32_t timeoutMs, DWORD* outStatus) {
     if (outStatus) *outStatus = 0;
-    HINTERNET hSession = WinHttpOpen(L"RAMBlockCacheHost/11.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return {};
-    WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-
-    HINTERNET hConnect = WinHttpConnect(hSession, L"127.0.0.1", 5199, 0);
-    if (!hConnect) {
-        WinHttpCloseHandle(hSession);
-        return {};
-    }
+    auto& sess = GetLoopbackSession();
+    std::lock_guard<std::mutex> lock(sess.mu);
+    HINTERNET hConnect = sess.EnsureConnect(timeoutMs);
+    if (!hConnect) return {};
 
     HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path, nullptr,
                                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
@@ -42,8 +66,6 @@ std::string HttpGetLoopback(const wchar_t* path, uint32_t timeoutMs, DWORD* outS
         }
     }
     if (hRequest) WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
     return body;
 }
 } // namespace

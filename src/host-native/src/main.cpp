@@ -344,15 +344,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         }
         if (!running) break;
 
-        WaitForSingleObjectEx(state.compositor.GetFrameWaitable(), 16, TRUE);
+        if (IsIconic(hwnd)) {
+            MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            QueryPerformanceCounter(&state.lastQpc);
+            continue;
+        }
+
+        const bool occluded = IsWindowFullyOccluded(hwnd);
+        if (occluded) {
+            MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        } else {
+            WaitForSingleObjectEx(state.compositor.GetFrameWaitable(), 16, TRUE);
+        }
 
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
         float dt = static_cast<float>(now.QuadPart - state.lastQpc.QuadPart) /
                    static_cast<float>(state.qpcFreq.QuadPart);
         state.lastQpc = now;
-
-        const bool occluded = IsWindowFullyOccluded(hwnd);
         RECT winRect{};
         GetClientRect(hwnd, &winRect);
         MapWindowPoints(hwnd, nullptr, reinterpret_cast<LPPOINT>(&winRect), 2);

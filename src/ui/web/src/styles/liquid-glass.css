@@ -441,9 +441,7 @@ body {
 
 /* Decorative-only specular pass; never displaces the label glyphs, and never
  * touches .rbc-liquid-pill::before (that one owns the gooey filter). */
-.rbc-btn:active::before {
-  filter: url(#rbc-glass-specular);
-}
+/* #rbc-glass-specular removed in V11 native compositor */
 
 .rbc-liquid-pill {
   position: relative;

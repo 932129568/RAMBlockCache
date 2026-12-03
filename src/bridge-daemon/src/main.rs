@@ -68,16 +68,78 @@ enum IoctlError {
     Failed(u32, String),
 }
 
+#[cfg(windows)]
+mod win32 {
+    use core::ffi::c_void;
+
+    pub type HANDLE = *mut c_void;
+    pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+    pub const GENERIC_READ: u32 = 0x80000000;
+    pub const GENERIC_WRITE: u32 = 0x40000000;
+    pub const FILE_SHARE_READ: u32 = 0x00000001;
+    pub const FILE_SHARE_WRITE: u32 = 0x00000002;
+    pub const OPEN_EXISTING: u32 = 3;
+    pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
+    pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+    pub const ERROR_PATH_NOT_FOUND: u32 = 3;
+    pub const ERROR_ACCESS_DENIED: u32 = 5;
+    pub const QUNS_BUSY: i32 = 2;
+    pub const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
+
+    #[repr(C)]
+    pub struct MEMORYSTATUSEX {
+        pub dw_length: u32,
+        pub dw_memory_load: u32,
+        pub ull_total_phys: u64,
+        pub ull_avail_phys: u64,
+        pub ull_total_page_file: u64,
+        pub ull_avail_page_file: u64,
+        pub ull_total_virtual: u64,
+        pub ull_avail_virtual: u64,
+        pub ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> i32;
+        pub fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *const c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: HANDLE,
+        ) -> HANDLE;
+        pub fn DeviceIoControl(
+            hDevice: HANDLE,
+            dwIoControlCode: u32,
+            lpInBuffer: *const c_void,
+            nInBufferSize: u32,
+            lpOutBuffer: *mut c_void,
+            nOutBufferSize: u32,
+            lpBytesReturned: *mut u32,
+            lpOverlapped: *mut c_void,
+        ) -> i32;
+        pub fn CloseHandle(hObject: HANDLE) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        pub fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
+    }
+}
+
 fn query_memory_mb() -> (u64, u64) {
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut mem: MEMORYSTATUSEX = std::mem::zeroed();
-        mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        if GlobalMemoryStatusEx(&mut mem) != 0 {
+        let mut mem: win32::MEMORYSTATUSEX = std::mem::zeroed();
+        mem.dw_length = std::mem::size_of::<win32::MEMORYSTATUSEX>() as u32;
+        if win32::GlobalMemoryStatusEx(&mut mem) != 0 {
             return (
-                mem.ullAvailPhys / (1024 * 1024),
-                mem.ullTotalPhys / (1024 * 1024),
+                mem.ull_avail_phys / (1024 * 1024),
+                mem.ull_total_phys / (1024 * 1024),
             );
         }
     }
@@ -87,46 +149,33 @@ fn query_memory_mb() -> (u64, u64) {
 fn is_fullscreen_game_active() -> bool {
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::UI::Shell::{
-            SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
-        };
-        let mut state = 0;
-        if SHQueryUserNotificationState(&mut state) == 0 {
-            return state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY;
+        let mut state: i32 = 0;
+        if win32::SHQueryUserNotificationState(&mut state) == 0 {
+            return state == win32::QUNS_RUNNING_D3D_FULL_SCREEN || state == win32::QUNS_BUSY;
         }
     }
     false
 }
 
-fn send_rb_ioctl(method: u32, payload_init: &[u8]) -> Result<(i32, Vec<u8>), IoctlError> {
+fn open_rb_device() -> Result<win32::HANDLE, IoctlError> {
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::Foundation::{
-            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
-            ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE,
-        };
-        use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ,
-            GENERIC_WRITE, OPEN_EXISTING,
-        };
-        use windows_sys::Win32::System::IO::DeviceIoControl;
-
         let device_path: Vec<u16> = "\\\\.\\RAMBlockCache\0".encode_utf16().collect();
-        let handle = CreateFileW(
+        let handle = win32::CreateFileW(
             device_path.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            win32::GENERIC_READ | win32::GENERIC_WRITE,
+            win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE,
             std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            win32::OPEN_EXISTING,
+            win32::FILE_ATTRIBUTE_NORMAL,
             std::ptr::null_mut(),
         );
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            let err = GetLastError();
-            if err == ERROR_ACCESS_DENIED {
+        if handle == win32::INVALID_HANDLE_VALUE || handle.is_null() {
+            let err = win32::GetLastError();
+            if err == win32::ERROR_ACCESS_DENIED {
                 return Err(IoctlError::AccessDenied(err));
             }
-            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            if err == win32::ERROR_FILE_NOT_FOUND || err == win32::ERROR_PATH_NOT_FOUND {
                 return Err(IoctlError::DriverAbsent(err));
             }
             return Err(IoctlError::Failed(
@@ -134,7 +183,23 @@ fn send_rb_ioctl(method: u32, payload_init: &[u8]) -> Result<(i32, Vec<u8>), Ioc
                 format!("CreateFileW(\\\\.\\RAMBlockCache) failed with Win32={}", err),
             ));
         }
+        Ok(handle)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(IoctlError::DriverAbsent(2))
+    }
+}
 
+#[cfg(not(windows))]
+mod win32 {
+    pub type HANDLE = *mut core::ffi::c_void;
+}
+
+fn send_rb_ioctl(method: u32, payload_init: &[u8]) -> Result<(i32, Vec<u8>), IoctlError> {
+    #[cfg(windows)]
+    unsafe {
+        let handle = open_rb_device()?;
         let mut buf = vec![0u8; RB_MSG_SIZE];
         buf[0..4].copy_from_slice(&method.to_le_bytes());
         buf[4..8].copy_from_slice(&(RB_MSG_SIZE as u32).to_le_bytes());
@@ -145,7 +210,7 @@ fn send_rb_ioctl(method: u32, payload_init: &[u8]) -> Result<(i32, Vec<u8>), Ioc
         }
 
         let mut returned: u32 = 0;
-        let ok = DeviceIoControl(
+        let ok = win32::DeviceIoControl(
             handle,
             IOCTL_RB_REQUEST,
             buf.as_ptr() as *const _,
@@ -155,8 +220,8 @@ fn send_rb_ioctl(method: u32, payload_init: &[u8]) -> Result<(i32, Vec<u8>), Ioc
             &mut returned,
             std::ptr::null_mut(),
         );
-        let err = if ok == 0 { GetLastError() } else { 0 };
-        CloseHandle(handle);
+        let err = if ok == 0 { win32::GetLastError() } else { 0 };
+        win32::CloseHandle(handle);
 
         if ok == 0 {
             return Err(IoctlError::Failed(
@@ -175,42 +240,12 @@ fn send_rb_ioctl(method: u32, payload_init: &[u8]) -> Result<(i32, Vec<u8>), Ioc
     }
 }
 
-
 fn send_raw_ioctl(ioctl_code: u32, in_out: &mut [u8]) -> Result<u32, IoctlError> {
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::Foundation::{
-            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
-            ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE,
-        };
-        use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ,
-            GENERIC_WRITE, OPEN_EXISTING,
-        };
-        use windows_sys::Win32::System::IO::DeviceIoControl;
-
-        let device_path: Vec<u16> = "\\\\.\\RAMBlockCache\0".encode_utf16().collect();
-        let handle = CreateFileW(
-            device_path.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            std::ptr::null_mut(),
-        );
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            let err = GetLastError();
-            if err == ERROR_ACCESS_DENIED {
-                return Err(IoctlError::AccessDenied(err));
-            }
-            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-                return Err(IoctlError::DriverAbsent(err));
-            }
-            return Err(IoctlError::Failed(err, format!("CreateFileW failed Win32={}", err)));
-        }
+        let handle = open_rb_device()?;
         let mut returned: u32 = 0;
-        let ok = DeviceIoControl(
+        let ok = win32::DeviceIoControl(
             handle,
             ioctl_code,
             in_out.as_ptr() as *const _,
@@ -220,10 +255,13 @@ fn send_raw_ioctl(ioctl_code: u32, in_out: &mut [u8]) -> Result<u32, IoctlError>
             &mut returned,
             std::ptr::null_mut(),
         );
-        let err = if ok == 0 { GetLastError() } else { 0 };
-        CloseHandle(handle);
+        let err = if ok == 0 { win32::GetLastError() } else { 0 };
+        win32::CloseHandle(handle);
         if ok == 0 {
-            return Err(IoctlError::Failed(err, format!("DeviceIoControl(0x{:x}) failed Win32={}", ioctl_code, err)));
+            return Err(IoctlError::Failed(
+                err,
+                format!("DeviceIoControl(0x{:x}) failed Win32={}", ioctl_code, err),
+            ));
         }
         Ok(returned)
     }
@@ -729,15 +767,20 @@ fn sanitize_rel_path(url_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-fn send_response(mut stream: TcpStream, status: &str, content_type: &str, body: &[u8]) {
+fn send_response_cached(mut stream: TcpStream, status: &str, content_type: &str, cache_control: &str, body: &[u8]) {
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nCache-Control: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         status,
         content_type,
+        cache_control,
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(body);
+}
+
+fn send_response(stream: TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    send_response_cached(stream, status, content_type, "no-cache", body);
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
@@ -1014,8 +1057,14 @@ fn handle_client(
 
     if path_only == "/rb/rbfeat" {
         if method == "GET" {
+            let exe_status = if find_rbfeatctl_exe().is_some() { "found" } else { "missing" };
             let (code, out) = run_rbfeatctl(&["status"]);
-            let body = format!(r#"{{"code":{},"out":"{}","l2":"{}"}}"#, code, json_escape(&out), json_escape(&out));
+            let (_, l2_out) = run_rbfeatctl(&["l2", "status"]);
+            let (_, excl_out) = run_rbfeatctl(&["excl", "list"]);
+            let body = format!(
+                r#"{{"code":{},"exe":"{}","out":"{}","l2":"{}","excl":"{}"}}"#,
+                code, exe_status, json_escape(&out), json_escape(&l2_out), json_escape(&excl_out)
+            );
             send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
             return;
         }
@@ -1026,7 +1075,7 @@ fn handle_client(
                 send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"code":-1,"out":"invalid feature name"}"#);
                 return;
             }
-            let on = req_body.contains(""on":true") || extract_json_u64(&req_body, "on") == Some(1);
+            let on = req_body.contains(r#""on":true"#) || extract_json_u64(&req_body, "on") == Some(1);
             let action = if on { "on" } else { "off" };
             let (code, out) = run_rbfeatctl(&[action, name]);
             let body = format!(r#"{{"code":{},"out":"{}"}}"#, code, json_escape(&out));
@@ -1038,7 +1087,9 @@ fn handle_client(
     if method == "POST" && path_only == "/rb/l2" {
         let letter = extract_json_str(&req_body, "letter").unwrap_or("");
         let gb = extract_json_u64(&req_body, "gb").unwrap_or(0);
-        let enable = req_body.contains(""enable":true") || extract_json_u64(&req_body, "enable") == Some(1);
+        let enable = req_body.contains(r#""enable":true"#)
+            || req_body.contains(r#""op":"enable""#)
+            || extract_json_u64(&req_body, "enable") == Some(1);
         let (code, out) = if enable && !letter.is_empty() && gb > 0 {
             let gb_s = gb.to_string();
             run_rbfeatctl(&["l2", "on", letter, &gb_s])
@@ -1065,88 +1116,22 @@ fn handle_client(
     }
 
 
-    let cfg = cfg_lock.lock().map(|g| g.clone()).unwrap_or_default();
-    let (avail_mb, total_mb) = query_memory_mb();
-    let policy = PolicyState {
-        game_mode_active: is_fullscreen_game_active(),
-        available_ram_mb: avail_mb,
-        total_ram_mb: total_mb,
-        yield_threshold_mb: cfg.yield_threshold_mb,
-        driver_connected: probe_kernel_driver(),
-    };
-    let should_yield = (policy.available_ram_mb > 0
-        && policy.available_ram_mb < policy.yield_threshold_mb)
-        || (cfg.game_mode_auto_yield && policy.game_mode_active);
-
-    if method == "GET" && (path_only == "/api/health" || path_only == "/rb/health") {
-        let uptime_ms = start_time.elapsed().as_millis();
-        let body = format!(
-            r#"{{"ok":true,"version":"11.0.0","runtime":"native-rust-v11","nodeRequired":false,"uptimeMs":{},"driverConnected":{},"gameMode":{},"availRamMb":{},"totalRamMb":{}}}"#,
-            uptime_ms,
-            policy.driver_connected,
-            policy.game_mode_active,
-            policy.available_ram_mb,
-            policy.total_ram_mb
-        );
-        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
-        return;
-    }
-
-    if method == "GET" && path_only == "/api/policy" {
-        let body = format!(
-            r#"{{"gameModeActive":{},"availableRamMb":{},"totalRamMb":{},"yieldThresholdMb":{},"memoryYieldTriggered":{}}}"#,
-            policy.game_mode_active,
-            policy.available_ram_mb,
-            policy.total_ram_mb,
-            policy.yield_threshold_mb,
-            should_yield
-        );
-        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
-        return;
-    }
-
-    if method == "GET" && (path_only == "/api/status" || path_only == "/api/stats") {
-        let mode_str = if policy.driver_connected {
-            "kernel-active"
-        } else {
-            "user-mode-standby"
-        };
-        let stats_json = match send_rb_ioctl(RB_MSG_GET_STATS, &[]) {
-            Ok((0, raw)) => decode_stats_json(&raw[RB_MSG_HEADER_SIZE..]),
-            _ => "null".to_string(),
-        };
-        let body = format!(
-            r#"{{"ok":true,"version":"11.0.0","mode":"{}","driverConnected":{},"gameModeActive":{},"memoryYieldTriggered":{},"availableRamMb":{},"totalRamMb":{},"glassQualityTier":"{}","translucency":{:.2},"driverStats":{}}}"#,
-            mode_str,
-            policy.driver_connected,
-            policy.game_mode_active,
-            should_yield,
-            policy.available_ram_mb,
-            policy.total_ram_mb,
-            cfg.glass_quality_tier,
-            cfg.translucency,
-            stats_json
-        );
-        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
-        return;
-    }
-
-    if method == "GET" && path_only == "/api/volumes" {
-        match send_rb_ioctl(RB_MSG_GET_VOLUMES, &[]) {
-            Ok((0, raw)) => {
-                let vols = decode_volumes_json(&raw[RB_MSG_HEADER_SIZE..]);
-                let body = format!(r#"{{"ok":true,"driverConnected":true,"data":{}}}"#, vols);
-                send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
-            }
-            _ => {
-                let body = format!(
-                    r#"{{"ok":false,"driverConnected":{},"data":null}}"#,
-                    policy.driver_connected
-                );
-                send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+    // Fast-path: serve static UI assets without probing kernel driver or memory status
+    if method == "GET" && !path_only.starts_with("/api/") && !path_only.starts_with("/rb/") {
+        if let Some(rel_path) = sanitize_rel_path(path_only) {
+            let full_path = web_root.join(&rel_path);
+            if full_path.is_file() {
+                if let Ok(bytes) = fs::read(&full_path) {
+                    let cc = if path_only.starts_with("/assets/") {
+                        "public, max-age=31536000, immutable"
+                    } else {
+                        "no-cache"
+                    };
+                    send_response_cached(stream, "200 OK", content_type_for(&full_path), cc, &bytes);
+                    return;
+                }
             }
         }
-        return;
     }
 
     if path_only == "/api/config" {
@@ -1174,29 +1159,97 @@ fn handle_client(
         return;
     }
 
-    if method == "GET" {
-        if let Some(rel_path) = sanitize_rel_path(path_only) {
-            let full_path = web_root.join(&rel_path);
-            if full_path.is_file() {
-                if let Ok(bytes) = fs::read(&full_path) {
-                    send_response(stream, "200 OK", content_type_for(&full_path), &bytes);
-                    return;
-                }
+    let cfg = cfg_lock.lock().map(|g| g.clone()).unwrap_or_default();
+    let (avail_mb, total_mb) = query_memory_mb();
+    let game_mode_active = is_fullscreen_game_active();
+    let should_yield = (avail_mb > 0 && avail_mb < cfg.yield_threshold_mb)
+        || (cfg.game_mode_auto_yield && game_mode_active);
+
+    if method == "GET" && (path_only == "/api/health" || path_only == "/rb/health") {
+        let driver_connected = probe_kernel_driver();
+        let uptime_ms = start_time.elapsed().as_millis();
+        let body = format!(
+            r#"{{"ok":true,"version":"11.0.0","runtime":"native-rust-v11","nodeRequired":false,"uptimeMs":{},"driverConnected":{},"gameMode":{},"availRamMb":{},"totalRamMb":{}}}"#,
+            uptime_ms,
+            driver_connected,
+            game_mode_active,
+            avail_mb,
+            total_mb
+        );
+        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+        return;
+    }
+
+    if method == "GET" && path_only == "/api/policy" {
+        let body = format!(
+            r#"{{"gameModeActive":{},"availableRamMb":{},"totalRamMb":{},"yieldThresholdMb":{},"memoryYieldTriggered":{}}}"#,
+            game_mode_active,
+            avail_mb,
+            total_mb,
+            cfg.yield_threshold_mb,
+            should_yield
+        );
+        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+        return;
+    }
+
+    if method == "GET" && (path_only == "/api/status" || path_only == "/api/stats") {
+        let (driver_connected, stats_json) = match send_rb_ioctl(RB_MSG_GET_STATS, &[]) {
+            Ok((0, raw)) => (true, decode_stats_json(&raw[RB_MSG_HEADER_SIZE..])),
+            Ok(_) => (true, "null".to_string()),
+            Err(_) => (false, "null".to_string()),
+        };
+        let mode_str = if driver_connected {
+            "kernel-active"
+        } else {
+            "user-mode-standby"
+        };
+        let body = format!(
+            r#"{{"ok":true,"version":"11.0.0","mode":"{}","driverConnected":{},"gameModeActive":{},"memoryYieldTriggered":{},"availableRamMb":{},"totalRamMb":{},"glassQualityTier":"{}","translucency":{:.2},"driverStats":{}}}"#,
+            mode_str,
+            driver_connected,
+            game_mode_active,
+            should_yield,
+            avail_mb,
+            total_mb,
+            cfg.glass_quality_tier,
+            cfg.translucency,
+            stats_json
+        );
+        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+        return;
+    }
+
+    if method == "GET" && path_only == "/api/volumes" {
+        match send_rb_ioctl(RB_MSG_GET_VOLUMES, &[]) {
+            Ok((0, raw)) => {
+                let vols = decode_volumes_json(&raw[RB_MSG_HEADER_SIZE..]);
+                let body = format!(r#"{{"ok":true,"driverConnected":true,"data":{}}}"#, vols);
+                send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
             }
-            if path_only == "/" || path_only == "/index.html" {
-                let fallback_html = format!(
-                    r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>RAMBlockCache V11.0</title><style>html,body{{margin:0;padding:24px;background:transparent;font-family:"Segoe UI Variable","Microsoft YaHei UI",sans-serif;color:#17233c}}.card{{padding:20px 24px;border-radius:18px;border:1px solid rgba(255,255,255,.45);max-width:680px;margin:24px auto}}h1{{margin:0 0 8px;font-size:20px}}p{{margin:6px 0;font-size:13px;opacity:.88}}</style></head><body><div class="card" data-rbc-glass="regular" data-rbc-glass-id="shell-boot"><h1>RAMBlockCache V11.0 Native Host</h1><p>Native Rust Daemon (127.0.0.1:5199) 已就绪 | 可用物理内存: {} MB / {} MB | 驱动连接: {}</p><p>将编译后的 React 前端放入安装目录 <code>web\</code> 即可自动加载完整控制面板。</p></div></body></html>"#,
-                    policy.available_ram_mb, policy.total_ram_mb, policy.driver_connected
-                );
-                send_response(
-                    stream,
-                    "200 OK",
-                    "text/html; charset=utf-8",
-                    fallback_html.as_bytes(),
-                );
-                return;
+            Ok(_) => {
+                send_response(stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":false,"driverConnected":true,"data":null}"#);
+            }
+            Err(_) => {
+                send_response(stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":false,"driverConnected":false,"data":null}"#);
             }
         }
+        return;
+    }
+
+    if method == "GET" && (path_only == "/" || path_only == "/index.html") {
+        let driver_connected = probe_kernel_driver();
+        let fallback_html = format!(
+            r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>RAMBlockCache V11.0</title><style>html,body{{margin:0;padding:24px;background:transparent;font-family:"Segoe UI Variable","Microsoft YaHei UI",sans-serif;color:#17233c}}.card{{padding:20px 24px;border-radius:18px;border:1px solid rgba(255,255,255,.45);max-width:680px;margin:24px auto}}h1{{margin:0 0 8px;font-size:20px}}p{{margin:6px 0;font-size:13px;opacity:.88}}</style></head><body><div class="card" data-rbc-glass="regular" data-rbc-glass-id="shell-boot"><h1>RAMBlockCache V11.0 Native Host</h1><p>Native Rust Daemon (127.0.0.1:5199) 已就绪 | 可用物理内存: {} MB / {} MB | 驱动连接: {}</p><p>将编译后的 React 前端放入安装目录 <code>web\</code> 即可自动加载完整控制面板。</p></div></body></html>"#,
+            avail_mb, total_mb, driver_connected
+        );
+        send_response(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            fallback_html.as_bytes(),
+        );
+        return;
     }
 
     send_response(
@@ -1244,22 +1297,16 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(e) = listener.set_nonblocking(true) {
-        eprintln!("[rbc-bridge-daemon] FATAL: set_nonblocking failed: {}", e);
-        std::process::exit(1);
-    }
-
     while running.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
+                let _ = stream.set_nodelay(true);
                 let st = start_time;
                 let wr = Arc::clone(&web_root);
                 let cl = Arc::clone(&cfg_lock);
                 std::thread::spawn(move || handle_client(stream, st, &wr, &cl));
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }

@@ -6,7 +6,7 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 309**
+> **下一个可用编号 = 310**
 
 ---
 
@@ -168,6 +168,43 @@ v1–v4 三轮把它记作「缺件」，是判断错误（已在 12-04 提交�
 - (b) 保 V10 链可重建 → 回填 `bridge/server` 源码（与 V11 架构冲突）
 
 **门禁现状：18 个门禁中 17 绿、1 红（Gate11）**。
+
+---
+
+## §0.8 V11 宿主启动即崩 —— 根因已定位（2026-12-04 02:1x，报告 `309`）
+
+**用户令**「不要 v10，只要 v11，启动不了，把问题写完一起推送上去」。
+
+**现象**：双击 `src\host-native\build\RAMBlockCacheHost.exe` 启动即闪退，无窗口。
+事件日志 `Application Error Id=1000`：`0xc0000005`，模块 = 自身，偏移 **`0x4813`**。
+
+**根因（确定性，非推测）**：`DCompCompositor::Resize()` 缺空指针守卫。
+`CreateWindowExW`（`main.cpp:266`）同步派发 `WM_SIZE` → `MainWndProc:179` 调
+`compositor.Resize(1280,820)`，而 `compositor.Initialize()` 在 `main.cpp:291` **之后**才跑。
+`AppState state{}` 零初始化 ⇒ `context_ == nullptr`。
+
+反汇编 `0x140004813`：
+```asm
+mov rcx,qword ptr [rcx+28h]   ; context_（成员布局 +0x28，已逐项核对）
+mov rax,qword ptr [rcx]       ; ← 崩溃：NULL
+call qword ptr [rax+108h]     ; vtable 第 33 项 = ID3D11DeviceContext::OMSetRenderTargets
+```
+三实参 `(0, nullptr, nullptr)` 与 `OMSetRenderTargets(0,nullptr,nullptr)` 完全一致。
+
+**与 V10 的差异**（为什么 V10 能跑）：
+```cpp
+// V10 glass_window.cpp:421   if (... || !swapChain_ || shuttingDown_) return;   ← 有守卫
+// V11 dcomp_compositor.cpp:95 if (width==0||height==0||(宽高相等)) return;       ← 丢了
+```
+
+**修复**（一行，报告 §7）：`dcomp_compositor.cpp:95` 守卫补 `!context_ || !swapChain_ ||`。
+
+**影响面**：仅此一处。`WebViewHost::Resize`（`:371`）与 V10 `LiquidGlassWindow::Resize` 均有守卫。
+
+**未做**：未改源码（用户只要求写问题）；未编译验证补丁。
+验收判据应为「出现窗口 + 事件日志无 Id=1000」，不是编译通过。
+
+**`deliverables/RB-v11-open-console.cmd`**（提权启动 daemon + 开控制台）已就绪，**待 309 补丁修好后才有意义**。
 
 ---
 

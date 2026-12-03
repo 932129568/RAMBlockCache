@@ -128,6 +128,10 @@ _legacy_quarantine_v10_*/
 #   HANDOVER-CURRENT.md（唯一状态源）/ FROZEN-BASELINE.md（判据与冻结指纹）/
 #   308（编号契约里 max=308 的锚点，Gate22 靠它算 next=309）。
 deliverables/*
+# [2026-12-04] 例外：V11 宿主启动崩溃根因报告与配套启动器需入库（用户明确要求
+# 随代码一起推送）。其余 deliverables 仍遵守「GitHub 只作源码镜像」政策。
+!deliverables/309-*.md
+!deliverables/RB-v11-open-console.cmd
 !deliverables/HANDOVER-CURRENT.md
 !deliverables/FROZEN-BASELINE.md
 !deliverables/308-v11-integration-issues-2026-11-30.md

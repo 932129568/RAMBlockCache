@@ -963,10 +963,22 @@ def main():
 
     if V11_NATIVE_MODE:
         rd_src = read(RUST_DAEMON)
-        if 'const RB_MSG_SIZE: usize = 8224;' not in rd_src:
-            fails.append('bridge-daemon/src/main.rs: RB_MSG_SIZE != 8224')
-        if 'IOCTL_RB_REQUEST' not in rd_src:
-            fails.append('bridge-daemon/src/main.rs: IOCTL_RB_REQUEST missing')
+        # [V11 2026-12-04] 代偿校验：C# 副本（Models.cs / DriverService.cs）随 WPF
+        # 架构移除，V11 由 Rust daemon 承担控制面，故改校其 ABI 数值锚点。
+        # 原实现只验 2 个字符串存在性，覆盖面过窄（"空集不得判 PASS" 风险）；
+        # 这里钉死 4 个与 C 侧一一对应的数值，任一漂移即 FAIL。
+        for _pat, _why in (
+            ('const RB_MSG_SIZE: usize = 8224;',
+             'RB_MSG_SIZE must be 8224 (== sizeof(RB_MSG))'),
+            ('const RB_MSG_HEADER_SIZE: usize = 16;',
+             'RB_MSG_HEADER_SIZE must be 16 (== DataOffset)'),
+            ('const IOCTL_RB_REQUEST: u32 = (0x00000022u32 << 16) | (0x800u32 << 2);',
+             'IOCTL_RB_REQUEST must be (0x22<<16)|(0x800<<2) == 0x222000'),
+            ('const RB_BOOTCFG_SIZE: usize = 80;',
+             'RB_BOOTCFG_SIZE must be 80'),
+        ):
+            if _pat not in rd_src:
+                fails.append('bridge-daemon/src/main.rs: ' + _why)
     else:
         if not MODELS_CS.exists():
             fails.append(f"缺 C# 副本: {MODELS_CS.relative_to(SRC)}（不得按空池放行）")
@@ -974,7 +986,10 @@ def main():
             fails.append(f"缺 C# 副本: {DRVSVC_CS.relative_to(SRC)}（不得按空池放行）")
     cs_models = parse_cs_structs(MODELS_CS) if MODELS_CS.exists() else {}
     cs_drvs = parse_cs_structs(DRVSVC_CS) if DRVSVC_CS.exists() else {}
-    print(f"   Models.cs: {len(cs_models)} structs; DriverService.cs: {len(cs_drvs)}")
+    if V11_NATIVE_MODE:
+        print("   C# 副本: N/A（V11 native mode —— Models.cs / DriverService.cs 已随 WPF 移除）")
+    else:
+        print(f"   Models.cs: {len(cs_models)} structs; DriverService.cs: {len(cs_drvs)}")
 
     n_cmp = 0
     for cname, (m_name, d_name) in ([] if V11_NATIVE_MODE else mirror.items()):
@@ -999,12 +1014,18 @@ def main():
                 cmp_struct(cname, c_lay, cname, cs_lay_obj, want, src)
             except KeyError as e:
                 fails.append(f"{src} {want} 布局计算失败: {e}")
-    print(f"   字段级比对完成: {n_cmp} 组镜像核对")
+    if V11_NATIVE_MODE:
+        print("   字段级比对: N/A（V11 native mode；代偿 = Rust daemon 4 项 ABI 数值锚点）")
+    else:
+        print(f"   字段级比对完成: {n_cmp} 组镜像核对")
 
     # ── B2. 第二家族 ABI 副本（[185 A1] 184 §1.2 #2-#10）───────────────
     n2, pools2 = check_abi_copies(cs_drvs)
     check_numeric_copies(pools2)
-    print(f"   第二家族: {n2} 组 C↔C# 镜像 + BOOTCFG/LOGQ 数值副本核对")
+    if V11_NATIVE_MODE:
+        print(f"   第二家族: C 头 {len(pools2)} 个文件已校验（floor 门有效）；C↔C# 镜像 N/A")
+    else:
+        print(f"   第二家族: {n2} 组 C↔C# 镜像 + BOOTCFG/LOGQ 数值副本核对")
 
     # 信封字段（Type/Size/Status/Reserved/DataOffset）在 C# 侧以常量/RbMsg 表达
     for label, path in (("Models.cs", MODELS_CS),):

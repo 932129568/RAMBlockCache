@@ -167,10 +167,21 @@ def main():
 
     # F. no stale names in active user-facing code/scripts
     stale = []
+    n_absent = 0
     targets = active_files()
+    # [V11 2026-12-04] 区分两种"文件不存在"，它们的含义完全不同：
+    #   · V11 架构替换：WPF controller 已换成 src/host-native（C++），
+    #     controller 下的三个 ViewModels/Services 目标按设计不再存在；
+    #   · 源码镜像缺件：GitHub 瘦身后镜像不含该文件。
+    # 原实现一律打 "source-only mirror" 且不计入统计，导致
+    # 打印 4 条 WARN 却报 "0 fail, 0 warn" —— 统计口径自相矛盾。
+    v11_native = ((ROOT / "src" / "host-native").is_dir()
+                  and not (ROOT / "src" / "ui" / "controller" / "RAMBlockCache.Controller").is_dir())
     for p in targets:
         if not p.is_file():
-            print("[WARN] active rename target absent (source-only mirror): " + str(p.relative_to(ROOT)))
+            n_absent += 1
+            why = "V11 native mode" if v11_native else "source-only mirror"
+            print(f"[SKIP] active rename target absent ({why}): " + str(p.relative_to(ROOT)))
             continue
         try:
             t = p.read_text(encoding="utf-8", errors="replace")
@@ -185,13 +196,14 @@ def main():
 
     print("check_l2_contract: hashed-slot L2 container")
     print("  rbL2.c: %d bytes, %d comment-stripped lines" % (len(raw), code.count("\n")))
-    print("  active rename targets scanned: %d" % len(targets))
+    print("  active rename targets scanned: %d (absent/skipped: %d)" % (len(targets), n_absent))
     if fails:
         for f in fails:
             print("[FAIL] " + f)
-        print("result: FAIL (%d)" % len(fails))
+        print("result: FAIL (%d fail, %d skipped)" % (len(fails), n_absent))
         return 1
-    print("result: PASS (0 fail, 0 warn)")
+    # WARN/SKIP 数量如实计入统计：原实现固定打印 "0 warn"，与上面的 [WARN] 行矛盾。
+    print("result: PASS (0 fail, %d skipped)" % n_absent)
     return 0
 
 

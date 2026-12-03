@@ -19,13 +19,28 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2] / "src" / "ui" / "controller" / "RAMBlockCache.Controller"
 
+# [V11 2026-12-04] V11.0 把 WPF 控制台换成原生宿主（src/host-native，C++/D3D11），
+# 该目录下不再有 XAML。本门禁只对 WPF XAML 有意义，故此处需要一条
+# "架构替换" 的判据，而不是把目录缺失一律判 FAIL：
+#   · host-native 存在  -> 缺失是架构替换（SKIP，显式声明不适用，NOT A PASS）
+#   · host-native 也缺  -> 是源码缺件 / 路径漂移（仍 FAIL，不得静默放过）
+V11_HOST_NATIVE = ROOT.parents[2] / "host-native"
+
 REF_RE = re.compile(r"\{StaticResource\s+([A-Za-z0-9_.:]+)\}")
 DEF_RE = re.compile(r'x:Key="([A-Za-z0-9_.:]+)"')
 
 
 def main() -> int:
     if not ROOT.is_dir():
+        if V11_HOST_NATIVE.is_dir():
+            print(f"SKIP: WPF controller absent: {ROOT}")
+            print(f"      V11 native host present: {V11_HOST_NATIVE}")
+            print("      本门禁校验 WPF XAML 的 StaticResource 引用；V11 由 C++/D3D11 渲染，无 XAML。")
+            print("      NOT A PASS —— 该门禁在当前架构下不适用（不是「验过了」）。")
+            return 0
         print(f"FAIL: controller dir not found: {ROOT}")
+        print(f"      且无 V11 替代实现（{V11_HOST_NATIVE} 也不存在）")
+        print("      => 这是源码缺件 / 路径漂移，不是架构替换。")
         return 1
     xamls = [p for p in ROOT.rglob("*.xaml")
              if "obj" not in p.parts and "bin" not in p.parts]

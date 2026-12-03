@@ -12,7 +12,19 @@
 
 ## §0 一句话状态
 
-**⚠ 2026-11-30 21:42 起仓库已执行 V11.0 完整覆盖（详见 §0.5）：38/38 文件落地、SHA256 全验、4 项 V10 遗留已隔离；当前 web 侧 14 个 TS 错误 + 3 处构建链断裂（sln / tsconfig.bridge / package.json bridge 脚本）属**预期接线缺口，未修**，未提交。**
+**2026-12-04 01:46（最新）= V11 覆盖已到 v5，链路全部打通并已部署。**
+`build\build.ps1 -Target all` → **BUILD OK / exit 0 / 347.7s**，9 个目标全过；
+驱动已签名 **`ba6606d4…` / 205,024 B / Valid** 并落到 `System32`（同尺寸同哈希），
+服务 `BOOT_START` / `Running`、`DeploySeq=63`、`FilterArmed=1`、
+`UpperFilters=volsnap,RAMBlockCache`、`Features\Flags=0`、`ExcludeDirs=D:\加速`。
+**11-30 记录的 14 个 TS 错误与 3 处构建链断裂已随 v1–v5 全部解决**
+（`web` tsc+vite 通过、`ui` 4 工程 0 警告 0 错误）。详见 §0.6。
+
+**残留（未修）**：3 个门禁与 V11 架构冲突 —— `check_xaml_resources.py` 硬失败（controller dir not found）、
+`check_proto_sync.py` 在 C# 侧缺失时打 `Models.cs: 0 structs` **仍判 PASS**（空集不得判 PASS）、
+`check_l2_contract.py` 仅 WARN 容忍。
+
+**（以下为 11-30 存档状态，已被上段取代，仅供追溯。）** ⚠ 2026-11-30 21:42 起仓库已执行 V11.0 完整覆盖（详见 §0.5）：38/38 文件落地、SHA256 全验、4 项 V10 遗留已隔离；当时 web 侧 14 个 TS 错误 + 3 处构建链断裂（sln / tsconfig.bridge / package.json bridge 脚本）属预期接线缺口，未修，未提交。
 
 **（V11 覆盖之前的状态）Setup 安装包已修掉两个用户点名缺陷并重新签名：`dist\RAMBlockCache-Setup.exe` = 279,057,752 B / sha256 `e5376f50b08f383eb5df60e4d135cf4bfaf2d0e7cb966be1358ec25fd3039764` / 签名 Valid；payload 四件全部 Valid。目标机（11-30 报「引擎退出码 1」那台）**尚未用新包验证**。`0x7F` 原始触发负载（删 901 MB + 同量级复制×2 轮）仍未跑——低 IO 版 11-28 已测出 `P4=100%` / `crash=False`，口径是「未复现」而非「已修复」。现场 `ResumeLetters=D` 残留待收尾。**
 
@@ -67,6 +79,95 @@ Node `bridge/server` → `src/bridge-daemon/`（Rust，监听 127.0.0.1:5199）�
 **回滚方式**：`git checkout -- .` —— 85 个 V10 源码可直接恢复（已核 `git ls-tree` 计数 = 85）；
 或 `git reset --hard 1254e57`。**不再需要移动隔离目录**（已删）。
 **未提交**（R1）。
+
+---
+
+## §0.6 V11 覆盖 v1→v5 + 编译/签名/部署打通（2026-12-01 → 12-04）
+
+> 本节补记 12-01 → 12-04 的工作。此前 HANDOVER 停留在 11-30，导致这段上下文只能从
+> `git log` 与 `.workbuddy/memory/2026-12-01.md` 还原。**现已回填，本文重新等于当前真相。**
+
+用户先后提供 v1 / v2 / v3 / v4 / v5 五个覆盖包，逐轮收敛到「可编译 + 可签名 + 可部署」。
+
+| 轮次 | 提交 | 关键内容 |
+|---|---|---|
+| v1 | `11ea0e7`（12-02 00:48） | 476 条目覆盖；**bootguard 接线**（`rbdriver.c` 组装 `RB_V11_BOOTGUARD_STATE` → `RbV11EvaluateBootGuard`）；**3 处 32 位溢出修复**（`1024*1024*1024` 在 int 域 UB → `<<30` / `<<20`，涉及 `cache.c` / `rbattach.c` / `rbio_budget.c`） |
+| v2 | `e881f54`（12-02 01:04） | 修包内 **3 处编译错误**：两个 V11 头 `#include <fltKernel.h>` 改为 `<ntddk.h>`（`ntifs.h` 与本驱动 `ntddk.h` 在 `PEPROCESS`/`PETHREAD` 重定义，C2371/C2375）、`rbio_budget.c:170` 残留 `(void)cur_b;`；删 5 个 V10 孤儿测试共 1,258 行 |
+| v3 | `a6a43a4`（12-02 01:14） | 安装器改**裸机可装**（管理员检查 / OS build ≥19045 / `SHA256SUMS` 逐文件比对 / Secure Boot 直接 throw / `bcdedit` 开 testsigning / 证书导入 Root+TrustedPublisher / SYSTEM 计划任务 / 探活 `5199/api/health`）；同轮记录 5 条安装器问题 |
+| v4 | `9738f06`（12-02 01:34） | `host-native-v11` 加 WinRT include + `runtimeobject.lib`；`build_setup.ps1` 在 ctl 缺失时**委派**给 `setup\Build-OfflineInstallerBundle.ps1`；发现 Rust 8 个错误（破损转义 + E0432 feature 门控） |
+| v5 | `d54302a`（12-04 01:46） | `bridge-daemon` 改**零依赖裸 FFI**，v4 的 8 个 Rust 错误从根消失；再修 3 处包内错误：`controls.tsx:7` TS6192 无用 import、`dcomp_compositor.cpp:71` `IDCompositionVisual::SetStretch` 不存在、`main.rs:163/183` `"\\.\RAMBlockCache"` 中 `\R` 非法转义 |
+
+### v5 验收（2026-12-04 01:46，实测）
+
+- **`-Target all` → BUILD TARGET 'all' OK / exit 0 / 347.7s**，9 个目标全过：
+  `driver` 202,752 B（未签基线）· `core` compiled=68 RUN_FAIL=0 · `ctl` 212,480 + 160,768 ·
+  `ui` 4 工程 0 警告 0 错误 · `web` tsc+vite · `native-host` 261,120 ·
+  `host-native-v11` 287,744 · `bridge-daemon` · `setup` 184,832
+- **签名 + 部署（01:35，一次 UAC）**：`dist\RAMBlockCache.sys` = **205,024 B /
+  `ba6606d40979562c430ca22d71a54147925529fc92f4bec5225caa104168c87f` / Authenticode Valid**，
+  签发者 `CN=RAMBoostFS Root`（`DF1A0ADA…`）
+- 三锚点同步：`deploy.ps1:42` / `verify_deploy_signature.ps1:27` / `dist .sha256` sidecar
+- `System32` 副本同尺寸同哈希 / Valid
+  —— **2026-12-04 01:57 独立复核：`dist` 与 `System32` 均为 `ba6606d4…` / 205,024 B**
+- 服务 `BOOT_START(0)` / `Running` · `FilterArmed=1` · `DeploySeq=63` · `BootFailCount=0`
+- `UpperFilters = volsnap,RAMBlockCache` · `Features\Flags = 0` · `ExcludeDirs=D:\加速`
+- `verify_deploy_signature.ps1` exit 0；`check_signature.ps1` PASS (0 fail, 0 warn)
+
+### 12-01 的两件事（GitHub 瘦身 + 源码包）
+
+- **两轮瘦身**：跟踪文件 1105 → 693 → **478**，树 33.51 → 9.67 → **5.24 MB**（文件 −57%、体积 −84%）
+  - 政策定调：**GitHub 只作源码镜像**（只留可编译文本 + 入口三件）
+  - 回滚点：`tag pre-cleanup-20261201` = `fe29cc5`（清理前完整树）；`e14e3e5` = 第一轮后
+  - 未 force-push，历史保留（旧 blob 仍在，仓库 size 回收会滞后）
+- **源码 zip**：`C:/Users/陈/Desktop/RAMBlockCache-V10.4.3-build19-src-full-20261201.zip`
+  10.90 MB / 936 条目 / 解压 29.42 MB / sha256 `8cda6a56…bade710`；CRC 与逐文件 SHA256 比对 0 差异
+
+### 重要更正（v5 轮，推翻 v1–v4 的判断）
+
+`src/ui/controller/RAMBlockCache.Controller/` 缺失是 **V11 架构设计，不是漏打包**。
+`build/RAMBlockCache.sln` 只含 `RAMBlockCache.Setup` + `rbbench`/`rbprobe`/`rbtempguard`；
+`build_setup.ps1:22/:58` 以该目录缺失作为**分流到 V11 原生路径的条件**。
+v1–v4 三轮把它记作「缺件」，是判断错误（已在 12-04 提交里更正）。
+
+### 残留门禁问题（v5 轮记录，**未修**）
+
+| 门禁 | 现象 | 性质 |
+|---|---|---|
+| `check_xaml_resources.py` | 硬失败：`controller dir not found` | 与 V11 架构冲突，需改判据或废弃 |
+| `check_proto_sync.py` | C# 侧缺失时打印 `Models.cs: 0 structs` 仍判 **PASS** | **「空集不得判 PASS」风险** —— 判据已失效却报绿 |
+| `check_l2_contract.py` | 以 WARN 容忍缺失 | 降级容忍，非通过 |
+
+---
+
+## §0.7 门禁修复（2026-12-04 02:0x）
+
+用户令「把残留那 3 条问题修掉，然后提交」。**修 4 条、留 1 条**（留的是真缺陷，需架构决策）。
+
+### 已修（4 条，全部带正反例或变异验证，不是"变绿就算"）
+
+| # | 脚本 | 原症状 | 修法 | 验证 |
+|---|---|---|---|---|
+| 1 | `check_xaml_resources.py` | `FAIL: controller dir not found`（硬失败） | 区分「架构替换」与「源码缺件」：`src/host-native` 存在 → **SKIP 并打印 NOT A PASS**；两者都缺 → 仍 FAIL | 正反例 **3/3**：A(都缺) rc=1 · B(有替代) rc=0 · C(真实布局) rc=0 |
+| 2 | `check_proto_sync.py` | V11 模式下标 C# 侧 `0 structs / 0 组镜像` 却判 **PASS** | ① V11 代偿校验从 2 项字符串存在性 **加强为 4 项 ABI 数值锚点**（`RB_MSG_SIZE=8224` / `RB_MSG_HEADER_SIZE=16` / `IOCTL_RB_REQUEST=0x222000` / `RB_BOOTCFG_SIZE=80`）；② 输出改显式 `N/A（V11 native mode）`，不再显示误导性的 "0 structs" | **变异测试**：`RB_MSG_SIZE` 8224→8225 被抓住（rc=1），恢复后 sha 逐字节一致 |
+| 3 | `check_l2_contract.py` | 打印 4 条 WARN 却报 `(0 fail, 0 warn)` | ① 新增 `n_absent` 计数并如实输出 `(0 fail, N skipped)`；② 缺失原因区分 `V11 native mode` 与 `source-only mirror` | 实跑：`(0 fail, 4 skipped)`，措辞正确 |
+| 4 | `check_layout.py` | 根白名单缺 V11 的 3 个文档 → FAIL | 白名单加入 `INTEGRATION_ANCHORS.md` / `ITERATION_10_CHANGELOG.md` / `SHA256SUMS.txt`（与 `AGENTS.md` 同样显式登记并注明理由） | `GATE15 PASS` |
+
+### 仍红 1 条（真实缺陷，**未掩盖**）
+
+**`check_installer_contract.py`（Gate11）**：`[FAIL] missing tracked source: src/ui/web/bridge/server/index.ts`
+
+取证结论：
+- `src/ui/web/bridge/` 现在只剩 `native/` + `bridge-env.d.ts`，**`server/` 已随 V11 隔离删除**
+- 但 payload 的 `webconsole.zip` **仍含** `bridge/server/index.ts` + `log-sink.ts`（3,933 条目 / 48.1 MB）
+  ⇒ **当前交付物 `e5376f50…` 仍然可用**
+- `build_setup.ps1:103/:165-176` 与 `start-webconsole.cmd` **仍指向 `bridge\server\index.ts`**
+  ⇒ **重新跑 `build_setup.ps1` 会打不出完整包**（源码树已无该文件）
+
+**性质**：交付链**可重建性**缺陷，不是当前产品缺陷。**需用户决策**：
+- (a) 承认 V11 替代 → Gate11 改判据 + 废弃/改造 `build_setup.ps1`
+- (b) 保 V10 链可重建 → 回填 `bridge/server` 源码（与 V11 架构冲突）
+
+**门禁现状：18 个门禁中 17 绿、1 红（Gate11）**。
 
 ---
 

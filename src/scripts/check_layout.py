@@ -42,6 +42,13 @@ ROOT_WHITELIST = {
     # 时不存在该文件，两边结论本该一致）。
     "AGENTS.md", ".gitattributes",
     "KNOWN_ISSUES.md", "README.md",
+    # [V11 2026-12-04] V11.0 覆盖包自带的集成文档，随覆盖落库于仓库根：
+    #   INTEGRATION_ANCHORS.md  —— 覆盖包的集成锚点与接线清单（V11 唯一来源）
+    #   ITERATION_10_CHANGELOG.md —— 该轮覆盖的去虚构审计记录
+    #   SHA256SUMS.txt        —— 包内 37 个文件的哈希清单（完整性校验依据）
+    # 三者都是接手的必读/可校验资产，和 AGENTS.md 同类，故显式登记而非放到
+    # deliverables/（那样 SHA256SUMS.txt 的相对路径就与包内条目对不上了）。
+    "INTEGRATION_ANCHORS.md", "ITERATION_10_CHANGELOG.md", "SHA256SUMS.txt",
     "archive", "build", "certs", "deliverables", "dist", "docs", "src",
     "setup", "tests", "tools",
 }

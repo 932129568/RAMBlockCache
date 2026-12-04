@@ -6,7 +6,7 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 310**
+> **下一个可用编号 = 311**
 
 ---
 
@@ -816,6 +816,54 @@ check_layout / build_manifest / ioctl_registry / proto_codegen / ts_proto_sync /
 
 - **未提交**（用户只说「改」，未说提交）
 - `start-webconsole.cmd` 仍留在 payload（属 V10 的 13 件之一，删它会让检查 1 红）
+
+---
+
+## §0.18 驱动签名部署已执行 —— 驱动 5 项全过，guard 任务缺失待判（2026-12-05 01:2x）
+
+用户令「做吧，驱动签名部署走一遍」→「选 1，先跑 RB-v11-sign-deploy.cmd 复查任务」→「把这些问题写出来推送上去，等待判断」。
+
+**完整报告 = `deliverables/310-driver-sign-deploy-result-and-guard-task-gap-2026-12-05.md`**
+
+### 已通过（5 项，逐项实测）
+
+| 项 | 值 |
+|---|---|
+| 磁盘哈希 | `dist` = `System32` = **`edd565b4c132b97a…`** / 206,560 B（签名前 204,288） |
+| 三锚点 | `deploy.ps1:42` / `verify_deploy_signature.ps1:27` / sidecar 全部 MATCH |
+| Authenticode | 两处均 **Valid**，signer `CN=RAMBoostFS Root`，exp 2126-10-10 |
+| 服务 | `Start=0` BOOT_START / `Group=System Bus Extender` / Running |
+| 武装+红线 | `FilterArmed=1` / `DeployAck=0` / `DeploySeq=64→65` / `Features\Flags=0` / `UpperFilters=volsnap,RAMBlockCache` |
+
+### 未闭环：guard 任务缺失（**唯一的阻塞项**）
+
+`RAMBoostBootGuard` / `RAMBoostLogonDisarm` 在 211 个任务里**查不到**（`Get-ScheduledTask` 工具正常，能列 NVIDIA/OneDrive）。
+
+但 `DeploySeq` 变 65 且未回滚 ⇒ 按 `deploy.ps1:605` 的 `AssertTaskOnDisk` 逻辑，回滚没发生说明**断言没抛** ⇒ **任务 XML 应在磁盘**。
+
+⇒ 两种可能均未证实：**A** 文件在但调度器不认（断言只验文件存在＝盲区）；**B** `Test-Path` 误判。
+
+非管理员读不了 `C:/Windows/System32/Tasks/`（ACCESS DENIED），`schtasks.exe` 被安全策略禁止，故未当场定案。
+
+### 已就绪但未执行
+
+`deliverables/RB-diag-guard.cmd`（**只读**，自提权，10 秒）：输出任务 XML 存在性 / 调度器可见性 / Schedule 服务 / guard 脚本 / 武装状态。不部署、不签名、不写注册表。
+
+### 若现在重启的代价
+
+`Seq≠Ack` ⇒ 宽限生效，首次启动大概率正常。但：
+- 无 `boot_guard` ⇒ 启动失败**不会**自动退回 `UpperFilters=volsnap-only`，只能 WinRE 跑 `offline_rollback.cmd`
+- 无 `logon_disarm` ⇒ 成功后**不会**清 `FilterArmed`，将持续为 1
+
+### 待判断（3 条，见报告 §6）
+
+**J-1** 是否先跑只读诊断区分 A/B；**J-2** 若为 A，修法（删 XML 重建 vs 其他）；**J-3** guard 缺失下是否重启。
+
+### 现状
+
+- **驱动文件已就位、已签名、已武装，但内存中是旧映像**（启动 22:09 / 文件 01:22）
+- **未重启**（R8）
+- 未改 `deploy.ps1`（发现断言盲区，改动需先判断）
 
 ---
 

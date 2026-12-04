@@ -19,6 +19,7 @@ constexpr UINT kTrayMsgId = WM_APP + 101;
 constexpr UINT kCmdToggleDemoMode = 4001;
 constexpr UINT kCmdRestartDaemon  = 4002;
 constexpr UINT kCmdExit           = 4003;
+constexpr UINT_PTR kDragTimerId   = 101;
 
 struct AppState {
     rbc::DCompCompositor compositor;
@@ -31,6 +32,9 @@ struct AppState {
     NOTIFYICONDATAW trayIcon{};
     LARGE_INTEGER qpcFreq{};
     LARGE_INTEGER lastQpc{};
+    LONG lastWinX = 0;
+    LONG lastWinY = 0;
+    bool inRender = false;
 };
 
 float ExtractJsonFloat(const std::wstring& obj, const wchar_t* key, float defVal) {
@@ -154,6 +158,71 @@ void ShowTrayContextMenu(HWND hwnd, bool captureExcluded) {
     DestroyMenu(menu);
 }
 
+
+void RenderOneFrame(AppState& state, HWND hwnd, bool forceMoveDirty) {
+    if (state.inRender || IsIconic(hwnd)) return;
+    state.inRender = true;
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    float dt = static_cast<float>(now.QuadPart - state.lastQpc.QuadPart) /
+               static_cast<float>(state.qpcFreq.QuadPart);
+    if (dt < 0.0f || dt > 0.1f) dt = 0.016f;
+    state.lastQpc = now;
+
+    const bool occluded = IsWindowFullyOccluded(hwnd);
+    RECT winRect{};
+    GetClientRect(hwnd, &winRect);
+    MapWindowPoints(hwnd, nullptr, reinterpret_cast<LPPOINT>(&winRect), 2);
+
+    const bool moved = (winRect.left != state.lastWinX || winRect.top != state.lastWinY);
+    state.lastWinX = winRect.left;
+    state.lastWinY = winRect.top;
+
+    HMONITOR activeMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (activeMon && GetMonitorInfoW(activeMon, &mi)) {
+        if (activeMon != state.currentMonitor) {
+            state.currentMonitor = activeMon;
+            state.colorInfo = rbc::QueryMonitorColorInfo(activeMon);
+            state.capture.Initialize(state.compositor.GetDevice(), activeMon, state.colorInfo.isHdrActive);
+        }
+    }
+    const float relOriginX = static_cast<float>(winRect.left - mi.rcMonitor.left);
+    const float relOriginY = static_cast<float>(winRect.top - mi.rcMonitor.top);
+
+    static bool s_wasExcluded = true;
+    static ID3D11ShaderResourceView* s_lastCleanSrv = nullptr;
+    ID3D11ShaderResourceView* desktopSrv = nullptr;
+    bool dirty = false;
+    const bool isExcluded = state.compositor.IsCaptureExcluded();
+    if (!occluded && isExcluded) {
+        state.capture.AcquireLatestFrame(winRect, &desktopSrv, dirty);
+        s_lastCleanSrv = desktopSrv;
+        s_wasExcluded = true;
+    } else if (!occluded) {
+        if (!s_lastCleanSrv) {
+            state.capture.AcquireLatestFrame(winRect, &s_lastCleanSrv, dirty);
+        }
+        desktopSrv = s_lastCleanSrv;
+        dirty = s_wasExcluded;
+        s_wasExcluded = false;
+    }
+
+    ID3D11RenderTargetView* rtv = nullptr;
+    if (state.compositor.BeginFrame(&rtv)) {
+        if (state.renderer.RenderFrame(rtv, desktopSrv,
+                                       state.capture.GetScreenWidth(), state.capture.GetScreenHeight(),
+                                       relOriginX, relOriginY,
+                                       state.compositor.GetWidth(), state.compositor.GetHeight(),
+                                       state.colorInfo.sdrWhiteScale, dt, occluded, dirty || moved || forceMoveDirty)) {
+            state.compositor.EndFrameAndPresent(false);
+        }
+    }
+    state.inRender = false;
+}
+
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* state = reinterpret_cast<AppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
@@ -182,12 +251,34 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         return hit;
     }
+    case WM_ENTERSIZEMOVE: {
+        SetTimer(hwnd, kDragTimerId, 16, nullptr);
+        return 0;
+    }
+    case WM_EXITSIZEMOVE: {
+        KillTimer(hwnd, kDragTimerId);
+        if (state) RenderOneFrame(*state, hwnd, true);
+        return 0;
+    }
+    case WM_TIMER: {
+        if (state && wParam == kDragTimerId) {
+            RenderOneFrame(*state, hwnd, true);
+            return 0;
+        }
+        break;
+    }
+    case WM_WINDOWPOSCHANGED: {
+        DefWindowProcW(hwnd, msg, wParam, lParam);
+        if (state) RenderOneFrame(*state, hwnd, true);
+        return 0;
+    }
     case WM_SIZE: {
         if (state && wParam != SIZE_MINIMIZED) {
             uint32_t w = LOWORD(lParam);
             uint32_t h = HIWORD(lParam);
             state->compositor.Resize(w, h);
             state->webview.Resize(w, h);
+            RenderOneFrame(*state, hwnd, true);
         }
         return 0;
     }
@@ -376,57 +467,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         } else {
             WaitForSingleObjectEx(state.compositor.GetFrameWaitable(), 16, TRUE);
         }
-
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        float dt = static_cast<float>(now.QuadPart - state.lastQpc.QuadPart) /
-                   static_cast<float>(state.qpcFreq.QuadPart);
-        state.lastQpc = now;
-        RECT winRect{};
-        GetClientRect(hwnd, &winRect);
-        MapWindowPoints(hwnd, nullptr, reinterpret_cast<LPPOINT>(&winRect), 2);
-
-        HMONITOR activeMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (activeMon && GetMonitorInfoW(activeMon, &mi)) {
-            if (activeMon != state.currentMonitor) {
-                state.currentMonitor = activeMon;
-                state.colorInfo = rbc::QueryMonitorColorInfo(activeMon);
-                state.capture.Initialize(state.compositor.GetDevice(), activeMon, state.colorInfo.isHdrActive);
-            }
-        }
-        const float relOriginX = static_cast<float>(winRect.left - mi.rcMonitor.left);
-        const float relOriginY = static_cast<float>(winRect.top - mi.rcMonitor.top);
-
-        ID3D11ShaderResourceView* desktopSrv = nullptr;
-        bool dirty = false;
-        static bool s_wasExcluded = true;
-        static ID3D11ShaderResourceView* s_lastCleanSrv = nullptr;
-        const bool isExcluded = state.compositor.IsCaptureExcluded();
-        if (!occluded && isExcluded) {
-            state.capture.AcquireLatestFrame(winRect, &desktopSrv, dirty);
-            s_lastCleanSrv = desktopSrv;
-            s_wasExcluded = true;
-        } else if (!occluded) {
-            if (!s_lastCleanSrv) {
-                state.capture.AcquireLatestFrame(winRect, &s_lastCleanSrv, dirty);
-            }
-            desktopSrv = s_lastCleanSrv;
-            dirty = s_wasExcluded;
-            s_wasExcluded = false;
-        }
-
-        ID3D11RenderTargetView* rtv = nullptr;
-        if (state.compositor.BeginFrame(&rtv)) {
-            if (state.renderer.RenderFrame(rtv, desktopSrv,
-                                           state.capture.GetScreenWidth(), state.capture.GetScreenHeight(),
-                                           relOriginX, relOriginY,
-                                           state.compositor.GetWidth(), state.compositor.GetHeight(),
-                                           state.colorInfo.sdrWhiteScale, dt, occluded, dirty)) {
-                state.compositor.EndFrameAndPresent(false);
-            }
-        }
+        RenderOneFrame(state, hwnd, false);
     }
 
     state.webview.Shutdown();

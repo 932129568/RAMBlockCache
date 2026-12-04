@@ -362,6 +362,64 @@ COM 侧按派生 IID 查询会拿到 `E_NOINTERFACE` → 运行期静默失效�
 
 ---
 
+## §0.11 v7 覆盖 —— 修好「WebView 挂不上」+ 渲染循环重构（2026-12-04 23:4x）
+
+用户令「覆盖」。包 = `RAMBlockCache_V11_0_Complete_Overwrite_v7.zip`（478 条目 / 2.12 MB）。
+
+**只变 2 个文件**（476 个与工作树相同，0 新增），且都是 C++ 源码 —— **无活文件冲突，直接全覆盖**。
+
+| 文件 | 变化 | 性质 |
+|---|---|---|
+| `src/host-native/src/main.cpp` | 16,848 → 17,915（+1,067） | 渲染循环重构 |
+| `src/host-native/src/webview_host.cpp` | 20,154 → 20,463（+309） | **修 WebView 挂载** |
+
+### 关键修复：`dcompDevice` 被忽略 → WebView 视觉从未 Commit
+
+```cpp
+// v7 之前（参数名被注释掉 = 传进来就丢掉）
+bool WebViewHost::Initialize(HWND hwnd, IDCompositionDevice* /*dcompDevice*/, ...)
+
+// v7
+bool WebViewHost::Initialize(HWND hwnd, IDCompositionDevice* dcompDevice, ...)
+//   并把 dcompDevice 传进 CompositionControllerHandler / EnvironmentHandler，
+//   在 put_RootVisualTarget(webVisual) 之后调用 dcompDevice_->Commit();
+```
+
+**DComp 的更改必须 `Commit()` 才生效**。不 Commit ⇒ WebView 的 visual 挂不到合成树上 ⇒
+窗口存在但内容是空的。这是 v6/v6(1) 都没解决的那一层。
+
+### `main.cpp` 渲染循环重构
+
+- 抽出 `RenderOneFrame(AppState&, HWND, bool forceMoveDirty)`（原来内联在消息循环里）
+- 新增 `inRender` **重入保护**（`if (state.inRender || IsIconic(hwnd)) return;`）
+- 新增拖拽定时器 `kDragTimerId = 101`，拖动时强制出帧
+- 新增 `lastWinX/lastWinY` 跟踪窗口位移（`moved` → `forceMoveDirty`）
+- `dt` 加 clamp：`if (dt < 0 || dt > 0.1f) dt = 0.016f`（防异常跳帧）
+
+### 编译
+
+`host-native-v11` **BUILD OK**；`RAMBlockCacheHost.exe` = **313,344 B / `1731b84a…`**
+（大小与 v6(1) 相同，哈希不同）。
+
+### 运行验证（比 v6/v6(1) 更强的判据）
+
+| 判据 | v6(1) | **v7** |
+|---|---|---|
+| 宿主 hwnd | 1902220 | 526962 |
+| 宿主内存 | 163.4 MB | 149.8 MB |
+| **`msedgewebview2.exe` 子进程** | 未测 | **22 个** ← WebView 真加载 |
+| `Id=1000` | 无 | 无 |
+
+**22 个 WebView2 子进程**（渲染器 / GPU / utility）⇒ 界面确实在渲染，不是空壳窗口。
+
+### 未做
+
+- **未提交**（用户只说「覆盖」）
+- 未跑全门禁（只编译受影响 target）
+- 驱动未变（`248494ee…` 仍未签名）
+
+---
+
 ## §1 当前任务与进度
 
 | 子任务 | 状态 | 验收判据 | 证据 |

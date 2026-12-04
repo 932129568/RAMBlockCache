@@ -188,13 +188,13 @@ private:
 
 class CompositionControllerHandler final : public ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler {
 public:
-    CompositionControllerHandler(HWND hwnd, IDCompositionVisual* webVisual,
+    CompositionControllerHandler(HWND hwnd, IDCompositionDevice* dcompDevice, IDCompositionVisual* webVisual,
                                  std::wstring initialUrl, WebViewHost::MessageCallback cb,
                                  Microsoft::WRL::ComPtr<ICoreWebView2Controller>& outCtrl,
                                  Microsoft::WRL::ComPtr<ICoreWebView2CompositionController>& outComp,
                                  Microsoft::WRL::ComPtr<ICoreWebView2>& outWebview,
                                  bool& outReady)
-        : hwnd_(hwnd), webVisual_(webVisual), initialUrl_(std::move(initialUrl)),
+        : hwnd_(hwnd), dcompDevice_(dcompDevice), webVisual_(webVisual), initialUrl_(std::move(initialUrl)),
           cb_(std::move(cb)), outCtrl_(outCtrl), outComp_(outComp), outWebview_(outWebview), outReady_(outReady) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -228,6 +228,9 @@ public:
             outCtrl_->put_IsVisible(TRUE);
             outCtrl_->NotifyParentWindowPositionChanged();
             outCtrl_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            if (dcompDevice_) {
+                dcompDevice_->Commit();
+            }
             if (SUCCEEDED(outCtrl_->get_CoreWebView2(&outWebview_)) && outWebview_) {
                 EventRegistrationToken tok{};
                 auto* msgHandler = new WebMessageHandler(cb_);
@@ -242,6 +245,7 @@ public:
 private:
     std::atomic<ULONG> ref_{ 1 };
     HWND hwnd_;
+    IDCompositionDevice* dcompDevice_;
     IDCompositionVisual* webVisual_;
     std::wstring initialUrl_;
     WebViewHost::MessageCallback cb_;
@@ -253,13 +257,13 @@ private:
 
 class EnvironmentHandler final : public IUnknown {
 public:
-    EnvironmentHandler(HWND hwnd, IDCompositionVisual* webVisual,
+    EnvironmentHandler(HWND hwnd, IDCompositionDevice* dcompDevice, IDCompositionVisual* webVisual,
                        std::wstring initialUrl, WebViewHost::MessageCallback cb,
                        Microsoft::WRL::ComPtr<ICoreWebView2Controller>& outCtrl,
                        Microsoft::WRL::ComPtr<ICoreWebView2CompositionController>& outComp,
                        Microsoft::WRL::ComPtr<ICoreWebView2>& outWebview,
                        bool& outReady)
-        : hwnd_(hwnd), webVisual_(webVisual), initialUrl_(std::move(initialUrl)),
+        : hwnd_(hwnd), dcompDevice_(dcompDevice), webVisual_(webVisual), initialUrl_(std::move(initialUrl)),
           cb_(std::move(cb)), outCtrl_(outCtrl), outComp_(outComp), outWebview_(outWebview), outReady_(outReady) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -283,7 +287,7 @@ public:
         Microsoft::WRL::ComPtr<ICoreWebView2Environment3> env3;
         if (SUCCEEDED(env->QueryInterface(IID_PPV_ARGS(&env3))) && env3) {
             auto* compHandler = new CompositionControllerHandler(
-                hwnd_, webVisual_, initialUrl_, cb_, outCtrl_, outComp_, outWebview_, outReady_);
+                hwnd_, dcompDevice_, webVisual_, initialUrl_, cb_, outCtrl_, outComp_, outWebview_, outReady_);
             env3->CreateCoreWebView2CompositionController(hwnd_, compHandler);
             compHandler->Release();
         }
@@ -292,6 +296,7 @@ public:
 private:
     std::atomic<ULONG> ref_{ 1 };
     HWND hwnd_;
+    IDCompositionDevice* dcompDevice_;
     IDCompositionVisual* webVisual_;
     std::wstring initialUrl_;
     WebViewHost::MessageCallback cb_;
@@ -325,7 +330,7 @@ WebViewHost::~WebViewHost() {
     delete impl_;
 }
 
-bool WebViewHost::Initialize(HWND hwnd, IDCompositionDevice* /*dcompDevice*/,
+bool WebViewHost::Initialize(HWND hwnd, IDCompositionDevice* dcompDevice,
                              IDCompositionVisual* webVisual,
                              const std::wstring& initialUrl, MessageCallback onMessage) {
     hwnd_ = hwnd;
@@ -359,7 +364,7 @@ bool WebViewHost::Initialize(HWND hwnd, IDCompositionDevice* /*dcompDevice*/,
 
     const std::wstring udf = GetUserDataFolder();
     auto* envHandler = new EnvironmentHandler(
-        hwnd_, webVisual, initialUrl, onMessage_,
+        hwnd_, dcompDevice, webVisual, initialUrl, onMessage_,
         impl_->controller, impl_->compController, impl_->webview, ready_);
     HRESULT hr = createEnvFn(nullptr, udf.empty() ? nullptr : udf.c_str(), nullptr, envHandler);
     envHandler->Release();

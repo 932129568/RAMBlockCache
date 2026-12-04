@@ -1119,6 +1119,83 @@ Bundle 内容：`bin\`（Host 373,248 / daemon 342,016 / ramboostctl 212,480 / r
 
 ---
 
+## §0.23 两个 bug 的修复 + 重新打包放桌面（2026-12-05 02:17）
+
+用户令「重新打包放桌面上」→「可以，把两个 bug 一起提交」。
+
+### Bug 1（代码，`setup\Build-OfflineInstallerBundle.ps1:96`）：`-LiteralPath` 不支持通配符
+
+原文：
+
+```
+if (Test-Path -LiteralPath $localRedist) {
+    Copy-Item -LiteralPath "$localRedist\*" -Destination (Join-Path $OutBundle "setup\redist") -Recurse -Force
+}
+```
+
+`-LiteralPath` 把 `*` 当**字面字符** ⇒ 去找名为 `*` 的文件 ⇒ 报
+`找不到路径 "...\setup\redist\*"`。
+
+**为什么一直没暴露**：之前 `setup\redist\` 目录不存在，`Test-Path` 直接跳过这行。
+本次把 VC++/WebView2 放进去后（目录非空）才第一次踩到。
+
+**修法**：改为枚举后逐个复制
+
+```
+Get-ChildItem -LiteralPath $localRedist -File -Force |
+    Copy-Item -Destination (Join-Path $OutBundle "setup\redist") -Force
+```
+
+⇒ **教训**：`-LiteralPath` 永不配通配符；需要通配用 `-Path` 或 `Get-ChildItem`。
+这个错误信息指向"路径不存在"，极易误判成目录被删。
+
+### Bug 2（文档，HANDOVER §0.21/§0.22）：`D:\加速` 被 heredoc 吃成 `D://加速`
+
+两处（`:1036` / `:1073`）。写 md 时在 bash heredoc 里写反斜杠，双反斜杠被处理成 `//`；
+`str.replace()` 因此出现「`in` 为 True 但 `replace` 无效」的假象。
+
+**修法**：用 `chr(92)` 拼接构造反斜杠，写完立即 `repr()` 回读校验。
+
+### 重新打包结果（含 redist）
+
+网络恢复，两个运行时下载成功并进包：
+
+| 文件 | 大小 |
+|---|---|
+| `setup\redist\vc_redist.x64.exe` | 25,635,768 B |
+| `setup\redist\MicrosoftEdgeWebview2Setup.exe` | 1,846,536 B |
+
+```
+rc=0 / 14.4 s
+bundle : dist\RAMBlockCache_V11_0_Offline_Setup   46 文件 / 29.05 MB
+zip    : dist\RAMBlockCache_V11_0_Offline_Setup.zip   28,365,067 B (27.1 MB)
+```
+
+**关键校验**：bundle 内 `driver\RAMBlockCache.sys` = 206,560 B / `edd565b4…` / **Valid**，
+与 `dist` 一致，**不是** 204,288 B 未签名源码件。
+
+### 桌面产物
+
+| 路径 | 大小 |
+|---|---|
+| `C:\Users\陈\Desktop\RAMBlockCache_V11_0_Offline_Setup.zip` | 27.1 MB |
+| `C:\Users\陈\Desktop\RAMBlockCache_V11_0_Offline_Setup\`（已解压） | 46 文件 / 29.05 MB |
+
+解压版关键文件：`OneClick_Install.cmd` 1,481 B / `driver\RAMBlockCache.sys` 206,560 B /
+`setup\redist\vc_redist.x64.exe` 25.6 MB / `SHA256SUMS.txt` 4,454 B。
+
+### `setup/redist/` 已加入 .gitignore
+
+27 MB 第三方二进制**不入库**（仓库膨胀且可随时重下）。
+下次需要时：手动放入 `setup\redist\`，或打包脚本加 `-IncludeRedistributables` 自动下载。
+
+### 现状
+
+- 界面**仍是停的**（打包前停了 host/daemon）；要看得双击 `RB-v11-start.cmd`
+- 驱动未变（`edd565b4` 运行中）
+
+---
+
 ## §1 当前任务与进度
 
 | 子任务 | 状态 | 验收判据 | 证据 |

@@ -146,3 +146,6 @@ src/setup/*.exe
 INTEGRATION_ANCHORS.md
 ITERATION_10_CHANGELOG.md
 SHA256SUMS.txt
+# [2026-12-05] 第三方运行时安装包（vc_redist / WebView2），27 MB 二进制，不入库。
+# 需要时：手动放入 setup/redist/，或打包脚本加 -IncludeRedistributables 自动下载。
+setup/redist/

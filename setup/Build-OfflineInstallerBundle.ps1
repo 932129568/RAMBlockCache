@@ -93,7 +93,11 @@ foreach ($sc in @("offline_rollback.cmd", "boot_guard.ps1", "logon_disarm.ps1"))
 Write-Host "[5/5] Staging redistributables & generating SHA256SUMS.txt..."
 $localRedist = Join-Path $RepoRoot "setup\redist"
 if (Test-Path -LiteralPath $localRedist) {
-    Copy-Item -LiteralPath "$localRedist\*" -Destination (Join-Path $OutBundle "setup\redist") -Recurse -Force
+    # [2026-12-05 FIX] -LiteralPath 不支持通配符：写 "$localRedist\*" 会把 * 当字面字符
+    # => 目录存在时反而报 "找不到路径 ...\redist\*"。改用 Get-ChildItem 枚举后逐个复制。
+    # 此 bug 只在 setup\redist 非空时暴露（之前该目录不存在，Test-Path 直接跳过）。
+    Get-ChildItem -LiteralPath $localRedist -File -Force |
+        Copy-Item -Destination (Join-Path $OutBundle "setup\redist") -Force
 }
 if ($IncludeRedistributables) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12

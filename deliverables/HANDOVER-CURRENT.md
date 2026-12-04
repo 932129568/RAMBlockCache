@@ -420,6 +420,130 @@ bool WebViewHost::Initialize(HWND hwnd, IDCompositionDevice* dcompDevice, ...)
 
 ---
 
+## §0.12 v7(1) 覆盖 —— 鼠标水波交互 + 修 3 处破损转义（2026-12-05 00:0x）
+
+用户令「覆盖」。包 = `RAMBlockCache_V11_0_Complete_Overwrite_v7 (1).zip`（478 条目）。
+473 相同 / **5 变化** / 0 新增。
+
+### 覆盖 4 个，跳过 1 个活文件
+
+| 文件 | 变化 | 处理 |
+|---|---|---|
+| `src/host-native/src/main.cpp` | 17,915 → 18,223（含本轮修复） | 覆盖 |
+| `src/ui/web/src/styles/liquid-glass-v11.css` | 2,327 → 3,283（+956） | 覆盖 |
+| `src/ui/web/src/hooks/useNativeGlassSync.ts` | 4,437 → 4,547（+110） | 覆盖 |
+| `src/host-native/shaders/liquid_glass.hlsl` | 7,965 → 7,966（+1） | 覆盖 |
+| `deliverables/HANDOVER-CURRENT.md` | 本地 39,559 vs 包内 37,160 | **跳过**（包内缺 §0.11 的 v7 记录） |
+
+### 新增交互：鼠标划过玻璃注入水波
+
+```cpp
+state->renderer.InjectWaveImpulse(nx, ny, 0.075f, 0.72f);   // 前端发坐标 → 注入波脉冲
+// 定义在 glass_renderer.cpp:286 / hpp:30（符号存在，非未定义引用）
+```
+配套：窗口消息增加别名兼容（`rbc-window-drag`，以及 `"minimize"`、`"maximize"`、`"close"` 带引号形式）；
+maximize 后回发 `{"type":"rbc-window-state","maximized":...}` 给前端同步 UI；`DefWindowProcW` 兜底。
+
+### 包内错误 2 类（均已修）
+
+**① 3 处破损转义（C3688，首次编译即失败）**
+
+```cpp
+L""minimize""   →  L"\"minimize\""      (:414)
+L""maximize""   →  L"\"maximize\""      (:419)
+L""close""      →  L"\"close\""         (:428)
+```
+包生成时 JSON 转义 `\"` 被吞（与 v4 的 Rust `contains(""on":true")` 同类）。
+
+**② 链接失败 LNK1104（不是代码问题）**
+
+```
+LINK : fatal error LNK1104: 无法打开文件 ...\RAMBlockCacheHost.exe
+```
+根因：**上一轮启动的 host 进程仍持有 exe**。
+处置：`Stop-Process -Name RAMBlockCacheHost` → 再编译即过。
+
+> **编译纪律（新增）**：重编 `RAMBlockCacheHost.exe` 前先确认无 `RAMBlockCacheHost` 进程在跑，
+> 否则必然 LNK1104。这不是代码缺陷，别浪费时间查符号。
+
+### 编译 + 运行
+
+`host-native-v11` **BUILD OK**；`RAMBlockCacheHost.exe` = **314,368 B / `2aa68c13…`**
+`web` **BUILD OK**（2.46s）
+
+| 判据 | v7 | **v7(1)** |
+|---|---|---|
+| 宿主 hwnd | 526962 | 723168 |
+| 宿主内存 | 149.8 MB | 161.7 MB |
+| `msedgewebview2.exe` 子进程 | 22 | **22** |
+| `Id=1000` | 无 | 无 |
+
+### 未做
+
+- **未提交**（用户只说「覆盖」）
+- 未跑全门禁；驱动未变
+
+---
+
+## §0.13 v8 覆盖 —— 画质分级 + 用户透明度（2026-12-05 00:3x）
+
+用户令「覆盖」。包 = `RAMBlockCache_V11_0_Complete_Overwrite_v8.zip`（478 条目）。
+472 相同 / **6 变化** / 0 新增。**本包 main.cpp 无破损转义（干净）**。
+
+### 覆盖 5 个，跳过 1 个活文件
+
+| 文件 | 变化 | 说明 |
+|---|---|---|
+| `src/host-native/src/glass_renderer.cpp` | 18,538 → 19,883（**+1,345**） | 渲染主体扩展 |
+| `src/host-native/src/glass_renderer.hpp` | 3,668 → 3,974（+306） | 新接口 |
+| `src/ui/web/src/styles/liquid-glass-v11.css` | 3,283 → 4,342（**+1,059**） | 样式 |
+| `src/host-native/src/main.cpp` | 18,223 → 18,616（+393） | 消息/参数 |
+| `src/host-native/shaders/liquid_glass.hlsl` | 7,966 → 7,974（+8） | 着色器 |
+| `deliverables/HANDOVER-CURRENT.md` | 本地 42,076 vs 包内 39,559 | **跳过**（包内缺 §0.12） |
+
+### 新增公开接口（`glass_renderer.hpp`）
+
+```cpp
+void UpdateCards(const std::vector<GlassCardInput>& cards);
+void InjectWaveImpulse(float normX, float normY, float radius, float strength);   // v7(1)
+void SetQualityTier(QualityTier tier) noexcept;                                   // v8 新增
+void SetUserTranslucency(float t) noexcept;                                       // v8 新增
+```
+
+⇒ 画质分级 + 用户可调透明度。
+
+### 编译 + 运行
+
+`host-native-v11` **BUILD OK**；`RAMBlockCacheHost.exe` = **341,504 B / `864ef4c8…`**
+（v7(1) 为 314,368 B，本版 +27 KB）
+`web` **BUILD OK**（2.91s）
+
+| 判据 | v7(1) | **v8** |
+|---|---|---|
+| 宿主 hwnd | 723168 | 1705788 |
+| 宿主内存 | 161.7 MB | 162.7 MB |
+| `msedgewebview2.exe` 子进程 | 22 | **22** |
+| `Id=1000` | 无 | 无 |
+
+### 编译坑（复发一次，已记入纪律）
+
+编译前若 `RAMBlockCacheHost.exe` 仍在运行 → `LNK1104 无法打开文件`。
+本次**先 `Stop-Process -Name RAMBlockCacheHost` 再编，一次通过**。
+
+### 工作树现状（重要：v7(1) 与 v8 未分批提交）
+
+`v7(1)` 的 5 项改动**当时未提交**，v8 直接覆盖在其上。因此当前工作树 = **v7(1) + v8 合并**：
+`glass_renderer.cpp/.hpp`、`main.cpp`、`liquid_glass.hlsl`、`liquid-glass-v11.css`、
+`useNativeGlassSync.ts`（仅 v7(1)）、`HANDOVER-CURRENT.md`。
+**若需分开追溯，v7(1) 的内容见本节 §0.12。**
+
+### 未做
+
+- **未提交**（用户只说「覆盖」）
+- 未跑全门禁；驱动未变
+
+---
+
 ## §1 当前任务与进度
 
 | 子任务 | 状态 | 验收判据 | 证据 |

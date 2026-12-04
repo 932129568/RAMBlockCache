@@ -218,6 +218,18 @@ void RenderOneFrame(AppState& state, HWND hwnd, bool forceMoveDirty) {
                                        state.compositor.GetWidth(), state.compositor.GetHeight(),
                                        state.colorInfo.sdrWhiteScale, dt, occluded, dirty || moved || forceMoveDirty)) {
             state.compositor.EndFrameAndPresent(false);
+            static int s_lastPol = -1;
+            const int curPol = state.renderer.IsDarkPolarity() ? 1 : 0;
+            if (state.webview.IsReady() && curPol != s_lastPol) {
+                s_lastPol = curPol;
+                wchar_t msgBuf[192]{};
+                swprintf_s(msgBuf,
+                           L"{\"type\":\"RBC_APCA_POLARITY\",\"payload\":{\"polarity\":\"%ls\",\"avgLumaY\":%.3f,\"demoVisibleMode\":%ls}}",
+                           curPol ? L"dark" : L"light",
+                           state.renderer.GetLastAvgLumaY(),
+                           state.compositor.IsCaptureExcluded() ? L"false" : L"true");
+                state.webview.PostJsonMessage(msgBuf);
+            }
         }
     }
     state.inRender = false;

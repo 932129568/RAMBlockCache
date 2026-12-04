@@ -223,6 +223,12 @@ bool GlassRenderer::Initialize(ID3D11Device* device, ID3D11DeviceContext* contex
     device_->CreateShaderResourceView(cardBuffer_.Get(), nullptr, &cardSrv_);
     device_->CreateUnorderedAccessView(cardBuffer_.Get(), nullptr, &cardUav_);
 
+    D3D11_BUFFER_DESC rbDesc{};
+    rbDesc.ByteWidth = sizeof(GlassCardGPU);
+    rbDesc.Usage = D3D11_USAGE_STAGING;
+    rbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    device_->CreateBuffer(&rbDesc, nullptr, &cardReadbackBuf_);
+
     D3D11_TEXTURE2D_DESC waveDesc{};
     waveDesc.Width = kWaveGridSize;
     waveDesc.Height = kWaveGridSize;
@@ -367,30 +373,32 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
     ID3D11ShaderResourceView* activeBlurSrv = desktopSrv;
     if (EnsureBlurTargets(screenW, screenH)) {
         if (needBgCompute) {
-            BlurParamsCBData bcbH{ blurW_, blurH_, 1, 0, 2.4f, 3, { 0.0f, 0.0f } };
-        context_->UpdateSubresource(blurCb_.Get(), 0, nullptr, &bcbH, 0, 0);
-        ID3D11UnorderedAccessView* uavA = blurUavA_.Get();
-        context_->CSSetShader(blurCs_.Get(), nullptr, 0);
-        context_->CSSetConstantBuffers(0, 1, blurCb_.GetAddressOf());
-        context_->CSSetShaderResources(0, 1, &desktopSrv);
-        context_->CSSetUnorderedAccessViews(0, 1, &uavA, nullptr);
-        context_->Dispatch((blurW_ + 249) / 250, blurH_, 1);
+            ID3D11UnorderedAccessView* nullUav = nullptr;
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            context_->CSSetShader(blurCs_.Get(), nullptr, 0);
+            context_->CSSetConstantBuffers(0, 1, blurCb_.GetAddressOf());
 
-        ID3D11UnorderedAccessView* nullUav = nullptr;
-        ID3D11ShaderResourceView* nullSrv = nullptr;
-        context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-        context_->CSSetShaderResources(0, 1, &nullSrv);
+            for (int pass = 0; pass < 3; ++pass) {
+                ID3D11ShaderResourceView* srcH = (pass == 0) ? desktopSrv : blurSrvB_.Get();
+                BlurParamsCBData bcbH{ blurW_, blurH_, 1, 0, 3.0f, 3, { 0.0f, 0.0f } };
+                context_->UpdateSubresource(blurCb_.Get(), 0, nullptr, &bcbH, 0, 0);
+                ID3D11UnorderedAccessView* uavA = blurUavA_.Get();
+                context_->CSSetShaderResources(0, 1, &srcH);
+                context_->CSSetUnorderedAccessViews(0, 1, &uavA, nullptr);
+                context_->Dispatch((blurW_ + 249) / 250, blurH_, 1);
+                context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+                context_->CSSetShaderResources(0, 1, &nullSrv);
 
-            BlurParamsCBData bcbV{ blurW_, blurH_, 0, 1, 2.4f, 3, { 0.0f, 0.0f } };
-            context_->UpdateSubresource(blurCb_.Get(), 0, nullptr, &bcbV, 0, 0);
-            ID3D11ShaderResourceView* srvA = blurSrvA_.Get();
-            ID3D11UnorderedAccessView* uavB = blurUavB_.Get();
-            context_->CSSetShaderResources(0, 1, &srvA);
-            context_->CSSetUnorderedAccessViews(0, 1, &uavB, nullptr);
-            context_->Dispatch(blurW_, (blurH_ + 249) / 250, 1);
-
-            context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-            context_->CSSetShaderResources(0, 1, &nullSrv);
+                BlurParamsCBData bcbV{ blurW_, blurH_, 0, 1, 3.0f, 3, { 0.0f, 0.0f } };
+                context_->UpdateSubresource(blurCb_.Get(), 0, nullptr, &bcbV, 0, 0);
+                ID3D11ShaderResourceView* srvA = blurSrvA_.Get();
+                ID3D11UnorderedAccessView* uavB = blurUavB_.Get();
+                context_->CSSetShaderResources(0, 1, &srvA);
+                context_->CSSetUnorderedAccessViews(0, 1, &uavB, nullptr);
+                context_->Dispatch(blurW_, (blurH_ + 249) / 250, 1);
+                context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+                context_->CSSetShaderResources(0, 1, &nullSrv);
+            }
             s_blurPopulated = true;
         }
         activeBlurSrv = blurSrvB_.Get();
@@ -416,6 +424,21 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
         ID3D11ShaderResourceView* nullSrv = nullptr;
         context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
         context_->CSSetShaderResources(0, 1, &nullSrv);
+
+        ULONGLONG nowMs = GetTickCount64();
+        if (cardReadbackBuf_ && (nowMs - lastPolarityTickMs_ >= 200)) {
+            lastPolarityTickMs_ = nowMs;
+            D3D11_BOX srcBox{ 0, 0, 0, sizeof(GlassCardGPU), 1, 1 };
+            context_->CopySubresourceRegion(cardReadbackBuf_.Get(), 0, 0, 0, 0, cardBuffer_.Get(), 0, &srcBox);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(context_->Map(cardReadbackBuf_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                const auto* gpuCard = static_cast<const GlassCardGPU*>(mapped.pData);
+                lastAvgLumaY_ = gpuCard->bgLumaY;
+                if (lastAvgLumaY_ < 0.30f) lastDarkPolarity_ = true;
+                else if (lastAvgLumaY_ > 0.42f) lastDarkPolarity_ = false;
+                context_->Unmap(cardReadbackBuf_.Get(), 0);
+            }
+        }
     }
 
     GlassFrameCBData fcb{

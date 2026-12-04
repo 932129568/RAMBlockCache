@@ -31,6 +31,8 @@ public:
     void SetQualityTier(QualityTier tier) noexcept { tier_ = tier; }
     void SetUserTranslucency(float t) noexcept { userTranslucency_ = t; }
     bool IsPipelineReady() const noexcept { return pipelineReady_; }
+    float GetLastAvgLumaY() const noexcept { return lastAvgLumaY_; }
+    bool IsDarkPolarity() const noexcept { return lastDarkPolarity_; }
 
     bool RenderFrame(ID3D11RenderTargetView* targetRtv,
                      ID3D11ShaderResourceView* desktopSrv,
@@ -85,6 +87,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> cardBuffer_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>  cardSrv_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> cardUav_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cardReadbackBuf_;
+    float lastAvgLumaY_ = 0.5f;
+    bool lastDarkPolarity_ = false;
+    ULONGLONG lastPolarityTickMs_ = 0;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> waveTex_[3];
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>  waveSrv_[3];

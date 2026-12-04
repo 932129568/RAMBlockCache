@@ -97,3 +97,64 @@ button[role="switch"]:focus-visible {
     transform: none !important;
   }
 }
+
+/* Native V11 Host Transparency: Balanced frosted readability + live glass depth */
+html.rbc-host-transparent,
+html.rbc-host-transparent body,
+html.rbc-host-transparent #root {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+html.rbc-host-transparent .rbc-app-bg {
+  background: rgba(244, 247, 252, 0.34) !important;
+  --rbc-text-primary: #0f172a;
+  --rbc-text-secondary: #334155;
+  --rbc-text-tertiary: #475569;
+  --rbc-border: rgba(15, 23, 42, 0.12);
+  --rbc-border-strong: rgba(15, 23, 42, 0.22);
+}
+
+html.rbc-host-transparent[data-rbc-polarity='dark'] .rbc-app-bg {
+  background: rgba(12, 18, 30, 0.44) !important;
+  --rbc-text-primary: #f8fafc;
+  --rbc-text-secondary: #cbd5e1;
+  --rbc-text-tertiary: #94a3b8;
+  --rbc-border: rgba(255, 255, 255, 0.14);
+  --rbc-border-strong: rgba(255, 255, 255, 0.24);
+  --rbc-bg-surface: rgba(30, 41, 59, 0.62);
+  --rbc-bg-surface-hover: rgba(51, 65, 85, 0.72);
+  --rbc-bg-input: rgba(15, 23, 42, 0.55);
+}
+
+html.rbc-host-transparent .rbc-desktop-bleed-canvas {
+  display: none !important;
+}
+
+html.rbc-host-transparent .rbc-glass {
+  background: rgba(255, 255, 255, 0.54) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html.rbc-host-transparent[data-rbc-polarity='dark'] .rbc-glass {
+  background: rgba(18, 26, 42, 0.60) !important;
+}
+
+html.rbc-host-transparent .rbc-section,
+html.rbc-host-transparent .rbc-card {
+  background: rgba(255, 255, 255, 0.60) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-color: var(--rbc-rim-hairline) !important;
+}
+
+html.rbc-host-transparent[data-rbc-polarity='dark'] .rbc-section,
+html.rbc-host-transparent[data-rbc-polarity='dark'] .rbc-card {
+  background: rgba(20, 29, 46, 0.64) !important;
+}
+
+html.rbc-host-transparent[data-rbc-polarity='dark'] .rbc-card .rbc-card,
+html.rbc-host-transparent[data-rbc-polarity='dark'] .rbc-card > div[class*="bg-"] {
+  background: rgba(30, 41, 59, 0.52) !important;
+}

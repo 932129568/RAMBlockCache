@@ -79,12 +79,12 @@ float HeightLip(float x) {
 
 float4 ComputeApcaScrim(float bgY, float bgVar, float polarityBlend, float userTranslucent) {
     float complexityBoost = saturate(bgVar * 2.2) * 0.14;
-    float lightBgAlpha = lerp(0.05, 0.249, saturate(1.0 - bgY * 1.4)) + complexityBoost;
-    float darkBgAlpha  = lerp(0.08, 0.255, saturate(bgY * 1.6)) + complexityBoost;
+    float lightBgAlpha = lerp(0.36, 0.56, saturate(1.0 - bgY * 1.2)) + complexityBoost;
+    float darkBgAlpha  = lerp(0.40, 0.60, saturate(bgY * 1.4)) + complexityBoost;
 
-    float3 scrimColor = lerp(float3(0.97, 0.98, 1.00), float3(0.06, 0.09, 0.14), polarityBlend);
+    float3 scrimColor = lerp(float3(0.97, 0.98, 1.00), float3(0.07, 0.10, 0.16), polarityBlend);
     float  baseAlpha  = lerp(lightBgAlpha, darkBgAlpha, polarityBlend);
-    float  finalAlpha = saturate(baseAlpha * lerp(0.65, 1.45, userTranslucent));
+    float  finalAlpha = saturate(baseAlpha * lerp(0.80, 1.25, userTranslucent));
     return float4(scrimColor, finalAlpha);
 }
 
@@ -139,7 +139,7 @@ float4 PSMain(VSOut inp) : SV_Target {
     float2 uvBase = (gWindowOrigin + inp.pos.xy) / max(gScreenSize, float2(1.0, 1.0));
     float2 offsetG = -refractDir * (c.glassDepth * tanDiff_G) / max(gScreenSize, float2(1.0, 1.0));
 
-    float blurMix = saturate(gUserTranslucency * 0.85);
+    float blurMix = saturate(lerp(0.75, 0.96, gUserTranslucency));
     float3 refractedRGB;
 
 #if defined(ENABLE_DISPERSION)

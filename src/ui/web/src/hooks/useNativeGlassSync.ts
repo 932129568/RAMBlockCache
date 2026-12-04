@@ -41,6 +41,9 @@ export function useNativeGlassSync(
   const lastSigRef = useRef<string>('');
 
   useEffect(() => {
+    if (window.chrome?.webview) {
+      document.documentElement.classList.add('rbc-host-transparent');
+    }
     const radiusCache = new WeakMap<HTMLElement, number>();
 
     const postLayout = () => {

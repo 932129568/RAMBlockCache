@@ -992,6 +992,64 @@ J-1..J-4 **全部关闭**（J-4 由 v11 包修复并实测）。
 
 ---
 
+## §0.21 重启后验证 —— **签名部署整条链路走通**（2026-12-05 01:58）
+
+用户重启后令「把这四条发我」→「写进 HANDOVER 并推送」。
+
+### 四条验证（逐项实测）
+
+| # | 判据 | 实测 | 结论 |
+|---|---|---|---|
+| ① | 正常进桌面（非 WinRE） | 上次启动 `2026-12-05 01:55:18`，启动模式=正常，已运行 1.7 min | **PASS** |
+| ② | 服务 Running | `Status=Running` / `Start=0`(BOOT_START) / `Driver State=Running Started=True` | **PASS** |
+| ③ | `FilterArmed` 清 0 | `FilterArmed=0` / `DeployAck=66`(=Seq) / `BootFailCount=0` / `LastBootHealthy=1` | **PASS** |
+| ④ | `UpperFilters` 完整 | `volsnap,RAMBlockCache` | **PASS** |
+
+### ⚠️ 第 4 条原判据不可执行（已换判据）
+
+我原先给的判据是「`boot_guard.log` 新增今天一行」——**这条不可执行**。
+
+读全文确认：`logon_disarm.ps1`（13 行）与 `boot_guard.ps1`（4,423 B）**都不写任何日志**，
+两个脚本里没有一处 `Add-Content` / `Out-File` / `Set-Content`。
+`C://ProgramData//RAMBoost//boot_guard.log`（175 B）与 `logon_disarm.log`（88 B）
+mtime 都停在 **2026-10-13**，是**旧版本脚本**的遗留产物。
+
+> 这与本项目历史上的 `c` 那个坑完全同类（§1.4.6 曾写「看日志里的 `c`」，
+> 但 `rbthermal.c:106/:108` 从不输出 `c`）。**判据必须对着真实存在的信号写。**
+
+**替代判据（硬证据）**：`Parameters\BootReachedUser = 1`。
+`boot_guard.ps1:59` 只在「健康路径 + 服务 Running + UpperFilters 仍含 RAMBlockCache」时发这张票据。
+`FilterArmed=0` + `UpperFilters` 完整 + `BootReachedUser=1` 三者同时成立 ⇒ 两个 guard 都正常工作。
+
+### 完整状态快照（重启后）
+
+```
+驱动文件   : edd565b4c132b97a… / 206,560 B / Valid (CN=RAMBoostFS Root)
+驱动文件时间: 2026-12-05 01:44:22
+系统启动   : 2026-12-05 01:55:18   ← 新件已加载（文件早于启动 11 分钟）
+TestSigned : 1    Signer : <C>CN</C><O>RAMBoostFS</O><CN>RAMBoostFS Root</CN>
+
+Parameters:
+  FilterArmed=0  DeploySeq=66  DeployAck=66  BootFailCount=0
+  LastBootHealthy=1  BootReachedUser=1  BootSeq=15
+  BlockSize=4096（白名单内）  WriteBack=0  CachePagingIo=0
+  CacheSizeMB=0  Enabled=1  ResumeLetters=D  InstallLocation=D://加速
+Features\Flags = 0
+UpperFilters   = volsnap,RAMBlockCache
+```
+
+### 结论
+
+**签名 → staging → 三锚点同步 → 部署 → 重启 → 新驱动运行，整条链路首次完整走通。**
+`RAMBlockCache.sys` 从 `ba6606d4`(205,024 B 旧签名件) 换成 `edd565b4`(206,560 B 新签名件)，
+BOOT_START 加载成功，两个 guard 任务均执行，武装状态被正确清除。
+
+### 无崩溃
+
+本次启动以来 System 日志无 `Kernel-Power(41)` / `BugCheck` / `WER` 错误。
+
+---
+
 ## §1 当前任务与进度
 
 | 子任务 | 状态 | 验收判据 | 证据 |

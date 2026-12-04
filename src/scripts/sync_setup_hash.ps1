@@ -98,7 +98,7 @@ if ($RequireSetupChanged -and $oldSha -eq $newSha) {
 # finalize_geom_rebuild.ps1 now treats the ledger append as FATAL and verifies
 # its own read-back, so a mismatch here is a real defect, not a warning.
 if (Test-Path -LiteralPath $hashLog) {
-    $recorded = @(Get-Content -LiteralPath $hashLog | Where-Object { $_ -match '^FINAL_SETUP_SHA256=' }) | Select-Object -Last 1
+    $recorded = @(Get-Content -LiteralPath $hashLog -Encoding UTF8 | Where-Object { $_ -match '^FINAL_SETUP_SHA256=' }) | Select-Object -Last 1
     if ($recorded) {
         $rv = ($recorded -split '=', 2)[1].Trim().ToLower()
         if ($rv -ne $newSha) {

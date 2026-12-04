@@ -106,7 +106,14 @@ export function Chart({
     chartRef.current = chart;
     const ro = new ResizeObserver(() => chart.resize());
     ro.observe(ref.current);
+    const mo = new MutationObserver(() => {
+      ensureRbcTheme();
+      const fg = getComputedStyle(document.documentElement).getPropertyValue('--rbc-text-secondary').trim();
+      if (fg) chart.setOption({ textStyle: { color: fg } }, { lazyUpdate: true });
+    });
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-rbc-polarity'] });
     return () => {
+      mo.disconnect();
       ro.disconnect();
       chart.dispose();
       chartRef.current = null;

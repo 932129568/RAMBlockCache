@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router';
 import { motion } from 'motion/react';
 import { ErrorBoundary, type FallbackProps } from 'react-error-boundary';
@@ -62,6 +63,54 @@ export default function App() {
    * WebView2 吃掉命中测试，WPF 侧 WindowChrome(CaptionHeight=0) 又没有系统标题栏，
    * 所以这三个按钮必须在 Web 顶栏里画，动作经 postMessage 回传宿主用 Win32 执行。 */
   const win = useWindowChrome();
+  const queryClient = useQueryClient();
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [compactMode, setCompactMode] = useState(() => {
+    try { return window.localStorage.getItem('rbc-compact') === '1'; } catch { return false; }
+  });
+  const [accentTheme, setAccentTheme] = useState<'amber' | 'azure' | 'emerald'>(() => {
+    try {
+      const s = window.localStorage.getItem('rbc-accent-theme');
+      if (s === 'amber' || s === 'azure' || s === 'emerald') return s;
+    } catch { /* ignore */ }
+    return 'amber';
+  });
+  const [glassPreset, setGlassPreset] = useState<'clear' | 'balanced' | 'privacy'>(() => {
+    try {
+      const saved = window.localStorage.getItem('rbc-glass-preset');
+      if (saved === 'clear' || saved === 'balanced' || saved === 'privacy') return saved;
+    } catch { /* ignore */ }
+    return 'balanced';
+  });
+
+  const cycleGlassPreset = () => {
+    const order: Array<'clear' | 'balanced' | 'privacy'> = ['clear', 'balanced', 'privacy'];
+    const next = order[(order.indexOf(glassPreset) + 1) % order.length] ?? 'balanced';
+    setGlassPreset(next);
+  };
+
+  useEffect(() => {
+    document.documentElement.dataset.rbcGlassPreset = glassPreset;
+    try { window.localStorage.setItem('rbc-glass-preset', glassPreset); } catch { /* ignore */ }
+    const val = glassPreset === 'clear' ? 0.15 : glassPreset === 'privacy' ? 0.68 : 0.35;
+    window.chrome?.webview?.postMessage({ type: 'RBC_SET_TRANSLUCENCY', value: val });
+  }, [glassPreset]);
+
+  useEffect(() => {
+    document.documentElement.dataset.rbcCompact = compactMode ? '1' : '0';
+    try { window.localStorage.setItem('rbc-compact', compactMode ? '1' : '0'); } catch { /* ignore */ }
+  }, [compactMode]);
+
+  useEffect(() => {
+    document.documentElement.dataset.rbcAccent = accentTheme;
+    try { window.localStorage.setItem('rbc-accent-theme', accentTheme); } catch { /* ignore */ }
+  }, [accentTheme]);
+
+  useHotkeys('ctrl+k,meta+k', () => setCmdOpen((v) => !v), { preventDefault: true });
+  useHotkeys('f5', () => {
+    void connect();
+    void queryClient.invalidateQueries();
+  }, { preventDefault: true });
 
   useEffect(() => {
     void connect();
@@ -205,6 +254,36 @@ export default function App() {
             ))}
           </nav>
 
+          {/* [V11.0.300] 快捷刷新、命令面板(Ctrl+K)、布局密度与毛玻璃透光度切换 */}
+          <div className="flex shrink-0 items-center gap-1" data-no-drag>
+            <Button
+              tone="ghost"
+              ariaLabel="立即刷新状态与统计"
+              onClick={() => {
+                void connect();
+                void queryClient.invalidateQueries();
+              }}
+            >
+              刷新
+            </Button>
+            <Button
+              tone="ghost"
+              ariaLabel="打开快捷命令面板 (Ctrl+K)"
+              onClick={() => setCmdOpen((v) => !v)}
+            >
+              Ctrl+K
+            </Button>
+            {win.hosted && (
+              <Button
+                tone="ghost"
+                ariaLabel="切换毛玻璃透光度（通透 / 均衡 / 护眼）"
+                onClick={cycleGlassPreset}
+              >
+                {glassPreset === 'clear' ? '玻璃:通透' : glassPreset === 'privacy' ? '玻璃:护眼' : '玻璃:均衡'}
+              </Button>
+            )}
+          </div>
+
           {/* 连接状态徽标：点 + 阶段；错误时红色可悬停查看 */}
           <div
             data-no-drag
@@ -287,7 +366,7 @@ export default function App() {
               <button
                 type="button"
                 aria-label="关闭"
-                title="关闭（最小化到托盘）"
+                title="关闭"
                 className="rbc-win-btn rbc-win-btn-close"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -361,6 +440,67 @@ export default function App() {
         </ErrorBoundary>
         </div>
       </main>
+      {cmdOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center pt-20"
+          style={{ background: 'rgba(15, 23, 42, 0.42)' }}
+          onClick={() => setCmdOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="快捷命令面板"
+        >
+          <div
+            className="rbc-card w-full max-w-md p-4 flex flex-col gap-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold">快捷命令面板 (Ctrl+K)</span>
+              <Button tone="ghost" onClick={() => setCmdOpen(false)}>关闭</Button>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {NAV.map((item, i) => (
+                <Button
+                  key={item.to}
+                  tone="secondary"
+                  onClick={() => {
+                    navigate(item.to);
+                    setCmdOpen(false);
+                  }}
+                >
+                  {i + 1}. {item.label}
+                </Button>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-1.5 pt-1" style={{ borderTop: '1px solid var(--rbc-border)' }}>
+              <Button tone="secondary" onClick={cycleGlassPreset}>
+                切换玻璃 ({glassPreset === 'clear' ? '通透' : glassPreset === 'privacy' ? '护眼' : '均衡'})
+              </Button>
+              <Button tone="secondary" onClick={() => setCompactMode((v) => !v)}>
+                布局: {compactMode ? '紧凑' : '舒适'}
+              </Button>
+              <Button
+                tone="secondary"
+                onClick={() => {
+                  const next = accentTheme === 'amber' ? 'azure' : accentTheme === 'azure' ? 'emerald' : 'amber';
+                  setAccentTheme(next);
+                }}
+              >
+                主题色: {accentTheme === 'amber' ? '琥珀' : accentTheme === 'azure' ? '海蓝' : '翡翠'}
+              </Button>
+              <Button
+                tone="primary"
+                onClick={() => {
+                  void connect();
+                  void queryClient.invalidateQueries();
+                  setCmdOpen(false);
+                }}
+              >
+                立即刷新 (F5)
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -20,6 +20,7 @@ constexpr wchar_t kWindowClassName[] = L"RAMBlockCache_V11_LiquidHost";
 constexpr UINT kTrayMsgId = WM_APP + 101;
 constexpr UINT kCmdToggleDemoMode = 4001;
 constexpr UINT kCmdRestartDaemon  = 4002;
+constexpr UINT kCmdResetWindow    = 4004;
 constexpr UINT kCmdExit           = 4003;
 constexpr UINT_PTR kDragTimerId   = 101;
 constexpr int kAppIconId          = 101;
@@ -191,6 +192,7 @@ void ShowTrayContextMenu(HWND hwnd, bool captureExcluded) {
     AppendMenuW(menu, MF_STRING | (captureExcluded ? 0 : MF_CHECKED),
                 kCmdToggleDemoMode, L"演示/截图可见模式 (Toggle Demo Capture)");
     AppendMenuW(menu, MF_STRING, kCmdRestartDaemon, L"重启本地守护进程 (Restart Bridge Daemon)");
+    AppendMenuW(menu, MF_STRING, kCmdResetWindow, L"重置窗口尺寸与位置 (1280x820)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdExit, L"退出 RAMBlockCache Host");
 
@@ -481,7 +483,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     HWND hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP,
         kWindowClassName,
-        L"RAMBlockCache V11.0.100",
+        L"RAMBlockCache V11.0.300",
         WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820,
         nullptr, nullptr, hInst, &state
@@ -559,6 +561,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 return;
             }
+            if (json.find(L"RBC_SET_TRANSLUCENCY") != std::wstring::npos) {
+                const float t = std::clamp(ExtractJsonFloat(json, L"value", 0.35f), 0.10f, 0.85f);
+                state.renderer.SetUserTranslucency(t);
+                RenderOneFrame(state, hwnd, true, false);
+                return;
+            }
             auto parsed = ParseGlassRoiMessage(json);
             if (!parsed.empty()) {
                 static bool s_sentInitialWinState = false;
@@ -575,7 +583,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     )) {
         MessageBoxW(hwnd,
                     L"未找到 WebView2Loader.dll，无法在透明窗口内加载控制台界面。\n将为您在默认浏览器中打开 http://127.0.0.1:5199/。",
-                    L"RAMBlockCache V11.0.100", MB_ICONWARNING | MB_OK);
+                    L"RAMBlockCache V11.0.300", MB_ICONWARNING | MB_OK);
         ShellExecuteW(hwnd, L"open", L"http://127.0.0.1:5199/", nullptr, nullptr, SW_SHOWNORMAL);
     }
 

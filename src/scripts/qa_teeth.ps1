@@ -78,7 +78,7 @@ New-MutantCache
 # 同构（该模式在本机中文路径下长期验证可靠）。
 function Build-Side($tag, $flushSrc, $testsrc) {
     $exe = Join-Path $qa4 "$tag.exe"
-    if (Test-Path $exe) { Remove-Item -Force $exe }
+    if ([System.IO.File]::Exists($exe)) { [System.IO.File]::Delete($exe) }
     $log = Join-Path $qa4 "build_$tag.log"
     # [142] 引擎已拆为 6 个 TU；固定侧用 src/core/cache_flush.c，
     # 变异侧用 build\qa4\cache_flush_mut.c，其余 TU 两侧一致。

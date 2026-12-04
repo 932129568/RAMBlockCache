@@ -6,7 +6,7 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 311**
+> **下一个可用编号 = 312**
 
 ---
 
@@ -1193,6 +1193,93 @@ zip    : dist\RAMBlockCache_V11_0_Offline_Setup.zip   28,365,067 B (27.1 MB)
 
 - 界面**仍是停的**（打包前停了 host/daemon）；要看得双击 `RB-v11-start.cmd`
 - 驱动未变（`edd565b4` 运行中）
+
+---
+
+## §0.24 v11.0.300 覆盖 + 包内 4 处缺陷修复 + 端到端验证（2026-12-05 03:24）
+
+用户令「覆盖」→「第 3 处那个错位先改过来，别影响别处」→「签名部署」→「现在重启，先别等」
+→「现在打开界面看看」→「就这样收工，把这次验证结果整理成文档，带源码提交」。
+
+**完整报告 = `deliverables/311-v11-0-300-overwrite-defect-fixes-and-e2e-verification-2026-12-05.md`**
+
+### 覆盖：26 个（456 相同 / 2 个 .pyc 跳过）
+
+| 类别 | 内容 |
+|---|---|
+| 版本号同长度替换（6） | `100`→`300`：Cargo.toml / version.h / package.json / README / INF / CMakeLists |
+| **内核（4）** | **`cache_read.c` +34 行新路径**（4K 单子块快路径）/ `cache_internal.h` +208 / `cache.c` +35 / `rbpref.c` −1 |
+| 前端（9） | `App.tsx` **+5,678** / `liquid-glass-v11.css` **+2,643** / Benefit +1,738 / Settings +1,079 / Status +1,034 / Diagnostics +830 / settings-features +581 / benefit-charts +395 / icons +25 |
+| 宿主 / 脚本（7） | `main.cpp` +462 / dcomp −2 / check_signature +30 / qa_geom_gate +62 / qa_teeth +23 / sync_setup_hash +15 / payload 模板 |
+
+### 🔴 包内 4 处编译缺陷（首次 `npm run build` 直接失败，8 个 TS 错误）
+
+| # | 位置 | 问题 | 修复 | 依据 |
+|---|---|---|---|---|
+| 1 | `BenefitPage.tsx:5` | import 缺 `Button, Icons` | 补进 import | `@components/ui` 的 `export * from './icons'` / `'./controls'` |
+| 2 | `SettingsPage.tsx:297/303/309` | `reset({...})` 缺 `form.` 前缀 | 3 处改 `form.reset` | 同文件 `:105` / `:150` 即用 `form.reset` |
+| 3 | **`settings-features.tsx:167-179`** | **「快捷添加」块错放进 `L2Manager`**（它用 `entries` 和 3 参数 `call`，两者只在 `ExclManager`） | 整块移到 `ExclManager` | `ExclManager` 里**只有** `entries` 定义，无这段 → 是错位不是重复 |
+| 4 | `icons.tsx:18` | `<svg>` 里 `aria-hidden="true"`(:9 新增) 与 `aria-hidden`(:18 旧) 重复 | 删 :18 | 保留作者新增写法 |
+
+**第 3 处的验证**：相对包内 diff 仅 2 hunk（删 13 插 13）；文件行数 **312 = 312**（纯移动）；`L2Manager` 区间 0 处、`ExclManager:268` 1 处；`npm run build` rc=0。
+
+⇒ 这 4 处**不是包原样**，是本次修复。后续包对比时若已含等价修复，不应视为回退。
+
+### `cache_read.c` 新路径（唯一未闭合的验证缺口）
+
+`/* [V11.0.300 OPT-4K] 单子块（4K/随机读）零循环超快路径 */` —— 加锁→lookup→ref+1→解锁→
+loaded 位→seq 偶检→FENCE→memcpy→FENCE→**复核 seq**→统计→unref，每个失败出口都配 `chunk_unref`。
+
+⚠️ **`tests/core/` 没有该路径的断言用例**（`bench_5g.c:163` 的 `i += 4096` 只是 benchmark 循环）。
+⇒ `RUN_FAIL=0` 只证明**未破坏既有行为**，**不证明新路径正确**。
+
+### 编译 / 回归 / 门禁
+
+| 目标 | 结果 |
+|---|---|
+| driver | `8cd4b55e` / 204,800 B（未签名） |
+| core | **68 编译 / RUN_FAIL=0**（281.7 s） |
+| host | 373,760 B / `3102500c` |
+| daemon | 342,528 B |
+| ctl | ramboostctl 212,992 / rbfeatctl 160,768 |
+| web | **rc=0** / 14 文件 / 1.51 MB（CSS 59,589→**61,778**） |
+| **18 门禁** | **18/18 全绿** |
+
+（中途 `check_repo.py` 因 `cache.obj` 早于 `cache_testhook.inc` 红过一次，重编 core 消除。）
+
+### 签名部署
+
+`8cd4b55e`(204,800 未签名) → **`06e54eb1` / 207,072 B / Valid**（dist = System32）；
+三锚点全 MATCH；`DeploySeq` 66→**67**；`FilterArmed` 0→**1**；`Features\Flags=0`。
+
+### 重启验证（5 项全过）
+
+| # | 判据 | 实测 |
+|---|---|---|
+| 1 | 正常进桌面 | 启动 03:19:47 |
+| 2 | 服务 Running | Start=0 BOOT_START / Driver Started=True |
+| 3 | `FilterArmed=0` | 0；`DeploySeq=DeployAck=67`；`LastBootHealthy=1` |
+| 4 | `System32=06e54eb1` | **06e54eb1… / 207,072 B / Valid** |
+| 5 | `BootReachedUser=1` | **1** |
+
+**关键**：驱动文件 `03:16:49` **早于**系统启动 `03:19:47` ⇒ 新映像确实被加载（上一轮 `edd565b4` 是“文件比启动新”，只是写到磁盘）。无 BugCheck / Kernel-Power。
+
+### 界面与 API（数据可读）
+
+daemon 20108 / host 20712(hwnd 132808) / 5199 LISTENING / WebView2 23 个。
+`/api/health` **driverConnected=true**；`/api/stats` **mode=kernel-active** + `driverStats` 有值；
+`/api/volumes` ok:true / 5 卷。
+
+```
+ReadReq=1 ReadHit=0 ReadBytes=8,192 ReadHitBytes=0
+WriteReq=236 WriteBytes=1,455,104 DirtyBytes=0 WriteBackMode=0
+```
+
+### 遗留（3 条）
+
+- **L-1** 4K 快路径未验证（回归无该断言；当前 `ReadReq=1` 无足够 IO 触发）
+- **L-2** `/api/health` 版本号仍显 `11.0.0`（Cargo.toml 已改 11.0.300）。疑似 `main.rs` 硬编码。**未查证**
+- **L-3** §2.3 那处「快捷添加」的语义归属是推理判断（`entries`/3 参数 `call` 是硬证据，但“该放哪个组件”属产品意图）
 
 ---
 

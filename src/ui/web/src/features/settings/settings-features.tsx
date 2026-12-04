@@ -208,12 +208,12 @@ export function L2Manager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: () 
 export function ExclManager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: () => void }) {
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
-  const call = (op: string, extra?: Record<string, unknown>) => {
+  const call = (op: string, extra?: Record<string, unknown>, targetName?: string) => {
     setBusy(true);
     fetch('/rb/excl', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ op, name, ...extra }),
+      body: JSON.stringify({ op, name: targetName ?? name, ...extra }),
     })
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -263,6 +263,19 @@ export function ExclManager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: (
         >
           加入
         </Button>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px]" style={{ color: 'var(--rbc-text-tertiary)' }}>
+        <span>快捷添加：</span>
+        {['devenv.exe', 'cl.exe', 'rustc.exe', 'chrome.exe', 'obs64.exe'].map((proc) => (
+          <Button
+            key={proc}
+            tone="ghost"
+            disabled={disabled || entries.some((e) => e.toLowerCase() === proc.toLowerCase())}
+            onClick={() => call('add', undefined, proc)}
+          >
+            +{proc}
+          </Button>
+        ))}
       </div>
       <p className="text-[11px]" style={{ color: 'var(--rbc-text-tertiary)' }}>
         当前自定义排除：{entries.length ? entries.join('、') : '（空）'}——命中进程的读写不进缓存。

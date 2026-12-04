@@ -24,7 +24,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$DefaultExpectedSha256 = 'edd565b4c132b97a1b468df53cea2203e574cd7d8a59edfc82b175421525425b'
+$DefaultExpectedSha256 = '06e54eb1921edee0f02f213f5e7db099b854fc2f276be2d98fb86e82e1ea4b0f'
 
 $scriptsDir = $PSScriptRoot
 $root       = Split-Path -Parent $scriptsDir   # = src\

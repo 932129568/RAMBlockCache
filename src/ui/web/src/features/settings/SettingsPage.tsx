@@ -288,6 +288,31 @@ export default function SettingsPage() {
         }
       />
 
+      {/* [V11.0.300] 一键策略预设（仅填充表单待确认，不直接写盘，需点保存生效） */}
+      {cfg && (
+        <div className="rbc-tier-3 flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
+          <span style={{ color: 'var(--rbc-text-secondary)' }}>策略预设：</span>
+          <Button
+            tone="ghost"
+            onClick={() => form.reset({ ...values, Enabled: 1, ReadCacheEnabled: 1, WriteCacheEnabled: 0, WriteBack: 0, AutoMemory: 1 })}
+          >
+            安全直写
+          </Button>
+          <Button
+            tone="ghost"
+            onClick={() => form.reset({ ...values, Enabled: 1, ReadCacheEnabled: 1, WriteCacheEnabled: 1, WriteBack: 1, AutoMemory: 1, ParallelFlush: 4 })}
+          >
+            高性能回写
+          </Button>
+          <Button
+            tone="ghost"
+            onClick={() => form.reset({ ...values, Enabled: 1, ReadCacheEnabled: 1, WriteCacheEnabled: 0, WriteBack: 0, AutoMemory: 0, CacheSizeMB: 512 })}
+          >
+            低内存省电 (512MB)
+          </Button>
+        </div>
+      )}
+
       {posture && (
         <p className="rbc-fade-up text-sm" style={{ color: 'var(--rbc-text-secondary)' }}>
           当前姿态：{posture}

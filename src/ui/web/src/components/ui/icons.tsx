@@ -6,6 +6,7 @@
 function I({ d, size = 17 }: { d: string; size?: number | undefined }) {
   return (
     <svg
+      aria-hidden="true"
       width={size}
       height={size}
       viewBox="0 0 24 24"
@@ -14,7 +15,6 @@ function I({ d, size = 17 }: { d: string; size?: number | undefined }) {
       strokeWidth={1.7}
       strokeLinecap="round"
       strokeLinejoin="round"
-      aria-hidden
     >
       <path d={d} />
     </svg>

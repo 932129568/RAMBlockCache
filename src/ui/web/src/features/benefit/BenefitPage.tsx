@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { RbStats } from '@protocol/types';
 import { getStatsHistory, hasReadTraffic, hasWriteTraffic, type StatsSample } from '@state/stats-history';
-import { AnimatedValue, Badge, PageHeader } from '@components/ui';
+import { AnimatedValue, Badge, Button, Icons, PageHeader } from '@components/ui';
 import { axisOf, Chart, ChartEmpty, DualBarCompare, heatRange, tok } from './benefit-charts';
 import { deriveBenefitVerdict, fmtMB, fmtTime, hitRatePct } from './benefit-facts';
 
@@ -88,7 +88,32 @@ export default function BenefitPage() {
       <PageHeader
         title="缓存收益"
         desc="命中率 / 吞吐 / 分片热力——一切曲线来自 1s 真实采样差值，空态不画假图"
-        actions={<Badge tone={verdict.tone}>{verdict.badge}</Badge>}
+        actions={
+          <div className="flex items-center gap-2">
+            <Badge tone={verdict.tone}>{verdict.badge}</Badge>
+            <Button
+              tone="ghost"
+              ariaLabel="导出收益采样 CSV"
+              icon={<Icons.download size={14} />}
+              disabled={history.length === 0}
+              onClick={() => {
+                const header = '时间,缓存命中_MBps,磁盘直读_MBps,写入_MBps\n';
+                const rows = history.map((s) =>
+                  `${new Date(s.t).toISOString()},${s.hitMBps.toFixed(2)},${s.diskMBps.toFixed(2)},${s.writeMBps.toFixed(2)}`
+                ).join('\n');
+                const blob = new Blob(['\uFEFF' + header + rows], { type: 'text/csv;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `rbc-benefit-${Date.now()}.csv`;
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
+            >
+              导出 CSV
+            </Button>
+          </div>
+        }
       />
 
       {/* 首屏：左结论 + 主数字，右三块 KPI */}
@@ -152,6 +177,14 @@ export default function BenefitPage() {
           diskMBps={lastSample?.diskMBps ?? 0}
           writeMBps={lastSample?.writeMBps ?? 0}
         />
+        {stats && stats.CacheReadLatP50Us > 0 && stats.DiskReadLatP50Us > 0 && (
+          <div className="mt-3 flex flex-wrap items-center gap-4 pt-2 text-xs font-mono" style={{ borderTop: '1px solid var(--rbc-border)', color: 'var(--rbc-text-secondary)' }}>
+            <span>P50 延迟: 缓存 {stats.CacheReadLatP50Us}µs vs 磁盘 {stats.DiskReadLatP50Us}µs ({(stats.DiskReadLatP50Us / stats.CacheReadLatP50Us).toFixed(1)}x 加速)</span>
+            {stats.CacheReadLatP95Us > 0 && stats.DiskReadLatP95Us > 0 && (
+              <span>P95 延迟: 缓存 {stats.CacheReadLatP95Us}µs vs 磁盘 {stats.DiskReadLatP95Us}µs</span>
+            )}
+          </div>
+        )}
       </section>
 
       {/* 趋势：命中率常驻，吞吐细节折叠 */}

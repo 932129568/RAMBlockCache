@@ -196,7 +196,7 @@ function Test-AsanRuntime([string]$bin, [string]$exe) {
     $e = Join-Path $AsanStage 'vcprobe.err'
     $rc = Run-Native $exe @('4','6','20261106','8192') $o $e
     $txt = Read-Both $o $e
-    Remove-Item $o,$e -Force -ErrorAction SilentlyContinue
+    foreach ($tf in @($o,$e)) { try { if ([System.IO.File]::Exists($tf)) { [System.IO.File]::Delete($tf) } } catch { } }
     if (($rc -eq 0) -and ($txt -match 'RESULT: PASS') -and ($txt.Length -gt 0)) { return $true }
     return $false
   } finally { $env:PATH = $saved }

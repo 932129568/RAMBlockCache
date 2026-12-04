@@ -60,7 +60,9 @@ struct rb_chunk *chunk_create(rb_stream *s, rb_u64 start)
     c->data=(unsigned char *)slab_get(&eng->slab, eng->chunk_size);
     if(!c->data){ CORE_FREE(c); return NULL; }
 #if defined(RB_POISON_NEW_CHUNKS) && RB_POISON_NEW_CHUNKS
+#ifdef RB_POISON_NEW_CHUNKS
     memset(c->data,0xA5,(size_t)eng->chunk_size);   /* debug: expose uninit reads */
+#endif
 #endif
     c->start=start;
     c->last_access=RB_ALOAD64(&eng->now_ms);

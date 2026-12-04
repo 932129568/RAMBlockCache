@@ -1,6 +1,6 @@
 [package]
 name = "rbc-bridge-daemon"
-version = "11.0.100"
+version = "11.0.300"
 edition = "2021"
 description = "Zero-dependency single-process native Rust control & telemetry daemon"
 

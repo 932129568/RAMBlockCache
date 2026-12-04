@@ -188,6 +188,23 @@ export default function DiagnosticsPage() {
           <>
             <Badge tone={verdict.tone}>{verdict.badge}</Badge>
             <Button
+              tone="ghost"
+              ariaLabel="复制诊断摘要到剪贴板"
+              onClick={() => {
+                const summary = [
+                  `RAMBlockCache V11.0.300 诊断摘要 (${new Date().toISOString()})`,
+                  `状态: ${verdict.badge} - ${verdict.text}`,
+                  `通道样本: ${verdict.called}/${channels.length} | 失败: ${verdict.failed} | 超SLO: ${verdict.breached} | ERROR日志: ${errLogs}`,
+                ].join('\n');
+                void navigator.clipboard?.writeText(summary).then(
+                  () => toast('ok', '已复制诊断摘要'),
+                  () => toast('warn', '复制失败', '当前环境不支持剪贴板写入'),
+                );
+              }}
+            >
+              复制摘要
+            </Button>
+            <Button
               tone="secondary"
               icon={<Icons.download size={14} />}
               onClick={() => void exportBundle()}

@@ -3,7 +3,7 @@ import type { RbStats, RbVersion, RbVolumeList } from '@protocol/types';
 import { useDriverStore } from '@state/driver-store';
 import StateBar from '@components/StateBar';
 import StripeMatrix from '@components/StripeMatrix';
-import { Badge, Donut, PageHeader, Skeleton, SkeletonCard } from '@components/ui';
+import { Badge, Button, Donut, PageHeader, Skeleton, SkeletonCard } from '@components/ui';
 import { deriveRunState, hitRateBytes, hitRateCount, type RunTone } from './run-state';
 import { AnimatedMB, BudgetGauge, EnvSummary, KpiTile, LatencyTable } from './status-panels';
 
@@ -113,7 +113,35 @@ export default function StatusPage() {
       <PageHeader
         title="运行状态"
         desc="缓存实时状态与健康监控（每 1s 采样，后台标签页自动暂停）"
-        actions={<Badge tone={TONE_TO_BADGE[run.tone]}>{run.badge}</Badge>}
+        actions={
+          <div className="flex items-center gap-2">
+            <Badge tone={TONE_TO_BADGE[run.tone]}>{run.badge}</Badge>
+            <Button
+              tone="ghost"
+              ariaLabel="导出运行状态快照 JSON"
+              onClick={() => {
+                const snap = {
+                  exportedAt: new Date().toISOString(),
+                  phase,
+                  version: versionQuery.data ?? null,
+                  stats,
+                  volumes: volumesQuery.data ?? null,
+                  hitRateBytes: hitBytes,
+                  hitRateCount: hitCount,
+                };
+                const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `rbc-status-${Date.now()}.json`;
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
+            >
+              导出快照
+            </Button>
+          </div>
+        }
       />
 
       {/* 熔断告警独立成条：异常高于一切，不塞进任何卡片里 */}

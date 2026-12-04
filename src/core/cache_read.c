@@ -108,6 +108,40 @@ int rb_read_try_cache(rb_stream *s, rb_u64 offset, void *buf, size_t len)
     eng=s->eng;
     end=offset+len;
     if(end<offset)return 0;
+    /* [V11.0.300 OPT-4K] 单子块（4K/随机读）零循环超快路径 */
+    if(len <= eng->block_size && ((offset & (rb_u64)(eng->block_size - 1u)) + len) <= eng->block_size){
+        rb_u64 cs=(offset & ~eng->chunk_mask);
+        rb_u32 b=bucket_of(cs);
+        rb_u32 si=sub_index(eng,offset);
+        struct rb_chunk *c;
+        uint32_t s1_0;
+        volatile uint32_t *sq;
+        RB_B_RLOCK(&s->bspin[b]);
+        c=chunk_lookup(s,cs);
+        if(!c){ RB_B_RUNLOCK(&s->bspin[b]); return 0; }
+        RB_AADD32(&c->ref,1);
+        RB_B_RUNLOCK(&s->bspin[b]);
+        if((*(volatile uint16_t *)&c->loaded & (uint16_t)(1u<<si))==0){ chunk_unref(eng,c); return 0; }
+        sq=c->seq;
+        s1_0=sq[si];
+        if(s1_0 & 1u){ chunk_unref(eng,c); return 0; }
+        RB_SEQ_FENCE();
+        memcpy(out, c->data+(size_t)(offset-cs), len);
+        RB_SEQ_FENCE();
+        if(sq[si]!=s1_0){ chunk_unref(eng,c); return 0; }
+        RB_AADD32(&c->hits, 1);
+        { rb_u64 now=RB_ALOAD64(&eng->now_ms);
+          if((rb_u64)(now - c->last_access) > 1000)
+              *(volatile rb_u64 *)&c->last_access = now; }
+        RB_AADD64((volatile rb_i64 *)&eng->stripe_rb[stripe_of(cs)].v,(rb_i64)len);
+        chunk_unref(eng,c);
+        { rb_u32 sk=stripe_of(offset);
+          RB_AADD64(&eng->stat_rd_req[sk].v,1);
+          RB_AADD64(&eng->stat_rd_bytes[sk].v,(rb_i64)len);
+          RB_AADD64(&eng->stat_rd_hit[sk].v,1);
+          RB_AADD64(&eng->stat_rd_hitb[sk].v,(rb_i64)len); }
+        return 1;
+    }
     pos=offset;
     while(pos<end){
         rb_u64 cs=(pos & ~eng->chunk_mask);

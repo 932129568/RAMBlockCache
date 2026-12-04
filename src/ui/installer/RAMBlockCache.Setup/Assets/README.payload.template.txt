@@ -2,16 +2,16 @@
  RAMBlockCache V10.5.0  Build 19  完整开发包
 ================================================================
 打包时间 : 2026-11-09
-版本     : 10.4.1.100  (Protocol 9)
+版本     : 10.4.1.300  (Protocol 9)
 （本 README 于 2026-11-09 依 git 历史完好版重建：此前某次锚点同步以 ANSI
   误读 UTF-8 无 BOM 文本，整篇双重编码损毁，见 KNOWN_ISSUES.md I16。）
 ----------------------------------------------------------------
 版本标识说明（两轨并存，非笔误）
 ----------------------------------------------------------------
-  机器版本串 : 10.4.1.100   —— 唯一事实源 src\common\version.h，
+  机器版本串 : 10.4.1.300   —— 唯一事实源 src\common\version.h，
                被工具链(gen_version.ps1)、门禁(check_repo.py)、
                驱动 INF(DriverVer) 与 GET_VERSION 上报共同引用。
-  发布名     : V11.0.100 Build 100 —— 对外称呼，用于 README/UI 标题。
+  发布名     : V11.0.300 Build 300 —— 对外称呼，用于 README/UI 标题。
                （由 version.h 的 RB_RELEASE_* 宏显式定义，与机器版本解耦）
   两者对应关系：Build 号一致(19)；改版本请只改 version.h，
   并同步 DriverService.cs 的 ExpectedDriverVer。

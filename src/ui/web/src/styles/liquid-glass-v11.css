@@ -115,6 +115,17 @@ html.rbc-host-transparent .rbc-app-bg {
   --rbc-border-strong: rgba(15, 23, 42, 0.22);
 }
 
+html.rbc-host-transparent[data-rbc-polarity='dark'] {
+  --rbc-text-primary: #f8fafc;
+  --rbc-text-secondary: #cbd5e1;
+  --rbc-text-tertiary: #94a3b8;
+  --rbc-border: rgba(255, 255, 255, 0.14);
+  --rbc-border-strong: rgba(255, 255, 255, 0.24);
+  --rbc-bg-surface: rgba(30, 41, 59, 0.62);
+  --rbc-bg-surface-hover: rgba(51, 65, 85, 0.72);
+  --rbc-bg-input: rgba(15, 23, 42, 0.55);
+}
+
 html.rbc-host-transparent[data-rbc-polarity='dark'] .rbc-app-bg {
   background: rgba(12, 18, 30, 0.44) !important;
   --rbc-text-primary: #f8fafc;
@@ -162,4 +173,61 @@ html.rbc-host-transparent[data-rbc-polarity='dark'] .rbc-card > div[class*="bg-"
 html.rbc-host-transparent * {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+}
+
+/* 3-tier live glass translucency presets (通透 / 均衡 / 护眼) */
+html.rbc-host-transparent[data-rbc-glass-preset='clear'] .rbc-app-bg {
+  background: rgba(244, 247, 252, 0.18) !important;
+}
+html.rbc-host-transparent[data-rbc-glass-preset='clear'] .rbc-section,
+html.rbc-host-transparent[data-rbc-glass-preset='clear'] .rbc-card {
+  background: rgba(255, 255, 255, 0.42) !important;
+}
+html.rbc-host-transparent[data-rbc-polarity='dark'][data-rbc-glass-preset='clear'] .rbc-app-bg {
+  background: rgba(12, 18, 30, 0.24) !important;
+}
+html.rbc-host-transparent[data-rbc-polarity='dark'][data-rbc-glass-preset='clear'] .rbc-section,
+html.rbc-host-transparent[data-rbc-polarity='dark'][data-rbc-glass-preset='clear'] .rbc-card {
+  background: rgba(20, 29, 46, 0.46) !important;
+}
+
+html.rbc-host-transparent[data-rbc-glass-preset='privacy'] .rbc-app-bg {
+  background: rgba(244, 247, 252, 0.68) !important;
+}
+html.rbc-host-transparent[data-rbc-glass-preset='privacy'] .rbc-section,
+html.rbc-host-transparent[data-rbc-glass-preset='privacy'] .rbc-card {
+  background: rgba(255, 255, 255, 0.82) !important;
+}
+html.rbc-host-transparent[data-rbc-polarity='dark'][data-rbc-glass-preset='privacy'] .rbc-app-bg {
+  background: rgba(12, 18, 30, 0.74) !important;
+}
+html.rbc-host-transparent[data-rbc-polarity='dark'][data-rbc-glass-preset='privacy'] .rbc-section,
+html.rbc-host-transparent[data-rbc-polarity='dark'][data-rbc-glass-preset='privacy'] .rbc-card {
+  background: rgba(20, 29, 46, 0.84) !important;
+}
+
+html.rbc-host-transparent .rbc-section,
+html.rbc-host-transparent .rbc-card {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 18px rgba(15, 23, 42, 0.08);
+}
+
+/* Compact layout density & accent theme variants */
+html[data-rbc-compact='1'] main > div {
+  padding: 0.75rem !important;
+  gap: 0.75rem !important;
+}
+html[data-rbc-compact='1'] .rbc-card,
+html[data-rbc-compact='1'] .rbc-section {
+  padding: 0.75rem !important;
+}
+
+html[data-rbc-accent='azure'] {
+  --rbc-accent: #0f86e0;
+  --rbc-accent-subtle: rgba(15, 134, 224, 0.14);
+  --rbc-accent-border: rgba(15, 134, 224, 0.36);
+}
+html[data-rbc-accent='emerald'] {
+  --rbc-accent: #10b981;
+  --rbc-accent-subtle: rgba(16, 185, 129, 0.14);
+  --rbc-accent-border: rgba(16, 185, 129, 0.36);
 }

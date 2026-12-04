@@ -223,7 +223,13 @@ typedef struct _RB_FLUSH_COUNTERS {
  * 复核 seq 不变。x64 硬件 load-load 不重排，只需编译器屏障；MSVC 驱动
  * 构建 /volatile:ms（volatile 读=acquire 写=release）已足；gcc 用
  * __atomic_thread_fence。 */
-#ifdef RB_KERNEL_BUILD
+#if defined(_M_AMD64) || defined(__x86_64__)
+  #if defined(_MSC_VER)
+    #define RB_SEQ_FENCE() _ReadWriteBarrier()
+  #else
+    #define RB_SEQ_FENCE() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+  #endif
+#elif defined(RB_KERNEL_BUILD)
   #define RB_SEQ_FENCE()   KeMemoryBarrier()
 #elif defined(_MSC_VER)
   #define RB_SEQ_FENCE()   MemoryBarrier()
@@ -291,7 +297,7 @@ static __inline void RB_BACKOFF(unsigned spin)
   #define EXCL_TRY(s)    (__sync_val_compare_and_swap(&(s)->excl_busy,0,1)==0)
   #define EXCL_REL(s)    __sync_lock_release(&(s)->excl_busy)
 #endif
-#define RB_NBUCKETS 16384
+#define RB_NBUCKETS 32768
 #define RB_NSTRIPES 64
 /* [D2] chain 分片数（per-stream 链锁/LRU/dirty 链表分片；详见 chain_of 注释） */
 #define RB_CHAIN_SHARDS 16

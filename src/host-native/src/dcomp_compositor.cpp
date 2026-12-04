@@ -68,11 +68,9 @@ bool DCompCompositor::Initialize(HWND hwnd, uint32_t width, uint32_t height, boo
         FAILED(dcompDevice_->CreateVisual(&webVisual_)) || !webVisual_) {
         return false;
     }
-
     if (FAILED(glassVisual_->SetContent(swapChain_.Get()))) return false;
     glassVisual_->SetOffsetX(0.0f);
     glassVisual_->SetOffsetY(0.0f);
-
     if (FAILED(rootVisual_->AddVisual(glassVisual_.Get(), FALSE, nullptr)) ||
         FAILED(rootVisual_->AddVisual(webVisual_.Get(), TRUE, glassVisual_.Get())) ||
         FAILED(dcompTarget_->SetRoot(rootVisual_.Get())) ||

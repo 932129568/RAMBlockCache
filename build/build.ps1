@@ -774,6 +774,22 @@ function Build-HostNativeV11 {
             if ($rc -ne 0) { Fail "host-native-v11 compile failed: $c" }
             $objs += $obj
         }
+        # [2026-12-05] app.rc -> app.res：链接后 exe 才带图标（此前 app.ico/app.rc
+        # 是死资源，build.ps1 里没有 rc.exe 调用，exe 不带任何资源段）。
+        # rc.exe 取与 fxc 同一 SDK 版本；rc 对 ICON 的相对路径按 cwd 解析，
+        # 故先 Push 到 src 目录再编（app.rc 内写的是 "app.ico"）。
+        $appRc = Join-Path $wd 'src\app.rc'
+        if (Test-Path -LiteralPath $appRc) {
+            $rcExe = Join-Path $WinSdk "bin\$SdkVer\x64\rc.exe"
+            Assert-Path $rcExe 'rc.exe (icon resource compiler)'
+            $appRes = Join-Path $od 'app.res'
+            Push-Location (Join-Path $wd 'src')
+            try {
+                $rc = Invoke-Native $rcExe (@('/nologo', "/fo$appRes", 'app.rc')) (Join-Path $env:TEMP 'rbc-v11-rc.log')
+            } finally { Pop-Location }
+            if ($rc -ne 0) { Fail 'host-native-v11 resource compile failed (app.rc)' }
+            $objs += $appRes
+        }
         $exe = Join-Path $od 'RAMBlockCacheHost.exe'
         $libs = @('d3d11.lib','dxgi.lib','dcomp.lib','dwmapi.lib','d3dcompiler.lib','winhttp.lib','shell32.lib','user32.lib','gdi32.lib','ole32.lib','oleaut32.lib','shcore.lib','advapi32.lib','psapi.lib','windowscodecs.lib','runtimeobject.lib','version.lib')
         if ($wv2Lib) { $libs += $wv2Lib }

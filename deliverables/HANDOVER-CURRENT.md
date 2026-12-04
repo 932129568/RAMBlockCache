@@ -673,6 +673,56 @@ v10 新增 `app.ico`（25 KB）+ `app.rc`（`101 ICON "app.ico"`），但：
 
 ---
 
+## §0.16 图标接入构建（2026-12-05 01:1x）
+
+用户令「图标接上，加 rc.exe 那步」。§0.15 的发现 2 已闭环。
+
+### 改动：`build/build.ps1` host-native-v11 段（link 之前插入 rc 编译）
+
+```powershell
+# [2026-12-05] app.rc -> app.res：链接后 exe 才带图标
+# rc.exe 取与 fxc 同一 SDK 版本；rc 对 ICON 的相对路径按 cwd 解析，
+# 故先 Push 到 src 目录再编（app.rc 内写的是 "app.ico"）。
+$appRc = Join-Path $wd 'src\app.rc'
+if (Test-Path -LiteralPath $appRc) {
+    $rcExe = Join-Path $WinSdk "bin\$SdkVer\x64\rc.exe"
+    Assert-Path $rcExe 'rc.exe (icon resource compiler)'
+    $appRes = Join-Path $od 'app.res'
+    Push-Location (Join-Path $wd 'src')
+    try {
+        $rc = Invoke-Native $rcExe (@('/nologo', "/fo$appRes", 'app.rc')) (Join-Path $env:TEMP 'rbc-v11-rc.log')
+    } finally { Pop-Location }
+    if ($rc -ne 0) { Fail 'host-native-v11 resource compile failed (app.rc)' }
+    $objs += $appRes
+}
+```
+
+**两个必须注意的点**（都是踩过才知道的）：
+
+1. **`rc.exe` 名与脚本已有的 `$rc` 变量冲突**——脚本里 `$rc` 是 cl/link 的返回码。
+   故变量名用 `$rcExe`，否则会把路径写进返回码变量、后续 `-ne 0` 判断永远为真。
+2. **rc 对 `ICON "app.ico"` 的相对路径按 cwd 解析**，不是按 `.rc` 所在目录。
+   `app.rc` 位于 `src\host-native\src\`，而构建 cwd 是 `src\host-native\`，
+   直接编会报 `RCC1010 cannot open file app.ico`。必须先 `Push-Location` 到 `src`。
+
+### 验证
+
+| 判据 | 接入前 | **接入后** |
+|---|---|---|
+| exe 体积 | 347,648 B | **373,248 B**（+25,600，≈ app.ico 的 25,015 B + 资源头） |
+| `.rsrc` 段 | 无 | **有**：`59000 [6358] RVA [size] of Resource Directory` |
+| sha256 | `3af7212b…` | **`99fd0b08…`** |
+| 启动 | 正常 | **hwnd=3738204 / 98.0 MB / 21 个 WebView2 / 无 `Id=1000`** |
+
+独立预验：`rc.exe /nologo /fo app_test.res app.rc`（cwd=src）→ `rc=0`，产物 25,272 B。
+
+### 未做
+
+- **未提交**（用户只说「图标接上」，未说提交）
+- 未签名、未部署；driver 未变
+
+---
+
 ## §1 当前任务与进度
 
 | 子任务 | 状态 | 验收判据 | 证据 |

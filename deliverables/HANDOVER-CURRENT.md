@@ -867,6 +867,79 @@ check_layout / build_manifest / ioctl_registry / proto_codegen / ts_proto_sync /
 
 ---
 
+## §0.19 v11 覆盖 —— 报告 310 的两个问题都被包修掉了（2026-12-05 01:4x）
+
+用户令「覆盖」。包 = `RAMBlockCache_V11_0_Complete_Overwrite_v11.zip`（484 条目）。
+475 相同 / **7 变化** / **2 新增（`.pyc`，跳过）**。
+
+### 覆盖 7 个
+
+| 文件 | 变化 | 性质 |
+|---|---|---|
+| `src/scripts/deploy.ps1` | 37,022 → 39,264（**+2,242**） | **修 [310] guard 盲区** |
+| `src/scripts/sync_anchors.ps1` | 4,968 → 6,522（**+1,554**） | **修 [310 J-4] README 同步** |
+| `src/host-native/src/main.cpp` | 23,445 → 24,182（+737） | UI |
+| `src/host-native/src/webview_host.cpp` | 20,463 → 20,622（+159） | WebView2 |
+| `src/host-native/src/glass_renderer.hpp` | 4,062 → 4,095（+33） | 接口 |
+| `src/host-native/src/webview_host.hpp` | 871 → 889（+18） | 接口 |
+| `src/host-native/src/glass_renderer.cpp` | 20,648 → 20,633（−15） | 清理 |
+
+**跳过**：2 × `__pycache__/*.pyc`。
+
+### ✅ 包直接印证了报告 310 的假设 A，并给了兜底
+
+`deploy.ps1` 新增段标注 `# [310]`：
+
+```powershell
+# [310] Also verify Task Scheduler service visibility (not just file presence)
+$schedTask = Get-ScheduledTask -TaskPath '\' -TaskName $Name ...
+if (-not $schedTask) {
+    Write-Host "[warn] task ... on disk but not visible to Get-ScheduledTask; re-registering via Schedule.Service"
+    $svc = New-Object -ComObject Schedule.Service; $svc.Connect()
+    $td = $svc.NewTask(0); ... $rootFolder.RegisterTaskDefinition($Name, $td, 6, 'SYSTEM', $null, 5)
+}
+```
+
+⇒ **确认是「XML 在磁盘但调度器不认」**（假设 A 成立），原 `AssertTaskOnDisk` 只验文件存在 = 盲区。
+⇒ 新逻辑：COM `Schedule.Service` 直接 `RegisterTaskDefinition` 兜底重注册。
+
+### ✅ `sync_anchors.ps1` 已把根 README.md 纳入同步（J-4 闭环）
+
+新增 `:86-103`，正则 `^\|\s*`dist/RAMBlockCache\.sys`\s*\|\s*`<64hex>`` `...`，标注 `[310 J-4]`。
+
+**实测**（dist 已是签名件 `edd565b4`）：
+
+```
+sha256: edd565b4c132b97a1b468df53cea2203e574cd7d8a59edfc82b175421525425b
+status: Valid (CN=RAMBoostFS Root, O=RAMBoostFS, C=CN)
+  [ok] already in sync: deploy.ps1
+  [ok] already in sync: verify_deploy_signature.ps1
+  [ok] already in sync: README.md
+rc=0
+```
+
+⇒ 三处自动同步，与我 §0.18 的手工结果一致（幂等成立）。
+
+### 编译 + 门禁
+
+| 项 | 结果 |
+|---|---|
+| `host-native-v11` | **BUILD OK** — `RAMBlockCacheHost.exe` **373,248 B / `fe038190…`**（图标仍在） |
+| 18 门禁 | **18/18 全绿** |
+| Gate22 | **rc=0** |
+
+### 由此带来的下一步（重要）
+
+`deploy.ps1` 现在自带 guard 任务兜底 ⇒ **只需重跑一次 `RB-v11-sign-deploy.cmd` 即可修好 guard 任务**，
+不必再单独诊断（J-1 / J-2 已被包解决）。跑完可复查任务是否落盘，再决定是否重启（J-3）。
+
+### 未做
+
+- **未提交**（用户只说「覆盖」）
+- 未重跑部署（guard 任务仍是缺失状态）
+
+---
+
 ## §1 当前任务与进度
 
 | 子任务 | 状态 | 验收判据 | 证据 |

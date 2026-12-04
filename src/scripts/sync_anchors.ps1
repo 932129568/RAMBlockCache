@@ -83,5 +83,35 @@ foreach ($f in $targets) {
         Write-Host "  [FAIL] read-back mismatch: $f"; $bad = 1
     }
 }
+# [310 J-4] Sync root README.md table row: | `dist/RAMBlockCache.sys` | `<64hex>` ...
+$readme = Join-Path $root "README.md"
+if (-not (Test-Path -LiteralPath $readme)) {
+    Write-Host "  [FAIL] missing root README.md: $readme"; $bad = 1
+} else {
+    $rBytes = [IO.File]::ReadAllBytes($readme)
+    $rBom = ($rBytes.Length -ge 3 -and $rBytes[0] -eq 0xEF -and $rBytes[1] -eq 0xBB -and $rBytes[2] -eq 0xBF)
+    $rText = [IO.File]::ReadAllText($readme, [System.Text.Encoding]::UTF8)
+    $rRx = [regex]'(?m)^(?<pre>\|\s*`dist/RAMBlockCache\.sys`\s*\|\s*`)(?<old>[0-9a-fA-F]{64})(?<post>`.*)$'
+    $rm = $rRx.Match($rText)
+    if (-not $rm.Success) {
+        Write-Host "  [FAIL] no dist/RAMBlockCache.sys hash row in $readme"; $bad = 1
+    } else {
+        $rOld = $rm.Groups['old'].Value.ToLower()
+        if ($rOld -eq $hash) {
+            Write-Host "  [ok] already in sync: $readme"
+        } else {
+            $rNew = $rRx.Replace($rText, { param($mm) $mm.Groups['pre'].Value + $hash + $mm.Groups['post'].Value })
+            $rEnc = New-Object System.Text.UTF8Encoding($rBom)
+            [IO.File]::WriteAllText($readme, $rNew, $rEnc)
+            Write-Host ("  [ok] updated {0}: {1} -> {2}" -f $readme, $rOld, $hash)
+        }
+        $rBack = [IO.File]::ReadAllText($readme, [System.Text.Encoding]::UTF8)
+        $rmBack = $rRx.Match($rBack)
+        if (-not $rmBack.Success -or $rmBack.Groups['old'].Value.ToLower() -ne $hash) {
+            Write-Host "  [FAIL] read-back mismatch: $readme"; $bad = 1
+        }
+    }
+}
 if ($bad -ne 0) { Write-Host '=== anchors NOT synced ==='; exit 1 }
 Write-Host "=== anchors synced + read-back verified. Now run: powershell -File src\scripts\deploy.ps1 (or deploy.cmd), then reboot ==="
+

@@ -18,6 +18,7 @@ public:
                     const std::wstring& initialUrl, MessageCallback onMessage);
     void Shutdown();
     void Resize(uint32_t width, uint32_t height);
+    void Focus();
     void PostJsonMessage(const std::wstring& jsonPayload);
     void ForwardMouseMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     bool IsReady() const noexcept { return ready_; }

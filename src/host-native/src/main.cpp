@@ -289,6 +289,25 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (wParam == TRUE) return 0;
         break;
     }
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+            mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+            mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+            mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+        }
+        mmi->ptMinTrackSize.x = 720;
+        mmi->ptMinTrackSize.y = 480;
+        return 0;
+    }
+    case WM_SETFOCUS: {
+        if (state) state->webview.Focus();
+        return 0;
+    }
     case WM_HOTKEY: {
         if (state && wParam == 1) {
             state->compositor.SetCaptureExclusion(!state->compositor.IsCaptureExcluded());

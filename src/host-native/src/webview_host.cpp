@@ -385,6 +385,12 @@ void WebViewHost::Shutdown() {
     }
 }
 
+void WebViewHost::Focus() {
+    if (impl_->controller && ready_) {
+        impl_->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    }
+}
+
 void WebViewHost::Resize(uint32_t width, uint32_t height) {
     if (impl_->controller && width > 0 && height > 0) {
         RECT bounds{ 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };

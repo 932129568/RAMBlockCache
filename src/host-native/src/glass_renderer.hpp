@@ -56,6 +56,7 @@ private:
     QualityTier tier_ = QualityTier::Standard;
     float userTranslucency_ = 0.35f;
     bool pipelineReady_ = false;
+    bool blurPopulated_ = false;
     bool cardsDirty_ = true;
     bool waveActive_ = false;
     float waveIdleTimer_ = 0.0f;

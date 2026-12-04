@@ -578,7 +578,7 @@ try {
     # C:\Windows\System32\Tasks\<name> 的真实磁盘 XML，并核对动作里引用的脚本。
     # 任务 XML 为 UTF-16LE（带 FF FE BOM），不能假定 Get-Content 的默认编码。
     $AssertTaskOnDisk = {
-        param([string]$Name, [string]$MustReference)
+        param([string]$Name, [string]$MustReference, [string]$ScriptPath, [string]$TriggerKind)
         $disk = Join-Path $env:SystemRoot "System32\Tasks\$Name"
         if (-not (Test-Path -LiteralPath $disk)) {
             throw "task ${Name}: Register-ScheduledTask returned success but no on-disk XML at $disk"
@@ -589,12 +589,53 @@ try {
         $hit = ($u.IndexOf($MustReference, [System.StringComparison]::Ordinal) -ge 0) -or
                ($a.IndexOf($MustReference, [System.StringComparison]::Ordinal) -ge 0)
         if (-not $hit) {
-            # 失败代价不对称：这里抛异常会触发 deploy 回滚，把一次**成功**的部署
-            # 撤掉（还原 UpperFilters/服务配置）。因此内容匹配只作 WARN 取证，
-            # 存在性才是硬门（"报 ok 但其实没建"才是 N-146-8 的本体）。
             Write-Host ("  [!!] task {0}: on-disk XML does not contain '{1}' -- inspect {2}" -f $Name, $MustReference, $disk) -ForegroundColor Yellow
         } else {
             Write-Host ('[ok] task {0} verified on disk ({1} B, references {2})' -f $Name, $bytes.Length, $MustReference)
+        }
+
+        # [310] Also verify Task Scheduler service visibility (not just file presence)
+        $schedTask = $null
+        try {
+            $schedTask = Get-ScheduledTask -TaskPath '\' -TaskName $Name -ErrorAction Stop
+        } catch {
+            try { $schedTask = Get-ScheduledTask -TaskName $Name -ErrorAction Stop } catch { $schedTask = $null }
+        }
+        if (-not $schedTask) {
+            Write-Host ("  [warn] task {0} on disk but not visible to Get-ScheduledTask; re-registering via Schedule.Service COM..." -f $Name) -ForegroundColor Yellow
+            try {
+                $svc = New-Object -ComObject Schedule.Service
+                $svc.Connect()
+                $rootFolder = $svc.GetFolder('\')
+                $td = $svc.NewTask(0)
+                $td.Principal.UserId = 'NT AUTHORITY\SYSTEM'
+                $td.Principal.LogonType = 5
+                $td.Principal.RunLevel = 1
+                $td.Settings.Enabled = $true
+                $td.Settings.AllowDemandStart = $true
+                $trigType = if ($TriggerKind -eq 'Startup') { 8 } else { 9 }
+                $trg = $td.Triggers.Create($trigType)
+                $trg.Enabled = $true
+                $act = $td.Actions.Create(0)
+                $act.Path = 'powershell.exe'
+                $act.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
+                $rootFolder.RegisterTaskDefinition($Name, $td, 6, 'SYSTEM', $null, 5) | Out-Null
+                $schedTask = Get-ScheduledTask -TaskName $Name -ErrorAction Stop
+            } catch {
+                throw "task ${Name}: present on disk at $disk but Task Scheduler cannot see/register it: $($_.Exception.Message)"
+            }
+        }
+        if (-not $schedTask) {
+            throw "task ${Name}: still missing from Task Scheduler after COM fallback"
+        }
+        Write-Host ('[ok] task {0} visible in Task Scheduler (state={1})' -f $Name, $schedTask.State)
+    }
+
+    foreach ($staleName in @('RAMBoostBootGuard', 'RAMBoostLogonDisarm')) {
+        try { Unregister-ScheduledTask -TaskName $staleName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+        $staleDisk = Join-Path $env:SystemRoot "System32\Tasks\$staleName"
+        if (Test-Path -LiteralPath $staleDisk) {
+            try { Remove-Item -LiteralPath $staleDisk -Force -ErrorAction SilentlyContinue } catch { }
         }
     }
 
@@ -602,15 +643,15 @@ try {
         -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$bgPath`""
     $trg1 = New-ScheduledTaskTrigger -AtStartup
     $prin = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask -TaskName 'RAMBoostBootGuard' -Action $act1 -Trigger $trg1 -Principal $prin -Force | Out-Null
-    & $AssertTaskOnDisk 'RAMBoostBootGuard' 'boot_guard.ps1'
+    Register-ScheduledTask -TaskPath '\' -TaskName 'RAMBoostBootGuard' -Action $act1 -Trigger $trg1 -Principal $prin -Force | Out-Null
+    & $AssertTaskOnDisk 'RAMBoostBootGuard' 'boot_guard.ps1' $bgPath 'Startup'
     Write-Host '[ok] scheduled task RAMBoostBootGuard registered (SYSTEM, AtStartup)'
 
     $act2 = New-ScheduledTaskAction -Execute 'powershell.exe' `
         -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ldPath`""
     $trg2 = New-ScheduledTaskTrigger -AtLogOn
-    Register-ScheduledTask -TaskName 'RAMBoostLogonDisarm' -Action $act2 -Trigger $trg2 -Principal $prin -Force | Out-Null
-    & $AssertTaskOnDisk 'RAMBoostLogonDisarm' 'logon_disarm.ps1'
+    Register-ScheduledTask -TaskPath '\' -TaskName 'RAMBoostLogonDisarm' -Action $act2 -Trigger $trg2 -Principal $prin -Force | Out-Null
+    & $AssertTaskOnDisk 'RAMBoostLogonDisarm' 'logon_disarm.ps1' $ldPath 'Logon'
     Write-Host '[ok] scheduled task RAMBoostLogonDisarm registered (SYSTEM, AtLogOn)'
 
     # --- 6. Post-copy verification of the deployed copy ---

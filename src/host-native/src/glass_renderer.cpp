@@ -245,6 +245,7 @@ bool GlassRenderer::Initialize(ID3D11Device* device, ID3D11DeviceContext* contex
         device_->CreateUnorderedAccessView(waveTex_[i].Get(), nullptr, &waveUav_[i]);
     }
 
+    blurPopulated_ = false;
     pipelineReady_ = true;
     return true;
 }
@@ -371,8 +372,7 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
 
     const uint32_t expectedBlurW = std::max(1u, screenW / 4);
     const uint32_t expectedBlurH = std::max(1u, screenH / 4);
-    static bool s_blurPopulated = false;
-    const bool needBgCompute = desktopDirtyIntersected || !s_blurPopulated || !blurTexA_ || blurW_ != expectedBlurW || blurH_ != expectedBlurH;
+    const bool needBgCompute = desktopDirtyIntersected || !blurPopulated_ || !blurTexA_ || blurW_ != expectedBlurW || blurH_ != expectedBlurH;
     ID3D11ShaderResourceView* activeBlurSrv = desktopSrv;
     if (EnsureBlurTargets(screenW, screenH)) {
         if (needBgCompute) {
@@ -403,7 +403,7 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
                 context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
                 context_->CSSetShaderResources(0, 1, &nullSrv);
             }
-            s_blurPopulated = true;
+            blurPopulated_ = true;
         }
         activeBlurSrv = blurSrvB_.Get();
     }

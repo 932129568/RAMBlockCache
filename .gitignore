@@ -131,6 +131,7 @@ deliverables/*
 # [2026-12-04] 例外：V11 宿主启动崩溃根因报告与配套启动器需入库（用户明确要求
 # 随代码一起推送）。其余 deliverables 仍遵守「GitHub 只作源码镜像」政策。
 !deliverables/309-*.md
+!deliverables/310-*.md
 !deliverables/RB-v11-open-console.cmd
 !deliverables/RB-v11-start.cmd
 !deliverables/RB-diag-guard.cmd

@@ -1033,7 +1033,7 @@ Parameters:
   FilterArmed=0  DeploySeq=66  DeployAck=66  BootFailCount=0
   LastBootHealthy=1  BootReachedUser=1  BootSeq=15
   BlockSize=4096（白名单内）  WriteBack=0  CachePagingIo=0
-  CacheSizeMB=0  Enabled=1  ResumeLetters=D  InstallLocation=D://加速
+  CacheSizeMB=0  Enabled=1  ResumeLetters=D  InstallLocation=D:\加速
 Features\Flags = 0
 UpperFilters   = volsnap,RAMBlockCache
 ```
@@ -1047,6 +1047,75 @@ BOOT_START 加载成功，两个 guard 任务均执行，武装状态被正确�
 ### 无崩溃
 
 本次启动以来 System 日志无 `Kernel-Power(41)` / `BugCheck` / `WER` 错误。
+
+---
+
+## §0.22 功能测试 + V11 离线安装包（2026-12-05 02:10）
+
+用户令「先测试功能，然后打包 setup」→「把测试结果和打包信息写进 HANDOVER 推送」。
+
+### 功能测试：6 项全过
+
+前置：用 `deliverables/RB-v11-start.cmd` 自提权启动（daemon 必须管理员才能打开 `\.\RAMBlockCache`；
+非管理员会降级为 `user-mode-standby`，`driverConnected=false`）。
+
+| # | 项目 | 实测 |
+|---|---|---|
+| 1 | daemon 连驱动 | `driverConnected: **true**` / `mode: **kernel-active**` |
+| 2 | `/api/stats` × 30 压测 | **30/30 全 200**，平均 11 ms，全程 `kernel-active` |
+| 3 | 卷枚举 | 5 个卷，**仅 `D:` Attached=1**（其余 C/E/F/N Attached=0） |
+| 4 | **数据完整性** | 写 22 MB 随机 → 读回 **SHA256 逐字节一致** |
+| 5 | IO 统计正确性 | `Δ WriteBytes = 23,167,488 B` = 实际写入的 **100.4%** |
+| 6 | 崩溃 | **无 BugCheck(1001) / Kernel-Power(41)** |
+
+**两个必须解释清楚的现象（都不是缺陷）**：
+
+1. **`ReadReq` 恒为 1**：读了 23 MB 的 `D:\加速` 下 DLL，读计数不动。
+   原因 = 这些文件早被 V10 运行过，数据在 **Windows 系统文件缓存**里，FSD 不下发 IRP ⇒ 驱动看不到。
+   **要测读路径必须绕过系统缓存**（`FILE_FLAG_NO_BUFFERING`）或读缓存已淘汰的大文件。
+2. **`WriteBytes` 先只涨 6.3 MB，3 秒后补齐到 23.2 MB**：**延迟刷盘**。
+   终值 100.4%（多出的 0.4% 是 NTFS 元数据/日志写）。**不是丢数据。**
+
+`DirtyBytes=0` / `WriteCached=0` / `WbFlush=0` 与 `WriteBack=0`、`CacheSizeMB=0` 一致 ⇒
+当前为**直写透传姿态**，符合 R3 默认安全配置。
+
+### 打包：V11 离线安装包
+
+```
+setup\Build-OfflineInstallerBundle.ps1  →  rc=0，14.3 秒，[1/5]..[5/5] 全过
+产物目录 : dist\RAMBlockCache_V11_0_Offline_Setup   （44 文件 / 2.84 MB）
+产物 ZIP : dist\RAMBlockCache_V11_0_Offline_Setup.zip（1,227,275 B / a451e198…）
+```
+
+**打包必须先停 `RAMBlockCacheHost` + `rbc-bridge-daemon`**，否则 `[1/5]`/`[2/5]` 编译撞
+`LNK1104`（exe 被占用）。停下来后界面会关闭，需重新双击 `RB-v11-start.cmd`。
+
+**关键校验（打包最易出错处）**：
+
+| 项 | 值 |
+|---|---|
+| `driver\RAMBlockCache.sys` | **206,560 B / `edd565b4…` / Valid** |
+| 与 `dist` 一致 | **YES** |
+| 是否误打未签名源码件（204,288 B） | **否** |
+
+Bundle 内容：`bin\`（Host 373,248 / daemon 342,016 / ramboostctl 212,480 / rbfeatctl 160,768）、
+`bin\shaders\`（8 个 .cso）、`bin\shaders_src\`（5 个 .hlsl）、`certs\`、`driver\`（sys+inf）、
+`scripts\`（boot_guard / logon_disarm / offline_rollback）、`setup\`（Install/Uninstall/OneClick×2）、
+`web\`（13 assets + index.html）、`SHA256SUMS.txt`（44 行，逐文件 SHA256）。
+
+### ⚠️ 缺口：包内未带 redist
+
+`setup\redist\` **为空** ⇒ 包内不含 `vc_redist.x64.exe` 与 `MicrosoftEdgeWebview2Setup.exe`。
+本机已有 VC++ v14.51 / WebView2 v158 所以能跑，**目标机可能缺**。
+
+补法：`-IncludeRedistributables` 会从微软官网下载（`:98-108`），但**当前网络 502 不稳**；
+或手动把两个 exe 放入 `setup\redist\` 后重打（`:96-97` 会复制本地 redist）。
+
+### 未做
+
+- **未提交**（用户未说提交）
+- 未补 redist
+- 未测读路径（受系统缓存限制，需换方法）
 
 ---
 

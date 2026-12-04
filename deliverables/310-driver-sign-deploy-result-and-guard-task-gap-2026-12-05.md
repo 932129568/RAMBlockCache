@@ -9,9 +9,38 @@
 
 ## 0. 摘要
 
-签名 + 部署已执行两次（用户手动双击 `RB-v11-sign-deploy.cmd`），**驱动本体 5 项硬指标全部通过**。
+签名 + 部署已执行三次（用户手动双击 `RB-v11-sign-deploy.cmd`），**驱动本体 5 项硬指标全部通过**。
 
-但 **`RAMBoostBootGuard` / `RAMBoostLogonDisarm` 两个计划任务在 211 个任务里查不到**，而按 `deploy.ps1` 的代码，任务注册失败应当抛异常并整体回滚——**部署却没有回滚**。这是本轮唯一未闭环项，需要判断后再决定是否重启。
+> ### ⚠️ 本报告的核心结论已被推翻（2026-12-05 01:46 追加）
+>
+> 原文称「`RAMBoostBootGuard` / `RAMBoostLogonDisarm` 两个计划任务在 211 个任务里查不到」
+> —— **这是误判，任务一直存在**。
+>
+> **管理员上下文实测**（`deliverables\RB-diag-guard.cmd`）：
+>
+> ```
+> [FILE] RAMBoostBootGuard   EXISTS  3,520 B  mtime 2026/12/05 01:44
+> [FILE] RAMBoostLogonDisarm EXISTS  3,532 B  mtime 2026/12/05 01:44
+> TaskName : RAMBoostBootGuard    State : Ready    TaskPath : \
+> TaskName : RAMBoostLogonDisarm  State : Ready    TaskPath : \
+> （另发现第四个任务：RAMBlockCacheBridge）
+> ```
+>
+> **误判原因（方法论错误，非数据错误）**：
+> 本报告的所有 `Get-ScheduledTask` 查询都跑在**非管理员会话**里。这两个任务以 `SYSTEM`
+> 主体注册，默认 ACL 只授予 SYSTEM + Administrators 读权限，**普通用户枚举时根本不出现**。
+> 把「我看不到」当成了「不存在」。
+>
+> **正确判据**（本节即为该判据）：
+> 判断计划任务是否存在，必须在**提权上下文**执行 `Get-ScheduledTask -TaskName <n>`，
+> 或直接读 `C:\Windows\System32\Tasks\<n>`（该目录普通用户 ACCESS DENIED）；
+> 仅凭低权限会话的枚举结果，**不能**得出「不存在」的结论。
+>
+> **连带影响**：包作者基于本报告，在 `deploy.ps1` 里加了 COM `Schedule.Service` 兜底重注册
+> （标注 `# [310]`）。该代码**无害且幂等**，且确实覆盖了「文件在但调度器不认」这一真实场景，
+> 但它是为一个**并不存在的问题**而写的。作为加固保留，不视为缺陷。
+>
+> 下文 §3.2 / §4 / §5 / §6 中与该结论相关的段落**保留原文并标注已更正**，以留下误判轨迹。
 
 ---
 
@@ -51,9 +80,12 @@
 | **服务配置** | `Start=0`（**BOOT_START**）、`Type=1`、`Group=System Bus Extender`、`ImagePath=system32\drivers\RAMBlockCache.sys`、状态 Running | 注册表直读 |
 | **武装基线 + 红线** | `FilterArmed=1`、`DeployAck=0`、`BootFailCount=0`、`LastBootHealthy=0`、`DeploySeq=64→65`、`Features\Flags=**0**`、`UpperFilters=volsnap,RAMBlockCache` | `Seq≠Ack` ⇒ 宽限路径生效；`Flags=0` 满足 R3 |
 
-### 3.2 未通过项（1 项）
+### 3.2 ~~未通过项（1 项）~~ **【已更正：实为误判，见 §0.1】**
 
-**两个 guard 计划任务不存在：**
+> 原文结论「两个 guard 计划任务不存在」**错误**。提权实测两者均 `State=Ready`。
+> 下方内容仅作误判记录保留。
+
+**（原文，未复核 ACL 可见性）两个 guard 计划任务不存在：**
 
 ```
 Get-ScheduledTask 全量 = 211 个任务（工具本身正常，能列出 NVIDIA / OneDrive 等）
@@ -113,7 +145,7 @@ $rx = [regex]'(?m)^(?<pre>.*DefaultExpectedSha256\s*=\s*''?)(?<old>[0-9a-fA-F]{6
 
 ---
 
-## 4. 唯一未闭环项：guard 任务缺失与代码逻辑的冲突
+## 4. ~~唯一未闭环项：guard 任务缺失与代码逻辑的冲突~~ **【已闭环：任务存在，见 §0.1】**
 
 ### 4.1 `deploy.ps1` 应有的行为
 
@@ -172,7 +204,7 @@ if (-not (Test-Path -LiteralPath $disk)) {
 
 ---
 
-## 5. 若现在重启的代价（用于判断，非建议）
+## 5. ~~若现在重启的代价~~ **【已失效：两项保护均在，见 §0.1】**
 
 当前 `DeploySeq=65 ≠ DeployAck=0` ⇒ 驱动走宽限路径，**第一次启动大概率正常**。
 
@@ -187,7 +219,17 @@ if (-not (Test-Path -LiteralPath $disk)) {
 
 ---
 
-## 6. 待判断（4 条）
+## 6. ~~待判断（4 条）~~ **【已全部关闭】**
+
+> **关闭说明**：
+> - **J-1**（是否先诊断）—— 已执行，结论见 §0.1：任务存在。
+> - **J-2**（若为假设 A 的修法）—— 不成立，无需修。包已自带 COM 兜底作为加固保留。
+> - **J-3**（guard 缺失下是否重启）—— 前提消失，**可以正常重启**（保护齐全）。
+> - **J-4**（README 同步）—— 已由 v11 包修复并经实测（三处 `already in sync`），见 HANDOVER §0.19。
+
+**（以下为原文，保留以便追溯）**
+
+
 
 | # | 问题 | 选项 |
 |---|---|---|

@@ -835,7 +835,7 @@ check_layout / build_manifest / ioctl_registry / proto_codegen / ts_proto_sync /
 | 服务 | `Start=0` BOOT_START / `Group=System Bus Extender` / Running |
 | 武装+红线 | `FilterArmed=1` / `DeployAck=0` / `DeploySeq=64→65` / `Features\Flags=0` / `UpperFilters=volsnap,RAMBlockCache` |
 
-### 未闭环：guard 任务缺失（**唯一的阻塞项**）
+### ~~未闭环：guard 任务缺失~~ **【已更正：任务一直存在，见 §0.20】**
 
 `RAMBoostBootGuard` / `RAMBoostLogonDisarm` 在 211 个任务里**查不到**（`Get-ScheduledTask` 工具正常，能列 NVIDIA/OneDrive）。
 
@@ -936,7 +936,59 @@ rc=0
 ### 未做
 
 - **未提交**（用户只说「覆盖」）
-- 未重跑部署（guard 任务仍是缺失状态）
+- ~~未重跑部署（guard 任务仍是缺失状态）~~ **【已更正：任务存在，见 §0.20】**
+
+---
+
+## §0.20 更正 + 签名部署最终状态 —— **可重启**（2026-12-05 01:46）
+
+用户跑 `RB-diag-guard.cmd`（自提权、只读）后定案。**这是对 §0.18/§0.19 与报告 310 的更正。**
+
+### ⚠️ 更正：guard 任务从来就存在，之前是误判
+
+提权实测：
+
+```
+[FILE] RAMBoostBootGuard   EXISTS  3,520 B  mtime 2026/12/05 01:44
+[FILE] RAMBoostLogonDisarm EXISTS  3,532 B  mtime 2026/12/05 01:44
+TaskName : RAMBoostBootGuard    State : Ready    TaskPath : \
+TaskName : RAMBoostLogonDisarm  State : Ready    TaskPath : \
+另有第四个：RAMBlockCacheBridge
+```
+
+**误判原因**：我所有 `Get-ScheduledTask` 查询都跑在**非管理员会话**。两个任务以 `SYSTEM`
+注册，默认 ACL 只给 SYSTEM + Administrators 读 ⇒ **普通用户枚举时根本不出现**。
+把「我看不到」当成「不存在」。
+
+### 🔑 判据纪律（新增，必须遵守）
+
+**判断计划任务是否存在，必须在提权上下文执行，或直读 `C://Windows//System32//Tasks//<n>`**
+（该目录普通用户 ACCESS DENIED）。**低权限会话的枚举结果不能证明「不存在」**。
+这条与「空集不得判 PASS」同源：**权限受限导致的空集，不是空集，是不可见**。
+
+### 最终状态（完整，可重启）
+
+| 项 | 值 |
+|---|---|
+| 驱动 | `System32` = `edd565b4c132b97a…` / 206,560 B / **Valid**（CN=RAMBoostFS Root） |
+| 服务 | `Start=0` BOOT_START / `System Bus Extender` / Running |
+| 武装 | `FilterArmed=1` / `DeployAck=0` / `DeploySeq=66`（Seq≠Ack ⇒ 宽限生效）/ `BootFailCount=0` |
+| boot guard | **Ready**（AtStartup，SYSTEM）⇒ 启动失败可自动退回 `volsnap-only` |
+| logon disarm | **Ready**（AtLogOn，SYSTEM）⇒ 启动成功会清 `FilterArmed` |
+| 红线 | `Features\Flags = 0`；`UpperFilters = volsnap,RAMBlockCache` |
+| 内存映像 | 仍是旧的（启动 22:09 / 文件 01:22）⇒ **需重启才加载新驱动** |
+
+### 重启后应验的四条
+
+1. 正常进桌面（非 WinRE）
+2. `Get-Service RAMBlockCache` = Running
+3. `FilterArmed` 被 `logon_disarm` 清成 **0**
+4. `UpperFilters` 仍是 `volsnap,RAMBlockCache`；`C://ProgramData//RAMBoost//boot_guard.log` 新增今天一行
+
+### 报告 310 已同步更正
+
+`deliverables/310-…-2026-12-05.md` §0 顶部加了更正块，§3.2/§4/§5/§6 均标注更正状态；
+J-1..J-4 **全部关闭**（J-4 由 v11 包修复并实测）。
 
 ---
 

@@ -66,6 +66,6 @@ foreach ($task in @("RAMBoostBootGuard", "RAMBoostLogonDisarm")) {
 # 3) 删服务、删文件
 if ($s) { sc.exe delete RAMBlockCache | Out-Null; Write-Host "[ok] service deleted" }
 $drv = "$env:SystemRoot\System32\drivers\RAMBlockCache.sys"
-if (Test-Path $drv) { Remove-Item $drv -Force; Write-Host "[ok] driver file removed" }
+if (Test-Path $drv) { [System.IO.File]::Delete($drv); Write-Host "[ok] driver file removed" }
 
 Write-Host ">>> DONE. Reboot to fully detach the filter from all volume stacks."

@@ -295,7 +295,7 @@ int cli_bench(int argc, char **argv)
 
     for (i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-passes") && i + 1 < argc) {
-            passes = atoi(argv[++i]);
+            { if (i + 1 >= argc) { fprintf(stderr, "missing arg\n"); return 1; } char *ep = NULL; long pv = strtol(argv[++i], &ep, 10); passes = (ep && *ep == '\0' && pv > 0) ? (int)pv : 1; }
             if (passes < 1) passes = 1;
             if (passes > 8) passes = 8;
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {

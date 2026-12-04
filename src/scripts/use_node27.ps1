@@ -3,6 +3,7 @@
 # Then: node --version ; npm --version ; npm run build
 # npm 12.2.1 prints a known false-positive engines warning on Node 27 alpha.
 # We set npm_config_loglevel=error so that single warning is suppressed.
+$ErrorActionPreference = 'Stop'
 $node27 = if ($env:RBC_NODE27) { $env:RBC_NODE27 } else { 'D:\node-v27.0.0-alpha.0.0.0-win-x64' }
 if (-not (Test-Path -LiteralPath (Join-Path $node27 'node.exe'))) {
     Write-Host "[X] Node 27 not found at $node27 (set RBC_NODE27 to override)" -ForegroundColor Red

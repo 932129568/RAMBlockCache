@@ -11,7 +11,7 @@ if (-not $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 $dst = 'C:\Users\Public\rbc-dump-analysis'
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
 $log = Join-Path $dst 'copy-log.txt'
-Remove-Item $log -ErrorAction SilentlyContinue
+try { if ([System.IO.File]::Exists($log)) { [System.IO.File]::Delete($log) } } catch { }
 $n = 0
 foreach ($s in @('C:\Windows\Minidump', 'C:\ProgramData\RAMBoost\dumps')) {
     if (-not (Test-Path -LiteralPath $s)) { continue }

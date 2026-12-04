@@ -14,7 +14,7 @@ int cli_events(int argc, char **argv)
     for (i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-follow")) follow = 1;
         else if (!strcmp(argv[i], "-ms") && i + 1 < argc) {
-            unsigned long v = strtoul(argv[++i], NULL, 0);
+            unsigned long v = (i + 1 < argc) ? strtoul(argv[++i], NULL, 0) : 0;
             intervalMs = (DWORD)(v < 50 ? 50 : v > 60000 ? 60000 : v);
         }
         else {

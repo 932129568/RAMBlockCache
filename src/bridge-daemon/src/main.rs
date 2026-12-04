@@ -992,7 +992,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
-                if raw.len() > 128 * 1024 {
+                if raw.len() > 136 * 1024 {
                     return None;
                 }
                 if header_end.is_none() {
@@ -1009,23 +1009,27 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
                     }
                 }
                 if let Some(hend) = header_end {
-                    if raw.len() >= hend + content_len {
+                    if raw.len() >= hend.saturating_add(content_len) {
                         break;
                     }
                 }
             }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
 
     let hend = header_end?;
+    let need_end = hend.saturating_add(content_len);
+    if raw.len() < need_end {
+        return None;
+    }
     let hdr_str = String::from_utf8_lossy(&raw[..hend - 4]);
     let first_line = hdr_str.lines().next()?;
     let mut parts = first_line.split_whitespace();
     let method = parts.next()?.to_string();
     let raw_path = parts.next()?.to_string();
-    let body_end = (hend + content_len).min(raw.len());
-    let body = String::from_utf8_lossy(&raw[hend..body_end]).into_owned();
+    let body = String::from_utf8_lossy(&raw[hend..need_end]).into_owned();
     Some((method, raw_path, body))
 }
 
@@ -1039,7 +1043,10 @@ fn handle_rb_rpc(stream: TcpStream, req_body: &str) {
         );
         return;
     };
-    let method = method_u64 as u32;
+    let Ok(method) = u32::try_from(method_u64) else {
+        send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"status":-1,"message":"invalid method"}"#);
+        return;
+    };
     let payload: Vec<u8> = match method {
         RB_MSG_SET_CONFIG => encode_config_payload(req_body).to_vec(),
         RB_MSG_SET_VOLUME => encode_volume_op_payload(req_body, false).to_vec(),
@@ -1047,8 +1054,8 @@ fn handle_rb_rpc(stream: TcpStream, req_body: &str) {
         RB_MSG_INVALIDATE_RANGE => {
             let mut p = [0u8; 24];
             if let Some(letter) = extract_json_str(req_body, "Letter") {
-                if let Some(ch) = letter.chars().next() {
-                    p[0..2].copy_from_slice(&(ch as u16).to_le_bytes());
+                if let Some(ch) = letter.chars().next().filter(|c| c.is_ascii_alphabetic()) {
+                    p[0..2].copy_from_slice(&(ch.to_ascii_uppercase() as u16).to_le_bytes());
                 }
             }
             if let Some(off) = extract_json_u64(req_body, "Offset") {
@@ -1184,7 +1191,7 @@ fn handle_client(
     if method == "POST" && path_only == "/rb/logs/open" {
         let dir = resolve_logs_dir();
         #[cfg(windows)]
-        let ok = std::process::Command::new("explorer.exe").arg(&dir).spawn().is_ok();
+        let ok = dir.is_dir() && std::process::Command::new("explorer.exe").arg(&dir).spawn().is_ok();
         #[cfg(not(windows))]
         let ok = dir.is_dir();
         let body = if ok {
@@ -1197,7 +1204,7 @@ fn handle_client(
     }
 
     if method == "GET" && path_only.starts_with("/rb/logs/") {
-        let name = path_only.trim_start_matches("/rb/logs/");
+        let name = path_only.strip_prefix("/rb/logs/").unwrap_or("");
         if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
             send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"ok":false,"error":"invalid_filename"}"#);
             return;
@@ -1207,7 +1214,11 @@ fn handle_client(
             Ok(bytes) => {
                 const MAX_TAIL: usize = 65536;
                 let truncated = bytes.len() > MAX_TAIL;
-                let slice = if truncated { &bytes[bytes.len() - MAX_TAIL..] } else { &bytes[..] };
+                let mut start = if truncated { bytes.len() - MAX_TAIL } else { 0 };
+                while start < bytes.len() && (bytes[start] & 0xC0) == 0x80 {
+                    start += 1;
+                }
+                let slice = &bytes[start..];
                 let text = String::from_utf8_lossy(slice);
                 let body = format!(
                     r#"{{"name":"{}","size":{},"truncated":{},"text":"{}"}}"#,
@@ -1228,8 +1239,8 @@ fn handle_client(
             buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // Get = 1
         } else if method == "POST" {
             buf[0..4].copy_from_slice(&0u32.to_le_bytes()); // Get = 0
-            let aa = extract_json_u64(&req_body, "AutoAttach").unwrap_or(0xFF) as u32;
-            let rb = extract_json_u64(&req_body, "ResumeOnBoot").unwrap_or(0xFF) as u32;
+            let aa = u32::try_from(extract_json_u64(&req_body, "AutoAttach").unwrap_or(0xFF)).unwrap_or(0xFF);
+            let rb = u32::try_from(extract_json_u64(&req_body, "ResumeOnBoot").unwrap_or(0xFF)).unwrap_or(0xFF);
             buf[4..8].copy_from_slice(&aa.to_le_bytes());
             buf[8..12].copy_from_slice(&rb.to_le_bytes());
         } else {
@@ -1329,7 +1340,7 @@ fn handle_client(
                     return;
                 }
             };
-            let on = req_body.contains(r#""on":true"#) || extract_json_u64(&req_body, "on") == Some(1);
+            let on = req_body.contains(r#""on":true"#) || req_body.contains(r#""on": true"#) || extract_json_u64(&req_body, "on") == Some(1);
             if on && bit == 8 {
                 send_response(stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"code":4,"out":"WBCOAL red line (R4): never enabled via control surface"}"#);
                 return;
@@ -1360,7 +1371,9 @@ fn handle_client(
         let letter = extract_json_str(&req_body, "letter").unwrap_or("");
         let gb = extract_json_u64(&req_body, "gb").unwrap_or(32).clamp(1, 128) as u32;
         let enable = req_body.contains(r#""enable":true"#)
+            || req_body.contains(r#""enable": true"#)
             || req_body.contains(r#""op":"enable""#)
+            || req_body.contains(r#""op": "enable""#)
             || extract_json_u64(&req_body, "enable") == Some(1);
         let cur = reg_get_dword("Flags", 0);
         if enable {

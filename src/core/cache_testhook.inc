@@ -62,7 +62,7 @@ size_t rb_engine_flush_parallel(rb_engine *eng, int force)
     int cap=65536;
     (void)force;
     if(!eng)return 0;
-    if(!eng->wb_snap){ eng->wb_snap=CORE_MALLOC(sizeof(*eng->wb_snap)*cap);
+    if(!eng->wb_snap){ eng->wb_snap=CORE_MALLOC(sizeof(*eng->wb_snap)*(size_t)cap);
                        eng->wb_snap_cap=cap; }
     RB_M_LOCK(&eng->wb_collect_lock);
     eng->wb_snap_n=0;

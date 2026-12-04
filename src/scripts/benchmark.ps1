@@ -13,4 +13,4 @@ fsutil file createnew $f ($SizeGB*1GB) | Out-Null
 function Run($t,$o){ & $Diskspd -c0 -d30 "-t$t" "-o$o" -b64K -r -Sh -w0 $f | Select-String 'MB/s|IOPS' | ForEach-Object {"t$t o$o : $_"} }
 "== baseline (passthrough) =="; & $Ctl $DetachArgs 2>$null; Run 1 1; Run 8 8
 "== cached (attach) =="; & $Ctl $AttachArgs 2>$null; Run 1 1; Run 8 8; Run 8 8
-Remove-Item $f -Force
+if ([System.IO.File]::Exists($f)) { [System.IO.File]::Delete($f) }

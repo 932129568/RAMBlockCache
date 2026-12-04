@@ -1,6 +1,7 @@
 ﻿# Pure ASCII helper with explicit FileShare.ReadWrite stream copy (C-08 fix)
 # T4 status: NOT VERIFIED - elevated real-machine retest still required (R7).
 # This script only defines a function; it performs no deploy, sign or reboot.
+$ErrorActionPreference = 'Stop'
 function Copy-RbFileWithReadWriteShare {
     param(
         [Parameter(Mandatory=$true)][string]$SourcePath,

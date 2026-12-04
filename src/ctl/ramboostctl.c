@@ -313,10 +313,10 @@ static int cli_volset(int argc, char **argv, int startIdx)
     for (i = startIdx + 1; i < argc; i++) {
         char *eq = strchr(argv[i], '=');
         if (!eq) continue;
-        if (!strncmp(argv[i], "read", 4)) { readOn = atoi(eq + 1) != 0; }
-        else if (!strncmp(argv[i], "write", 5)) { writeOn = atoi(eq + 1) != 0; }
+        if (!strncmp(argv[i], "read", 4)) { readOn = (int)strtol(eq + 1, NULL, 10) != 0; }
+        else if (!strncmp(argv[i], "write", 5)) { writeOn = (int)strtol(eq + 1, NULL, 10) != 0; }
         else if (!strncmp(argv[i], "wm", 2)) {
-            int v = atoi(eq + 1);
+            int v = (int)strtol(eq + 1, NULL, 10);
             if (v < 0 || v > 2) { fprintf(stderr, "[错误] wm 仅支持 0=直写 1=回写 2=跟随全局\n"); return 2; }   /* [FIX R6-CLI1] */
             wm = (uint32_t)v;
         }
@@ -530,10 +530,10 @@ static int cli_attach(int argc, char **argv)
         return 2;
     }
     for (int i = 3; i < argc; i++) {
-        if (!strncmp(argv[i], "read=", 5)) readOn = atoi(argv[i] + 5) != 0;
-        else if (!strncmp(argv[i], "write=", 6)) writeOn = atoi(argv[i] + 6) != 0;
+        if (!strncmp(argv[i], "read=", 5)) readOn = (int)strtol(argv[i] + 5, NULL, 10) != 0;
+        else if (!strncmp(argv[i], "write=", 6)) writeOn = (int)strtol(argv[i] + 6, NULL, 10) != 0;
         else if (!strncmp(argv[i], "wm=", 3)) {
-            int v = atoi(argv[i] + 3);
+            int v = (int)strtol(argv[i] + 3, NULL, 10);
             if (v < 0 || v > 2) { fprintf(stderr, "[错误] wm 仅支持 0=直写 1=回写 2=跟随全局\n"); return 2; }
             wm = (uint32_t)v;
         }

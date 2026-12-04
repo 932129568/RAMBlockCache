@@ -1,7 +1,7 @@
 {
   "name": "ramblockcache-web",
   "private": true,
-  "version": "0.1.0",
+  "version": "11.0.100",
   "type": "module",
   "engines": {
     "node": ">=27.0.0-alpha.0.0.0",

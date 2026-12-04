@@ -232,7 +232,7 @@ expand_done:
             seg_len+=rlen; j++;
         }
         {
-            int teardown = eng->teardown_discard;
+            int teardown = (int)eng->teardown_discard;
             int revalidated, wb_rc = 0, ok;
             /* [FIX WS-RACE-2] 落盘前 gen 复检：stage 与锁外 writeback 之间缓存
              * 可能已被并发写/失效改动（吸收升 dseq / 直写后失效升 dseq / 恢复
@@ -374,7 +374,7 @@ static BOOLEAN flush_acquire(rb_stream *s)
     unsigned long spin = 0;
     while (!RB_FL_TRY(s)) {                                 /* [FIX B2-P1-8e] 复用既有三分支抽象，勿换 RB_FL_FORCE（无上界） */
         if (++spin > RB_FLUSH_ACQUIRE_SPINS) return FALSE;   /* 别的 flusher 在跑：本次跳过 */
-        RB_BACKOFF(spin);   /* [OPT-BACKOFF] 先让出时间片，长等待才睡 */
+        RB_BACKOFF((unsigned int)spin);   /* [OPT-BACKOFF] 先让出时间片，长等待才睡 */
     }
     /* 已持所有权；再等 zoned flusher 退出（同样有界） */
     spin = 0;
@@ -383,7 +383,7 @@ static BOOLEAN flush_acquire(rb_stream *s)
             RB_ASTORE32(&s->flush_active, 0);
             return FALSE;    /* zoned flusher 迟迟不退：归还所有权并跳过 */
         }
-        RB_BACKOFF(spin);   /* [OPT-BACKOFF] */
+        RB_BACKOFF((unsigned int)spin);   /* [OPT-BACKOFF] */
     }
     return TRUE;
 }
@@ -422,7 +422,7 @@ size_t flush_stream(rb_stream *s, int force)
                   RB_ASTORE32(&s->flush_active, 0);
                   return 0;    /* 让位：脏留待下一轮 */
               }
-              RB_BACKOFF(zs);   /* [OPT-BACKOFF] */
+              RB_BACKOFF((unsigned int)zs);   /* [OPT-BACKOFF] */
           } }
     }
     RB_FLUSH_STAT_INC(sflush);

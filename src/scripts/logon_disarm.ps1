@@ -1,4 +1,5 @@
 ﻿# logon_disarm.ps1  [V10.3] healthy desktop reached -> write health latch + disarm
+$ErrorActionPreference = 'Stop'
 $svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache\Parameters'
 try {
     $p = Get-ItemProperty -Path $svc -ErrorAction Stop

@@ -171,7 +171,7 @@ VOID RbRefreshMemoryBudget(VOID)
         }
         g_Rb.PrevDynamicBudgetMB = budget;
         g_Rb.DynamicLimitMB = budget;
-        rb_engine_set_dynamic_limit(g_Rb.Engine, (rb_u64)budget * 1024 * 1024);
+        rb_engine_set_dynamic_limit(g_Rb.Engine, (rb_u64)budget * 1024ULL * 1024ULL);
         rb_engine_set_available_mb(g_Rb.Engine, avail, budget);
         /* [FIX MEMBUDGET 2026-11-05] 压力分级与实际收缩阈值对齐：
          * 原实现最高只给到 level=2（avail < reserve 时），而 reserve 默认 0

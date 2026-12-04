@@ -16,7 +16,7 @@ $log = Join-Path $logDir 'node27-path.log'
 function L([string]$m) {
     Add-Content -LiteralPath $log -Value ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m)
 }
-'' | Set-Content -LiteralPath $log
+'' | Set-Content -LiteralPath $log -Encoding UTF8
 
 $nodeExe = Join-Path $Node27 'node.exe'
 $npmCli  = Join-Path $Node27 'node_modules\npm\bin\npm-cli.js'

@@ -16,7 +16,7 @@
 
 | 项 | 值 |
 |---|---|
-| 版本 | V10.5.0 Build 19（机器版本 `10.4.1.19`，Protocol 9） |
+| 版本 | V11.0.100 Build 100（机器版本 `10.4.1.100`，Protocol 9） |
 | `dist/RAMBlockCache-Setup.exe` | `e5376f50b08f383eb5df60e4d135cf4bfaf2d0e7cb966be1358ec25fd3039764` · **签名 Valid** |
 | `dist/RAMBlockCache.sys` | `edd565b4c132b97a1b468df53cea2203e574cd7d8a59edfc82b175421525425b` · **签名 Valid** · 三处部署锚点同步 |
 | 静默安装引擎 | `src/setup/ramboostsetup.exe` · **签名 Valid**（SmartScreen/AV 体验） |

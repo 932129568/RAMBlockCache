@@ -16,7 +16,7 @@ $log = Join-Path $logDir 'restart-bridge.log'
 function L([string]$m) {
     Add-Content -LiteralPath $log -Value ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m)
 }
-'' | Set-Content -LiteralPath $log
+'' | Set-Content -LiteralPath $log -Encoding UTF8
 
 $healthUri = 'http://127.0.0.1:5199/rb/health'
 $rpcUri    = 'http://127.0.0.1:5199/rb/rpc'

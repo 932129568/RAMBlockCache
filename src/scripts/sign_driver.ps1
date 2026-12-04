@@ -113,7 +113,7 @@ function Restore-Dist {
             [IO.File]::WriteAllText($script:Sidecar, $script:OldSidecarText,
                 (New-Object System.Text.ASCIIEncoding))
         } elseif (Test-Path -LiteralPath $script:Sidecar) {
-            Remove-Item -LiteralPath $script:Sidecar -Force
+            [System.IO.File]::Delete($script:Sidecar)
         }
         $back = Get-Sha256Hex $script:DistSys
         if ($back -eq $script:OldSha) {
@@ -253,7 +253,7 @@ if ($Check) {
             New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
         }
         [IO.File]::WriteAllText($probe, 'ok')
-        Remove-Item -LiteralPath $probe -Force
+        [System.IO.File]::Delete($probe)
         Say "stage    : $StageDir (writable)" 'ok'
     } catch {
         Say "stage    : $StageDir NOT writable - $($_.Exception.Message)" 'FAIL'
@@ -266,7 +266,7 @@ if ($Check) {
 
 # --------------------------------------------------------------------- stage
 if (Test-Path -LiteralPath $StageDir) {
-    Remove-Item -LiteralPath $StageDir -Recurse -Force
+    if ([System.IO.Directory]::Exists($StageDir)) { [System.IO.Directory]::Delete($StageDir, $true) }
 }
 New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 $staged = Join-Path $StageDir 'RAMBlockCache.sys'
@@ -394,7 +394,7 @@ if (Test-Path -LiteralPath $live) {
 }
 
 if (-not $KeepStage) {
-    try { Remove-Item -LiteralPath $StageDir -Recurse -Force } catch { }
+    try { if ([System.IO.Directory]::Exists($StageDir)) { [System.IO.Directory]::Delete($StageDir, $true) } } catch { }
 }
 
 Flush-Log

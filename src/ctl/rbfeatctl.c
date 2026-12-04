@@ -320,7 +320,7 @@ int main(int argc, char **argv)
             else              { printf("snapshot ok: %lu 热区已持久化\n", (unsigned long)hot); }
         }
     } else if (!strcmp(argv[1], "shrink") && argc > 2) {
-        ULONG p = (ULONG)atoi(argv[2]);
+        char *ep = NULL; long pv = strtol(argv[2], &ep, 10); ULONG p = (ep && *ep == '\0' && pv >= 0) ? (ULONG)pv : 0;
         if (!Xfer(d, RB2_IOCTL_SHRINK, &p, sizeof(p), NULL, 0, NULL)) { fprintf(stderr, "shrink failed\n"); rc = 1; }
     } else if (!strcmp(argv[1], "l2") && argc > 2 && !strcmp(argv[2], "status")) {
         /* l2 status：注册表配置 + STATS IOCTL 的 L2State 与 L2 计数器 */
@@ -341,7 +341,7 @@ int main(int argc, char **argv)
         }
     } else if (!strcmp(argv[1], "l2") && argc > 4 && !strcmp(argv[2], "enable")) {
         /* l2 enable <X:> <GB>：配置容器 + 置 Flags L2 位 + REFRESH（含创建前警告） */
-        HKEY k; DWORD gb = (DWORD)atoi(argv[4]);
+        HKEY k; char *ep = NULL; long gv = strtol(argv[4], &ep, 10); DWORD gb = (ep && *ep == '\0' && gv > 0) ? (DWORD)gv : 32;
         WCHAR L = (WCHAR)toupper((unsigned char)argv[3][0]);
         if (L < L'A' || L > L'Z') { fprintf(stderr, "[x] 盘符须为 A-Z\n"); return 2; }
         if (wbcoal_blocks_l2()) return 4;   /* [P0-3] 红线：L2 与 WBCOAL 不可同为 1 */
@@ -380,7 +380,7 @@ int main(int argc, char **argv)
     } else if (!strcmp(argv[1], "l2") && argc > 3 &&
                (argv[2][1] == ':' || argv[2][1] == 0)) {
         /* 兼容旧形式：l2 <X:> <GB>（= enable，含 Flags 置位；argv[2] 须形如盘符） */
-        HKEY k; DWORD gb = (DWORD)atoi(argv[3]);
+        HKEY k; char *ep = NULL; long gv = strtol(argv[3], &ep, 10); DWORD gb = (ep && *ep == '\0' && gv > 0) ? (DWORD)gv : 32;
         WCHAR L = (WCHAR)toupper((unsigned char)argv[2][0]);
         if (L < L'A' || L > L'Z') { fprintf(stderr, "[x] 盘符须为 A-Z\n"); return 2; }
         if (wbcoal_blocks_l2()) return 4;   /* [P0-3] 红线：L2 与 WBCOAL 不可同为 1 */
@@ -594,7 +594,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "volstatus read failed\n"); rc = 1;   /* [FIX R6-CLI2] */
         }
     } else if (!strcmp(argv[1], "watch")) {
-        int sec = (argc > 2) ? atoi(argv[2]) : 2;
+        char *ep = NULL; int sec = (argc > 2) ? (int)strtol(argv[2], &ep, 10) : 2; if (sec <= 0) sec = 2;
         if (sec < 1) sec = 1;
         for (;;) {
             STATS2 s; DWORD r;

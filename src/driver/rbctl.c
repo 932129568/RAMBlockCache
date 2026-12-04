@@ -160,7 +160,7 @@ VOID RbClampConfig(RB_CONFIG *c)
      * 旧代码把 <1000 一律映射 60000，用户无法表达"关闭"，0 被静默改成 60s。 */
     if (c->FlushIntervalMs != 0 && c->FlushIntervalMs < 1000) c->FlushIntervalMs = 1000;
     if (c->FlushIntervalMs > 600000) c->FlushIntervalMs = 600000;
-    if (c->CacheSizeMB > 1024 * 1024) c->CacheSizeMB = 0;
+    if (c->CacheSizeMB > 1024ULL * 1024ULL) c->CacheSizeMB = 0;
     /* [FIX S7-15] CacheSizeMB=0 且 AutoMemory 关 = 语义陷阱：core create 收到
      * max_bytes=0 会回落内置 16GB 固定上限——用户想表达"小缓存"却拿到大缓存，
      * 且 GET_CONFIG 回读的是用户原值（显示与生效不一致）。固定尺寸模式下
@@ -169,7 +169,7 @@ VOID RbClampConfig(RB_CONFIG *c)
     /* [FIX R6-05b] 原三个字段完全无 clamp：ReadaheadWindowKB*1024 直进 core
      * cfg.readahead_window、IdleReclaimSec*1000 进 idle_reclaim_ms——极大值
      * （如 0xFFFFFFFF → 约 4TB 窗口）可致预读策略退化/IO 放大。 */
-    if (c->ReadaheadWindowKB > 1024 * 1024) c->ReadaheadWindowKB = 1024 * 1024;   /* ≤1GB 窗口 */
+    if (c->ReadaheadWindowKB > 1024ULL * 1024ULL) c->ReadaheadWindowKB = (ULONG)(1024ULL * 1024ULL);   /* ≤1GB 窗口 */
     if (c->IdleReclaimSec > 86400) c->IdleReclaimSec = 86400;                    /* ≤24h */
     /* [PF-16 2026-11-06] ParallelFlush = 运行期 zone 回写路数，合法 1..16。
      * 1=串行；2/4/8/16=分片并行。0 归一为 1（旧默认语义），>16 钳到上限。

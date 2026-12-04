@@ -29,7 +29,7 @@ else {
     if (-not $ExpectedSysSha256) {
         $side = "$sys.sha256"
         if (Test-Path -LiteralPath $side) {
-            $first = Get-Content -LiteralPath $side -TotalCount 1
+            $first = Get-Content -LiteralPath $side -TotalCount 1 -Encoding UTF8
             if ($first -match '(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])') { $ExpectedSysSha256 = $Matches[0].ToLower() }
         }
     }

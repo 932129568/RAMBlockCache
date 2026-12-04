@@ -20,7 +20,7 @@ DisplayColorInfo QueryMonitorColorInfo(HMONITOR hMon) {
         ComPtr<IDXGIOutput> output;
         for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
             DXGI_OUTPUT_DESC desc{};
-            output->GetDesc(&desc);
+            if (FAILED(output->GetDesc(&desc))) { output.Reset(); continue; }
             if (desc.Monitor == hMon) {
                 ComPtr<IDXGIOutput6> out6;
                 if (SUCCEEDED(output.As(&out6))) {
@@ -29,6 +29,8 @@ DisplayColorInfo QueryMonitorColorInfo(HMONITOR hMon) {
                         info.isHdrActive = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
                     }
                 }
+                output.Reset();
+                break;
             }
             output.Reset();
         }

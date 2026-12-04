@@ -67,7 +67,7 @@ bool DesktopCaptureService::InitDxgiDuplication(ID3D11Device* device, HMONITOR m
     ComPtr<IDXGIOutput> output;
     for (UINT i = 0; adapter->EnumOutputs(i, &output) != DXGI_ERROR_NOT_FOUND; ++i) {
         DXGI_OUTPUT_DESC desc{};
-        output->GetDesc(&desc);
+        if (FAILED(output->GetDesc(&desc))) { output.Reset(); continue; }
         if (desc.Monitor == monitor) {
             ComPtr<IDXGIOutput5> out5;
             if (SUCCEEDED(output.As(&out5))) {
@@ -126,8 +126,8 @@ bool DesktopCaptureService::AcquireLatestFrame(const RECT& roiPx,
         }
         if (hr == DXGI_ERROR_ACCESS_LOST) {
             duplication_.Reset();
-            InitDxgiDuplication(device_.Get(), monitor_);
-            outDirtyIntersected = true;
+            const bool reinitOk = InitDxgiDuplication(device_.Get(), monitor_);
+            outDirtyIntersected = reinitOk;
             *outSrv = fallbackSrv_.Get();
             return (*outSrv != nullptr);
         }

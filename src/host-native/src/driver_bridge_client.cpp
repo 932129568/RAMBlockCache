@@ -45,9 +45,14 @@ std::string HttpGetLoopback(const wchar_t* path, uint32_t timeoutMs, DWORD* outS
     HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path, nullptr,
                                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
     std::string body;
-    if (hRequest && WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                       WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-        WinHttpReceiveResponse(hRequest, nullptr)) {
+    const BOOL reqOk = hRequest &&
+        WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(hRequest, nullptr);
+    if (!reqOk && sess.hConnect) {
+        WinHttpCloseHandle(sess.hConnect);
+        sess.hConnect = nullptr;
+    }
+    if (reqOk) {
         DWORD statusCode = 0;
         DWORD size = sizeof(statusCode);
         if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,

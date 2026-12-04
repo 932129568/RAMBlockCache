@@ -5,7 +5,7 @@
 # 与 README/UI 的营销版本双轨漂移）；安装器树（RAMBlockCache.Setup）加入生成列表。
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$h = Get-Content "$root\common\version.h" -Raw
+$h = Get-Content "$root\common\version.h" -Raw -Encoding UTF8
 function Get-Def([string]$name) {
     if ($h -match "#define\s+$name\s+(\d+)") { return $Matches[1] }
     throw "version.h 缺少 #define $name"

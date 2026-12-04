@@ -5,6 +5,7 @@
 # B-2 historical half-installed state (engine appended the filter and then
 # returned before arming). Remove the dangling reference so the next boot
 # cannot 0x7B on an unloadable driver.
+$ErrorActionPreference = 'Stop'
 $svc      = 'HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache\Parameters'
 $volClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}'
 # [TICKET 2026-11-16] "This boot reached user mode" ticket -> Parameters\BootReachedUser.

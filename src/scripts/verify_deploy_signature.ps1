@@ -57,7 +57,7 @@ function Resolve-ExpectedSha([string]$Sys, [string]$Explicit) {
     if ($Explicit) { return $Explicit.Trim().ToLower() }
     $sidecar = "$Sys.sha256"
     if (Test-Path -LiteralPath $sidecar) {
-        $first = Get-Content -LiteralPath $sidecar -TotalCount 1
+        $first = Get-Content -LiteralPath $sidecar -TotalCount 1 -Encoding UTF8
         # [FIX S-02] sidecar 首行哈希正则三处统一（deploy.ps1 / verify_deploy_signature.ps1 /
         # check_signature.ps1）：词边界匹配，禁行内任意位置取首条——"SHA256: <hash>" 格式
         # 必须三处同解；改此正则必须同步另两处。

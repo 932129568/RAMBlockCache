@@ -108,7 +108,10 @@ bool LoadOrCompileShaderBlob(const std::wstring& shaderDir,
         &codeBlob,
         &errBlob
     );
-    if (FAILED(hr) || !codeBlob) return false;
+    if (FAILED(hr) || !codeBlob) {
+        if (errBlob) OutputDebugStringA(static_cast<const char*>(errBlob->GetBufferPointer()));
+        return false;
+    }
 
     const auto* ptr = static_cast<const uint8_t*>(codeBlob->GetBufferPointer());
     outBytecode.assign(ptr, ptr + codeBlob->GetBufferSize());
@@ -183,7 +186,7 @@ bool GlassRenderer::Initialize(ID3D11Device* device, ID3D11DeviceContext* contex
     sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
     sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
-    device_->CreateSamplerState(&sampDesc, &linearClampSampler_);
+    if (FAILED(device_->CreateSamplerState(&sampDesc, &linearClampSampler_)) || !linearClampSampler_) return false;
 
     D3D11_BLEND_DESC blendDesc{};
     blendDesc.RenderTarget[0].BlendEnable = TRUE;
@@ -194,24 +197,26 @@ bool GlassRenderer::Initialize(ID3D11Device* device, ID3D11DeviceContext* contex
     blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
     blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    device_->CreateBlendState(&blendDesc, &premulBlendState_);
+    if (FAILED(device_->CreateBlendState(&blendDesc, &premulBlendState_)) || !premulBlendState_) return false;
 
     D3D11_RASTERIZER_DESC rastDesc{};
     rastDesc.FillMode = D3D11_FILL_SOLID;
     rastDesc.CullMode = D3D11_CULL_NONE;
-    device_->CreateRasterizerState(&rastDesc, &noCullRaster_);
+    if (FAILED(device_->CreateRasterizerState(&rastDesc, &noCullRaster_)) || !noCullRaster_) return false;
 
-    auto makeCb = [&](UINT byteWidth, ComPtr<ID3D11Buffer>& outBuf) {
+    auto makeCb = [&](UINT byteWidth, ComPtr<ID3D11Buffer>& outBuf) -> bool {
         D3D11_BUFFER_DESC bd{};
         bd.ByteWidth = byteWidth;
         bd.Usage = D3D11_USAGE_DEFAULT;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        device_->CreateBuffer(&bd, nullptr, &outBuf);
+        return SUCCEEDED(device_->CreateBuffer(&bd, nullptr, &outBuf)) && outBuf;
     };
-    makeCb(sizeof(GlassFrameCBData), glassFrameCb_);
-    makeCb(sizeof(BlurParamsCBData), blurCb_);
-    makeCb(sizeof(WaveCBData), waveCb_);
-    makeCb(sizeof(ReduceCBData), apcaCb_);
+    if (!makeCb(sizeof(GlassFrameCBData), glassFrameCb_) ||
+        !makeCb(sizeof(BlurParamsCBData), blurCb_) ||
+        !makeCb(sizeof(WaveCBData), waveCb_) ||
+        !makeCb(sizeof(ReduceCBData), apcaCb_)) {
+        return false;
+    }
 
     D3D11_BUFFER_DESC sbDesc{};
     sbDesc.ByteWidth = sizeof(GlassCardGPU) * kMaxGlassCards;
@@ -219,16 +224,20 @@ bool GlassRenderer::Initialize(ID3D11Device* device, ID3D11DeviceContext* contex
     sbDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     sbDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
     sbDesc.StructureByteStride = sizeof(GlassCardGPU);
-    device_->CreateBuffer(&sbDesc, nullptr, &cardBuffer_);
-    device_->CreateShaderResourceView(cardBuffer_.Get(), nullptr, &cardSrv_);
-    device_->CreateUnorderedAccessView(cardBuffer_.Get(), nullptr, &cardUav_);
+    if (FAILED(device_->CreateBuffer(&sbDesc, nullptr, &cardBuffer_)) || !cardBuffer_ ||
+        FAILED(device_->CreateShaderResourceView(cardBuffer_.Get(), nullptr, &cardSrv_)) || !cardSrv_ ||
+        FAILED(device_->CreateUnorderedAccessView(cardBuffer_.Get(), nullptr, &cardUav_)) || !cardUav_) {
+        return false;
+    }
 
     D3D11_BUFFER_DESC rbDesc{};
     rbDesc.ByteWidth = sizeof(GlassCardGPU);
     rbDesc.Usage = D3D11_USAGE_STAGING;
     rbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    device_->CreateBuffer(&rbDesc, nullptr, &cardReadbackBuf_[0]);
-    device_->CreateBuffer(&rbDesc, nullptr, &cardReadbackBuf_[1]);
+    if (FAILED(device_->CreateBuffer(&rbDesc, nullptr, &cardReadbackBuf_[0])) ||
+        FAILED(device_->CreateBuffer(&rbDesc, nullptr, &cardReadbackBuf_[1]))) {
+        return false;
+    }
 
     D3D11_TEXTURE2D_DESC waveDesc{};
     waveDesc.Width = kWaveGridSize;
@@ -240,9 +249,11 @@ bool GlassRenderer::Initialize(ID3D11Device* device, ID3D11DeviceContext* contex
     waveDesc.Usage = D3D11_USAGE_DEFAULT;
     waveDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     for (int i = 0; i < 3; ++i) {
-        device_->CreateTexture2D(&waveDesc, nullptr, &waveTex_[i]);
-        device_->CreateShaderResourceView(waveTex_[i].Get(), nullptr, &waveSrv_[i]);
-        device_->CreateUnorderedAccessView(waveTex_[i].Get(), nullptr, &waveUav_[i]);
+        if (FAILED(device_->CreateTexture2D(&waveDesc, nullptr, &waveTex_[i])) || !waveTex_[i] ||
+            FAILED(device_->CreateShaderResourceView(waveTex_[i].Get(), nullptr, &waveSrv_[i])) || !waveSrv_[i] ||
+            FAILED(device_->CreateUnorderedAccessView(waveTex_[i].Get(), nullptr, &waveUav_[i])) || !waveUav_[i]) {
+            return false;
+        }
     }
 
     blurPopulated_ = false;
@@ -276,10 +287,12 @@ bool GlassRenderer::EnsureBlurTargets(uint32_t width, uint32_t height) {
         FAILED(device_->CreateTexture2D(&td, nullptr, &blurTexB_))) {
         return false;
     }
-    device_->CreateShaderResourceView(blurTexA_.Get(), nullptr, &blurSrvA_);
-    device_->CreateShaderResourceView(blurTexB_.Get(), nullptr, &blurSrvB_);
-    device_->CreateUnorderedAccessView(blurTexA_.Get(), nullptr, &blurUavA_);
-    device_->CreateUnorderedAccessView(blurTexB_.Get(), nullptr, &blurUavB_);
+    if (FAILED(device_->CreateShaderResourceView(blurTexA_.Get(), nullptr, &blurSrvA_)) || !blurSrvA_ ||
+        FAILED(device_->CreateShaderResourceView(blurTexB_.Get(), nullptr, &blurSrvB_)) || !blurSrvB_ ||
+        FAILED(device_->CreateUnorderedAccessView(blurTexA_.Get(), nullptr, &blurUavA_)) || !blurUavA_ ||
+        FAILED(device_->CreateUnorderedAccessView(blurTexB_.Get(), nullptr, &blurUavB_)) || !blurUavB_) {
+        return false;
+    }
     return true;
 }
 
@@ -323,7 +336,7 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
 
     const uint32_t count = static_cast<uint32_t>(cards_.size());
     if (cardsDirty_) {
-        std::vector<GlassCardGPU> gpuCards(kMaxGlassCards);
+        GlassCardGPU gpuCards[kMaxGlassCards]{};
         for (uint32_t i = 0; i < count; ++i) {
             gpuCards[i].rectX = cards_[i].x;
             gpuCards[i].rectY = cards_[i].y;
@@ -339,7 +352,7 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
             gpuCards[i].capsuleMergeK = cards_[i].capsuleMergeK;
             gpuCards[i].dtSeconds = dtSeconds;
         }
-        context_->UpdateSubresource(cardBuffer_.Get(), 0, nullptr, gpuCards.data(), 0, 0);
+        context_->UpdateSubresource(cardBuffer_.Get(), 0, nullptr, gpuCards, 0, 0);
         cardsDirty_ = false;
     }
 

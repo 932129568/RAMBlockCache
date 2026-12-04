@@ -99,7 +99,7 @@ function Resolve-ExpectedSha([string]$Sys, [string]$Explicit) {
     if ($Explicit) { return $Explicit.Trim().ToLower() }
     $sidecar = "$Sys.sha256"
     if (Test-Path -LiteralPath $sidecar) {
-        $first = Get-Content -LiteralPath $sidecar -TotalCount 1
+        $first = Get-Content -LiteralPath $sidecar -TotalCount 1 -Encoding UTF8
         # [FIX S-02] sidecar 首行哈希正则三处统一（deploy.ps1 / verify_deploy_signature.ps1 /
         # check_signature.ps1）：词边界匹配，禁行内任意位置取首条——"SHA256: <hash>" 格式
         # 必须三处同解；改此正则必须同步另两处。
@@ -402,7 +402,7 @@ function Invoke-Rollback {
                 Copy-Item -LiteralPath $backup.Sys32Backup -Destination $dest -Force -ErrorAction Stop
             }
         } elseif (Test-Path -LiteralPath $dest) {
-            Remove-Item -LiteralPath $dest -Force -ErrorAction Stop
+            [System.IO.File]::Delete($dest)
         }
     } catch { $errors += "System32 sys: $($_.Exception.Message)" }
     foreach ($g in @('boot_guard.ps1','logon_disarm.ps1')) {
@@ -413,13 +413,13 @@ function Invoke-Rollback {
                     Copy-Item -LiteralPath $backup.GuardBackup[$g] -Destination $gp -Force -ErrorAction Stop
                 }
             } elseif (Test-Path -LiteralPath $gp) {
-                Remove-Item -LiteralPath $gp -Force -ErrorAction Stop
+                [System.IO.File]::Delete($gp)
             }
         } catch { $errors += "guard $g`: $($_.Exception.Message)" }
     }
     try {
         if (-not $backup.PdDirExisted -and (Test-Path -LiteralPath $pdDir)) {
-            Remove-Item -Path $pdDir -Recurse -Force -ErrorAction Stop
+            [System.IO.Directory]::Delete($pdDir, $true)
         }
     } catch { $errors += "pdDir: $($_.Exception.Message)" }
     # ⑦ PFRO：恢复或删除（现状已含取消 MoveFileEx 排队替换）+ [FIX S-01] 回滚后一致性断言
@@ -635,7 +635,7 @@ try {
         try { Unregister-ScheduledTask -TaskName $staleName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
         $staleDisk = Join-Path $env:SystemRoot "System32\Tasks\$staleName"
         if (Test-Path -LiteralPath $staleDisk) {
-            try { Remove-Item -LiteralPath $staleDisk -Force -ErrorAction SilentlyContinue } catch { }
+            try { if ([System.IO.File]::Exists($staleDisk)) { [System.IO.File]::Delete($staleDisk) } } catch { }
         }
     }
 

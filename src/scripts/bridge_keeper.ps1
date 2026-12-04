@@ -2,6 +2,7 @@
 # V11.0: launches native Rust rbc-bridge-daemon.exe (or cargo run fallback),
 # resolving RepoRoot dynamically without hardcoded user paths.
 
+$ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent (Split-Path -Parent $scriptDir)
 $daemonExe = Join-Path $root 'src\bridge-daemon\target\release\rbc-bridge-daemon.exe'

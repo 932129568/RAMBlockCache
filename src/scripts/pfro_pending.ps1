@@ -16,6 +16,7 @@
 
 # 去 \??\ / \\?\ 前缀 + Trim + ToLowerInvariant（大小写不敏感归一化）。
 # 注意：PowerShell 单引号串无反斜杠转义，'\??\' 即 4 字符 \??\，'\\?\' 即 4 字符 \\?\。
+$ErrorActionPreference = 'Stop'
 function Remove-PfroPathPrefix([string]$Path) {
     if ([string]::IsNullOrEmpty($Path)) { return '' }
     $p = $Path.Trim()

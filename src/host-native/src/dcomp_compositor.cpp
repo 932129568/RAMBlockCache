@@ -62,23 +62,23 @@ bool DCompCompositor::Initialize(HWND hwnd, uint32_t width, uint32_t height, boo
     if (FAILED(DCompositionCreateDevice(dxgiDev.Get(), IID_PPV_ARGS(&dcompDevice_)))) {
         return false;
     }
-    dcompDevice_->CreateTargetForHwnd(hwnd_, TRUE, &dcompTarget_);
-    dcompDevice_->CreateVisual(&rootVisual_);
-    dcompDevice_->CreateVisual(&glassVisual_);
-    dcompDevice_->CreateVisual(&webVisual_);
+    if (FAILED(dcompDevice_->CreateTargetForHwnd(hwnd_, TRUE, &dcompTarget_)) || !dcompTarget_ ||
+        FAILED(dcompDevice_->CreateVisual(&rootVisual_)) || !rootVisual_ ||
+        FAILED(dcompDevice_->CreateVisual(&glassVisual_)) || !glassVisual_ ||
+        FAILED(dcompDevice_->CreateVisual(&webVisual_)) || !webVisual_) {
+        return false;
+    }
 
-    glassVisual_->SetContent(swapChain_.Get());
-    /* [2026-12-04] 原为 glassVisual_->SetStretch(DCOMPOSITION_STRETCH_NONE)，但
-     * IDCompositionVisual 没有 SetStretch，dcomp.h 里也没有 DCOMPOSITION_STRETCH_NONE
-     * （cl 报 C2039 / C2065）。DirectComposition 不做拉伸，内容按原始像素尺寸合成，
-     * 因此该调用本身无对应语义，删除即可。 */
+    if (FAILED(glassVisual_->SetContent(swapChain_.Get()))) return false;
     glassVisual_->SetOffsetX(0.0f);
     glassVisual_->SetOffsetY(0.0f);
 
-    rootVisual_->AddVisual(glassVisual_.Get(), FALSE, nullptr);
-    rootVisual_->AddVisual(webVisual_.Get(), TRUE, glassVisual_.Get());
-    dcompTarget_->SetRoot(rootVisual_.Get());
-    dcompDevice_->Commit();
+    if (FAILED(rootVisual_->AddVisual(glassVisual_.Get(), FALSE, nullptr)) ||
+        FAILED(rootVisual_->AddVisual(webVisual_.Get(), TRUE, glassVisual_.Get())) ||
+        FAILED(dcompTarget_->SetRoot(rootVisual_.Get())) ||
+        FAILED(dcompDevice_->Commit())) {
+        return false;
+    }
     return true;
 }
 
@@ -102,8 +102,9 @@ void DCompCompositor::Resize(uint32_t width, uint32_t height) {
     if (SUCCEEDED(swapChain_->ResizeBuffers(2, width_, height_, DXGI_FORMAT_UNKNOWN,
                                             DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))) {
         swapChain_->SetSourceSize(width_, height_);
-        CreateBackbufferRtv();
-        dcompDevice_->Commit();
+        if (CreateBackbufferRtv() && dcompDevice_) {
+            dcompDevice_->Commit();
+        }
     }
 }
 

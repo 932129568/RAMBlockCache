@@ -1095,8 +1095,16 @@ def main():
          (read(README_TEMPLATE) if README_TEMPLATE.exists() else "")
     if machine not in rd:
         fails.append(f"README.md/模板 未见机器版本串 {machine}")
-    if "V10.5.0 Build 19" not in rd:
-        fails.append("README.md/模板 未见发布名 V10.5.0 Build 19")
+    rmaj = re.search(r"#define\s+RB_RELEASE_MAJOR\s+(\d+)", vh)
+    rmin = re.search(r"#define\s+RB_RELEASE_MINOR\s+(\d+)", vh)
+    rpat = re.search(r"#define\s+RB_RELEASE_PATCH\s+(\d+)", vh)
+    rel_str = (
+        f"V{rmaj.group(1)}.{rmin.group(1)}.{rpat.group(1)} Build {ver['BUILD']}"
+        if (rmaj and rmin and rpat and ver.get("BUILD"))
+        else "V10.5.0 Build 19"
+    )
+    if rel_str not in rd:
+        fails.append(f"README.md/模板 未见发布名 {rel_str}")
 
     # [G9 2026-11-11] 以下三处原为 `read(X) if X.exists() else ""`：
     # 文件被删/改名时读成空串，后续所有 re.search 全部落空，整段版本联动
@@ -1110,8 +1118,8 @@ def main():
         if not m or m.group(1) != machine:
             fails.append(f"Version.cs AppInfo.Version={m.group(1) if m else '缺失'} != {machine}")
         m = re.search(r'ReleaseName\s*=\s*"([^"]+)"', vc)
-        if not m or m.group(1) != "V10.5.0 Build 19":
-            fails.append(f"Version.cs ReleaseName={m.group(1) if m else '缺失'} != V10.5.0 Build 19")
+        if not m or m.group(1) != rel_str:
+            fails.append(f"Version.cs ReleaseName={m.group(1) if m else '缺失'} != {rel_str}")
 
     cp = read(CSPROJ) if CSPROJ.exists() else ""
     if cp:

@@ -4,6 +4,7 @@
 # Rule: no build script may hardcode a source list, an include dir, or a
 # toolchain root. Everything comes from sources.manifest.json through here.
 
+$ErrorActionPreference = 'Stop'
 $BuildRoot    = $PSScriptRoot
 $RepoRoot     = Split-Path -Parent $PSScriptRoot
 $ManifestPath = Join-Path $BuildRoot 'sources.manifest.json'

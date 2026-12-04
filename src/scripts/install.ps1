@@ -1,6 +1,7 @@
 ﻿# install.ps1 —— 注册 RAMBlockCache 服务 + 给 Volume 类加 UpperFilters
 # 双击 install.cmd 运行（自动 UAC 提权）。
 # 注意：这是“唯一可能需要一次重启”的步骤（让 PnP 在既有卷栈上挂过滤设备）。
+$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'rb_common.ps1')
 Assert-Admin
 

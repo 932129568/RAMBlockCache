@@ -159,7 +159,7 @@ Write-Host ("  payload: webconsole.zip  {0} KB" -f [int]((Get-Item $wcZip).Lengt
 # $ErrorActionPreference='Stop' that abort would kill the whole build. The
 # 73-doc full-chain replay wrapper is ONE-SHOT, so a mid-run abort is costly.
 # Cleanup is best-effort only; leftover files are inert (unique path).
-try { Remove-Item -LiteralPath $wcStage -Recurse -Force -ErrorAction Stop }
+try { if ([System.IO.Directory]::Exists($wcStage)) { [System.IO.Directory]::Delete($wcStage, $true) } }
 catch { Write-Host ("  [warn] staging cleanup skipped (harmless): " + $_.Exception.Message) }
 # src/ui/web console launcher (installed alongside; shortcut points here).
 # [FIX 2026-11-06] Entry MUST be bridge\server\index.ts to match webconsole.zip:

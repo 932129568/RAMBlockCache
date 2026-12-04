@@ -11,6 +11,8 @@
 #include <vector>
 #include <string>
 #include <cwchar>
+#include <cmath>
+#include <algorithm>
 
 namespace {
 
@@ -46,7 +48,7 @@ float ExtractJsonFloat(const std::wstring& obj, const wchar_t* key, float defVal
     while (pos < obj.size() && (obj[pos] == L' ' || obj[pos] == L'\t')) ++pos;
     wchar_t* endPtr = nullptr;
     float v = wcstof(obj.c_str() + pos, &endPtr);
-    return (endPtr && endPtr != obj.c_str() + pos) ? v : defVal;
+    return (endPtr && endPtr != obj.c_str() + pos && std::isfinite(v)) ? v : defVal;
 }
 
 std::vector<rbc::GlassCardInput> ParseGlassRoiMessage(const std::wstring& json) {
@@ -68,9 +70,9 @@ std::vector<rbc::GlassCardInput> ParseGlassRoiMessage(const std::wstring& json) 
         c.y = ExtractJsonFloat(slice, L"y", 0.0f);
         c.width = ExtractJsonFloat(slice, L"width", 0.0f);
         c.height = ExtractJsonFloat(slice, L"height", 0.0f);
-        c.cornerRadius = ExtractJsonFloat(slice, L"cornerRadius", 18.0f);
-        c.bezelWidth = ExtractJsonFloat(slice, L"bezelWidth", 24.0f);
-        c.glassDepth = ExtractJsonFloat(slice, L"glassDepth", 30.0f);
+        c.cornerRadius = std::clamp(ExtractJsonFloat(slice, L"cornerRadius", 18.0f), 0.0f, 128.0f);
+        c.bezelWidth = std::clamp(ExtractJsonFloat(slice, L"bezelWidth", 24.0f), 1.0f, 128.0f);
+        c.glassDepth = std::clamp(ExtractJsonFloat(slice, L"glassDepth", 30.0f), 0.0f, 128.0f);
         c.profileType = static_cast<uint32_t>(ExtractJsonFloat(slice, L"profileType", 0.0f));
         c.capsuleMergeK = ExtractJsonFloat(slice, L"capsuleMergeK", 0.0f);
         if (c.width > 1.0f && c.height > 1.0f) {
@@ -432,6 +434,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
     case WM_DESTROY:
+        KillTimer(hwnd, kDragTimerId);
+        UnregisterHotKey(hwnd, 1);
         if (state && state->trayIcon.cbSize != 0) {
             Shell_NotifyIconW(NIM_DELETE, &state->trayIcon);
         }
@@ -445,7 +449,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool comInitialized = SUCCEEDED(hrCom);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     HICON hBigIcon = static_cast<HICON>(LoadImageW(
@@ -476,13 +481,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     HWND hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP,
         kWindowClassName,
-        L"RAMBlockCache V11.0",
+        L"RAMBlockCache V11.0.100",
         WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820,
         nullptr, nullptr, hInst, &state
     );
     if (!hwnd) {
-        CoUninitialize();
+        if (comInitialized) CoUninitialize();
         return 1;
     }
 
@@ -501,7 +506,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     state.colorInfo = rbc::QueryMonitorColorInfo(state.currentMonitor);
 
     if (!state.compositor.Initialize(hwnd, 1280, 820, state.colorInfo.isHdrActive)) {
-        CoUninitialize();
+        if (comInitialized) CoUninitialize();
         return 2;
     }
     if (!state.capture.Initialize(state.compositor.GetDevice(), state.currentMonitor, state.colorInfo.isHdrActive)) {
@@ -570,7 +575,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     )) {
         MessageBoxW(hwnd,
                     L"未找到 WebView2Loader.dll，无法在透明窗口内加载控制台界面。\n将为您在默认浏览器中打开 http://127.0.0.1:5199/。",
-                    L"RAMBlockCache V11.0", MB_ICONWARNING | MB_OK);
+                    L"RAMBlockCache V11.0.100", MB_ICONWARNING | MB_OK);
         ShellExecuteW(hwnd, L"open", L"http://127.0.0.1:5199/", nullptr, nullptr, SW_SHOWNORMAL);
     }
 
@@ -612,6 +617,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
     state.webview.Shutdown();
     state.capture.Shutdown();
-    CoUninitialize();
+    if (hBigIcon) DestroyIcon(hBigIcon);
+    if (hSmallIcon && hSmallIcon != hBigIcon) DestroyIcon(hSmallIcon);
+    if (comInitialized) CoUninitialize();
     return 0;
 }

@@ -17,7 +17,8 @@
 PVOID RbMapIrpBuffer(PIRP irp)
 {
     if (irp->MdlAddress)
-        return MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority);
+        if (!irp || !irp->MdlAddress) return NULL;
+    return MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority);
     return irp->AssociatedIrp.SystemBuffer;
 }
 

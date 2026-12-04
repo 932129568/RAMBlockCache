@@ -153,6 +153,7 @@ typedef struct _RB_DEV_EXT {
                                         * L2 记录/索引/容器身份均带此值——跨卷/换盘的
                                         * 数据一律 MISS（索引键仅 LBA 无卷标识的根治）。 */
     volatile LONG    LastBypassReason; /* 最近请求级旁路；仅原子读写，不进入 RB_MSG/V106。 */
+    BOOLEAN          IsRemovable;      /* 可移动媒体 / USB 总线设备（禁止 AutoAttach 与默认回写） */
 } RB_DEV_EXT, *PRB_DEV_EXT;
 
 static __inline VOID RbNoteBypass(PRB_DEV_EXT ext, LONG reason)
@@ -200,6 +201,7 @@ typedef struct _RB_IOWORKER {
     SIZE_T          StageCap;
     GROUP_AFFINITY  AuxGa;       /* [多核] HT/组感知目标核（启动时一次性选好） */
     UCHAR           AuxValid;
+    volatile LONG   Pending;     /* 队列中待处理请求数：锁内增减，窃取前无锁预检以消减空队列自旋锁争用 */
 } RB_IOWORKER, *PRB_IOWORKER;
 
 /* zone 并行回写：core 早已具备 rb_stream_flush_zoned + sflush/zflush 互斥协议，
@@ -406,6 +408,9 @@ typedef struct _RB_GLOB {
      *   即将/正被销毁"那一侧，本计数挡"persist 还在用引擎"那一侧，删掉任一半都会漏。
      * 与 RbShutdownPersistInFlight() 的区别：那个读 s_PersistDone == BUSY（"有闩被认领"）。 */
     volatile LONG    PersistInFlight;
+    ULONG            PrevDynamicBudgetMB;
+    PKEVENT          LowMemEvent;
+    HANDLE           LowMemHandle;
 } RB_GLOB;
 
 extern RB_GLOB g_Rb;
@@ -650,6 +655,8 @@ VOID     RbBootMarkAttachedOnce(VOID);
 BOOLEAN  RbBootAttachedAny(VOID);
 VOID     RbVolumeRemove(PRB_DEV_EXT ext, LONG SelfRefs);   /* SelfRefs=调用方当前额外持有的引用数 */
 VOID     RbRefreshVolumeGeometry(PRB_DEV_EXT ext);
+VOID     RbDetachExtForQueryRemove(PRB_DEV_EXT ext);
+VOID     RbCloseLowMemEvent(VOID);
 NTSTATUS RbPnpStartComplete(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx);
 NTSTATUS RbPnpRemoveComplete(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx);
 

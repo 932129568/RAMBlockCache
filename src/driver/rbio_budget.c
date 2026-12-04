@@ -91,18 +91,42 @@ ULONG RbMemTotalMB(VOID)
  * 旧实现仅由本线程刷新：引擎建好到首个 tick 之间 DynamicLimitMB=0，
  * GET_STATS 的 EffectiveCacheMB 随之报 0（UI 显示"已加速 0/0 MB"），
  * 用户误判"缓存没工作"。PASSIVE_LEVEL（内部查询可用内存）。 */
+
+static BOOLEAN RbIsKernelLowMemorySignaled(VOID)
+{
+    if (!g_Rb.LowMemEvent && !g_Rb.LowMemHandle) {
+        UNICODE_STRING u;
+        RtlInitUnicodeString(&u, L"\\KernelObjects\\LowMemoryCondition");
+        g_Rb.LowMemEvent = IoCreateNotificationEvent(&u, &g_Rb.LowMemHandle);
+    }
+    if (g_Rb.LowMemEvent) {
+        return KeReadStateEvent(g_Rb.LowMemEvent) != 0;
+    }
+    return FALSE;
+}
+
+VOID RbCloseLowMemEvent(VOID)
+{
+    if (g_Rb.LowMemHandle) {
+        ZwClose(g_Rb.LowMemHandle);
+        g_Rb.LowMemHandle = NULL;
+        g_Rb.LowMemEvent = NULL;
+    }
+}
+
 VOID RbRefreshMemoryBudget(VOID)
 {
     ULONG avail;
+    BOOLEAN lowMemSignaled;
 
     PAGED_CODE();
     if (!g_Rb.Engine || !g_Rb.Config.AutoMemory) return;
     avail = RbMemAvailableMB();
     if (!avail) return;                                /* FIX[N7]: 查询失败轮跳过 */
+    lowMemSignaled = RbIsKernelLowMemorySignaled();
     {
         ULONG reserve = g_Rb.Config.MemReserveMB;
         ULONG budget;
-        static ULONG s_prev_budget = 0;   /* [OPT-BUDGET] 上一轮预算（迟滞用） */
         /* [MEM-ADAPT 2026-11-06] MemReserveMB=0 = AUTO：按【装机总物理内存】
          * 推导保留量（总容量 5%，钳在 [512MB, 8GB]）——8GB 机不过度保留、
          * 256GB 机留足余量；预算仍按每 tick 的【实时可用内存】闭环（下式），
@@ -134,15 +158,18 @@ VOID RbRefreshMemoryBudget(VOID)
          *     真正生效：切换时清 dynamic_limit，固定水位接管）。
          *     （旧注释声称"不超过 CacheSizeMB"，但实现中从无此钳位，
          *     属失实陈述，2026-11-09 更正。） */
-        if (budget > s_prev_budget) {
-            /* 向上：需显著增长才调（5% 迟滞） */
-            if (s_prev_budget && budget - s_prev_budget < s_prev_budget / 20) budget = s_prev_budget;
-        }
-        else if (budget < s_prev_budget) {
-            /* 向下：立即生效；但保底 256MB（除非可用内存本身不足 384MB） */
+        if (lowMemSignaled || (reserve && avail <= reserve)) {
+            /* High-pressure emergency yield: immediately drop budget to 0 */
+            budget = 0;
+        } else if (budget > g_Rb.PrevDynamicBudgetMB) {
+            if (g_Rb.PrevDynamicBudgetMB && budget - g_Rb.PrevDynamicBudgetMB < g_Rb.PrevDynamicBudgetMB / 20) {
+                budget = g_Rb.PrevDynamicBudgetMB;
+            }
+        } else if (budget < g_Rb.PrevDynamicBudgetMB) {
+            /* Downward reaction is immediate; only keep 256MB floor if ample headroom remains */
             if (avail > 384 && budget < 256) budget = 256;
         }
-        s_prev_budget = budget;
+        g_Rb.PrevDynamicBudgetMB = budget;
         g_Rb.DynamicLimitMB = budget;
         rb_engine_set_dynamic_limit(g_Rb.Engine, (rb_u64)budget * 1024 * 1024);
         rb_engine_set_available_mb(g_Rb.Engine, avail, budget);
@@ -158,7 +185,7 @@ VOID RbRefreshMemoryBudget(VOID)
         {
             ULONG lvl = 0;
             rb_u64 budget_bytes = ((rb_u64)budget) << 20;
-            if (reserve && avail < reserve) lvl = 3;
+            if (lowMemSignaled || (reserve && avail <= reserve)) lvl = 3;
             else if (reserve && avail < reserve * 2) lvl = 2;
             else if (budget_bytes && g_Rb.Engine) {
                 rb_stats st;

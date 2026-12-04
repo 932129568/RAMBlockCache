@@ -292,8 +292,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         CoUninitialize();
         return 2;
     }
-    state.capture.Initialize(state.compositor.GetDevice(), state.currentMonitor, state.colorInfo.isHdrActive);
-    state.renderer.Initialize(state.compositor.GetDevice(), state.compositor.GetContext(), nullptr);
+    if (!state.capture.Initialize(state.compositor.GetDevice(), state.currentMonitor, state.colorInfo.isHdrActive)) {
+        OutputDebugStringW(L"[RAMBlockCacheHost] DesktopCapture Initialize failed; falling back to backdrop-only.\n");
+    }
+    if (!state.renderer.Initialize(state.compositor.GetDevice(), state.compositor.GetContext(), nullptr)) {
+        OutputDebugStringW(L"[RAMBlockCacheHost] GlassRenderer Initialize failed; degraded rendering.\n");
+    }
 
     state.renderer.UpdateCards({
         { 24.0f, 24.0f, 1232.0f, 772.0f, 20.0f, 24.0f, 30.0f, 0, 0.0f }

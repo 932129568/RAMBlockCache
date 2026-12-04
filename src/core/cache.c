@@ -244,7 +244,7 @@ rb_engine *rb_engine_create(const rb_config *cfg)
     memset(eng,0,sizeof(*eng));
     if(cfg)eng->cfg=*cfg;
     if(eng->cfg.max_bytes==0)eng->cfg.max_bytes=((rb_u64)16ULL << 30);
-    if(eng->cfg.max_merge_len==0)eng->cfg.max_merge_len=((rb_u64)16ULL << 20); /* was 4MB effective */
+    if(eng->cfg.max_merge_len==0)eng->cfg.max_merge_len=((rb_u64)32ULL << 20); /* was 4MB effective */
     if(eng->cfg.high_water==0)eng->cfg.high_water=eng->cfg.max_bytes*RB_WM_HIGH_PCT/100;
     if(eng->cfg.low_water==0)eng->cfg.low_water=eng->cfg.max_bytes*RB_WM_LOW_PCT/100;
     if(eng->cfg.evict_high==0)eng->cfg.evict_high=eng->cfg.max_bytes*RB_WM_EVICT_HIGH_PCT/100;

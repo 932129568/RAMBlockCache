@@ -904,8 +904,24 @@ RB_NOINLINE static BOOLEAN RbTrimRangeInvalidate(PRB_DEV_EXT vext, PVOID sysBuf,
     if (count == 0 || count > RB_DMSA_RANGE_MAX) return FALSE;
     rg = (RB_DMSA_RANGE *)((PUCHAR)sysBuf + h->ParameterBlockOffset);
 
-    /* 顺序与旧路径同源：先刷脏（保数据），再按范围失效（升视图代），后由调用方 forward。
-     * 范围失效内部升 view_gen —— 在途回填自动失格（视图世代门控）。 */
+    /* [OPT-TRIM-LIFE] 临时文件/已删除扇区免写盘：先将完全覆盖的已裁剪区间内的
+     * 未落盘脏块直接在内存中作废（TRIM 语义=文件系统已释放这些簇），再刷剩余脏块，
+     * 避免把已删除的临时文件无谓写入 SSD 消耗寿命；部分覆盖的边界子块仍先刷后失效。 */
+    {
+        ULONG64 bs = (g_Rb.Config.BlockSize >= 4096) ? (ULONG64)g_Rb.Config.BlockSize : 4096ULL;
+        for (i = 0; i < (ULONG)count; i++) {
+            ULONG64 off = rg[i].Offset, len = rg[i].Length;
+            ULONG64 dsz = (ULONG64)vext->DiskSize;
+            ULONG64 a0, a1;
+            if (len == 0 || off >= dsz) continue;
+            if (len > dsz - off) len = dsz - off;
+            a0 = (off + bs - 1ULL) & ~(bs - 1ULL);
+            a1 = (off + len) & ~(bs - 1ULL);
+            if (a1 > a0) {
+                rb_stream_invalidate_range(st, a0, (size_t)(a1 - a0));
+            }
+        }
+    }
     rb_stream_flush(st, 1);
     for (i = 0; i < (ULONG)count; i++) {
         ULONG64 off = rg[i].Offset, len = rg[i].Length;
@@ -915,7 +931,7 @@ RB_NOINLINE static BOOLEAN RbTrimRangeInvalidate(PRB_DEV_EXT vext, PVOID sysBuf,
         if (len > dsz - off) len = dsz - off;
         rb_stream_invalidate_range(st, off, (size_t)len);
     }
-    RbLog(0, __LINE__, (LONG)count, L"trim: range-targeted invalidate");
+    RbLog(0, __LINE__, (LONG)count, L"trim: pre-flush discard + range-targeted invalidate");
     return TRUE;
 }
 

@@ -1210,6 +1210,7 @@ VOID RbUnload(PDRIVER_OBJECT drv)
      * 卸载中止路径（join 超时等上方 return 处）不删池——与 IoCtxLa 既有
      * 语义一致：驱动保留服役，池继续在途。 */
     RbSyncCtxPoolDelete();
+    RbCloseLowMemEvent();
 
     /* 6) 释放系统卷 PDO 引用（RegPath.Buffer 为驱动自有静态缓冲 [FIX W1]，不释放） */
     if (g_Rb.SystemVolumePdo) {

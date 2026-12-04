@@ -208,6 +208,88 @@ call qword ptr [rax+108h]     ; vtable 第 33 项 = ID3D11DeviceContext::OMSetRe
 
 ---
 
+## §0.9 v6 覆盖包已应用 —— **309 崩溃已修好并实测确认**（2026-12-04 23:1x）
+
+用户令「覆盖」。包 = `C:\Users\陈\Downloads\RAMBlockCache_V11_0_Complete_Overwrite_v6.zip`
+（477 条目 / 5.27 MB，**不含 SHA256SUMS.txt**，故逐文件自验）。
+
+### 变更范围（逐字节比对，非自述）
+
+| 项 | 数 |
+|---|---|
+| 与工作树完全相同 | 464 |
+| **变更** | **13** |
+| 新增 | 0 |
+
+13 个变更文件：
+
+```
+src/bridge-daemon/src/main.rs              48,686 -> 60,021 B   (+11,335)
+src/core/cache.c                           30,265 -> 30,265 B   (同大小/内容变)
+src/driver/rb_common.h                     48,435 -> 48,892 B
+src/driver/rbattach.c                      91,075 -> 92,246 B
+src/driver/rbctl.c                         78,684 -> 79,437 B
+src/driver/rbdriver.c                      77,863 -> 77,889 B
+src/driver/rbio_budget.c                    9,299 -> 10,086 B
+src/driver/rbio_worker.c                   79,581 -> 80,220 B
+src/driver/rbmsg.c                         50,027 -> 50,141 B
+src/driver/rbpref.c                        12,468 -> 12,468 B   (同大小/内容变)
+src/host-native/src/dcomp_compositor.cpp    4,730 ->  4,853 B   (309 修复)
+src/host-native/src/main.cpp               14,732 -> 14,984 B   (309 §7 建议)
+src/scripts/buffer_write_baseline.txt       4,963 ->  4,965 B
+```
+
+覆盖后 13/13 与包内**逐字节一致**；编码保持原契约（`git diff` = 438 行真实内容变更）。
+
+### v6 完整采纳了 309 报告的两条建议
+
+```cpp
+// dcomp_compositor.cpp：报告 §7 的补丁，原文照录
+// [FIX 309] WM_SIZE arrives synchronously inside CreateWindowExW before Initialize() runs
+if (!context_ || !swapChain_ || width == 0 || height == 0 || (width == width_ && height == height_)) return;
+
+// main.cpp：报告 §7 的「顺带建议」——两个 Initialize 的返回值不再被忽略
+if (!state.capture.Initialize(...))  { OutputDebugStringW(L"...capture Initialize failed..."); }
+if (!state.renderer.Initialize(...)) { OutputDebugStringW(L"...renderer Initialize failed..."); }
+```
+
+### 编译（全部通过）
+
+| 目标 | 产物 | 结果 |
+|---|---|---|
+| `driver` | `RAMBlockCache.sys` **204,288 B / `248494ee…`**（未签名） | BUILD OK；栈帧预算 OK（dispatch ≤230 B） |
+| `host-native-v11` | `RAMBlockCacheHost.exe` **288,256 B / `d5b385d9…`** | HOST-NATIVE-V11 BUILD OK |
+| `bridge-daemon` | `rbc-bridge-daemon.exe` | BUILD OK（6 warning，无 error） |
+
+### 309 修复**实测验证通过**（关键）
+
+| 判据 | 修复前 | v6 实测 |
+|---|---|---|
+| 窗口句柄 `MainWindowHandle` | 0（无窗口） | **1640286 / 5177944**（有窗口） |
+| 内存占用 | 23 MB（起即崩） | **113 MB**（WebView2 + D3D 已初始化） |
+| 存活时长 | < 1 s | **持续 20.3 s 未退出** |
+| 事件日志 `Id=1000` | `0xc0000005 @0x4813` | **无** |
+
+⇒ **309 根因已闭环**。窗口确实出现、进程稳定。
+
+### 门禁
+
+**18 个：17 ok / 1 FAIL**。唯一红仍是 `check_installer_contract.py`（Gate11，
+`missing tracked source: src/ui/web/bridge/server/index.ts`）——**既有问题，与 v6 无关**。
+
+### 新增工具
+
+`deliverables/RB-v11-start.cmd`（ASCII + CRLF + 无 BOM）：双击 → 一次 UAC →
+提权启动 daemon → 等 5199 → 启动 `RAMBlockCacheHost.exe`。幂等、只读。
+
+### 未做
+
+- **未提交**（R1：用户只说「覆盖」，未说提交）
+- 未签名、未部署新 sys（`248494ee…` 仍是未签名件，dist/System32 仍是 `ba6606d4…`）
+- Gate11 未处理（需架构决策，见 §0.7）
+
+---
+
 ## §1 当前任务与进度
 
 | 子任务 | 状态 | 验收判据 | 证据 |

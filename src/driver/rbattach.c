@@ -437,6 +437,8 @@ static ULONG64 RbQueryVolId(PRB_DEV_EXT ext)
                          &q, sizeof(q), buf, sizeof(buf), &ret);
     if (NT_SUCCESS(st) && ret >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
         d = (STORAGE_DEVICE_DESCRIPTOR *)buf;
+        /* BusTypeUsb == 7 (STORAGE_BUS_TYPE): mark removable/USB drives to avoid silent auto-attach & unsafe write-back */
+        ext->IsRemovable = (d->RemovableMedia || (ULONG)d->BusType == 7) ? TRUE : FALSE;
         if (d->SerialNumberOffset != 0 &&
             d->SerialNumberOffset < ret) {
             /* 序列号在描述符缓冲内（字节偏移，NUL 终止 ASCII） */
@@ -744,6 +746,7 @@ VOID RbAutoAttachSweep(VOID)
         /* 几何未实测（开机 START 时卷未就绪/查询失败）：此处 PASSIVE 重试。
          * 失败保持 FALSE，下轮 30s 再来——绝不带着未知几何建流。 */
         if (!e->GeometryValid) RbRefreshVolumeGeometry(e);
+        if (g_Rb.AutoAttach && e->IsRemovable) { RbDerefExt(e); continue; }
         if (!e->Removed && e->GeometryValid && e->DiskSize > 0 && !e->IsAttached && e->Letter) {
             tried++;
             RbAttachVolumeByLetter(e->Letter);  /* 内部自带全部拒绝闸门与日志 */
@@ -944,6 +947,8 @@ static VOID RbGeoWorkRoutine(PDEVICE_OBJECT DeviceObject, PVOID Context)
             } else if (!g_Rb.AutoAttachAll && ext->Pdo && RbIsBootCriticalPdo(ext->Pdo)) {
                 RbLog(0, __LINE__, 0,
                       L"auto-attach skip: boot-critical (pagefile/dump); set AutoAttachAll=1 to allow");
+            } else if (ext->IsRemovable) {
+                RbLog(0, __LINE__, 0, L"auto-attach skip: removable/USB volume");
             } else if (RbFeatRefuseLetter(ext->Letter)) {
                 RbLog(1, __LINE__, 0, L"auto-attach skip: L2 storage volume");
             } else {
@@ -1198,6 +1203,10 @@ static NTSTATUS RbAttachVolumeByLetterImpl(WCHAR letter, BOOLEAN forRebuild)
         }
         /* [FIX W10] 显式发布屏障：x86 强序下天然安全，ARM64 下须保证数据路径
          * 先见 IsAttached 再见 Stream 的存储顺序（否则新 I/O 判热开却读到 NULL） */
+        if (ext->IsRemovable && ext->WriteMode != RB_WRITEMODE_THROUGH) {
+            ext->WriteMode = RB_WRITEMODE_THROUGH;
+            RbLog(1, __LINE__, 0, L"attach: removable/USB volume forced to write-through for data safety");
+        }
         KeMemoryBarrier();
         ext->IsAttached = TRUE;
         RbBootMarkAttachedOnce();       /* [A4] 本引导「曾挂过卷」证据（关机 clean 门用） */
@@ -1727,4 +1736,20 @@ VOID RbVolumeEnumerateAll(RB_VOLUME_LIST *out)
         return;
     }
     out->Count = n;
+}
+
+VOID RbDetachExtForQueryRemove(PRB_DEV_EXT ext)
+{
+    PAGED_CODE();
+    if (!ext || !ext->IsAttached) return;
+    ext->IsAttached = FALSE;
+    KeMemoryBarrier();
+    if (ext->Stream) {
+        rb_stream_flush(ext->Stream, 1);
+        if (rb_stream_dirty_bytes(ext->Stream))
+            rb_stream_flush(ext->Stream, 1);
+        if (rb_stream_dirty_bytes(ext->Stream) == 0)
+            rb_stream_discard_all(ext->Stream);
+    }
+    RbLog(0, __LINE__, 0, L"pnp query-remove: volume flushed and detached cleanly");
 }

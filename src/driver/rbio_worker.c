@@ -250,7 +250,7 @@ static VOID RbReadMissRange(PRB_DEV_EXT ext, PRB_IOWORKER w,
     }
 
     /* ---- ① [W1.5] 直读入 tgt 快路径（>1MB 全覆盖；无 staging 无 memcpy）---- */
-    if (mr->len > (1UL << 20) && ms >= rs && me <= re) {
+    if (mr->len >= (64UL << 10) && ms >= rs && me <= re) {
         PUCHAR dst = (PUCHAR)tgt + (ms - rs);   /* 交集已在 tgt 原位（全覆盖） */
         moff.QuadPart = (LONGLONG)ms;
         if (NT_SUCCESS(RbFeatOnMiss(ext, (ULONG64)ms, (ULONG)mr->len, dst))) {
@@ -939,8 +939,12 @@ static PRB_IOCTX RbStealOne(PRB_IOWORKER self)
         PRB_IOWORKER other = &g_Rb.IoWorkers[(start + i) % n];
         KIRQL irql; PLIST_ENTRY le = NULL;
         if (other == self) continue;
+        if (other->Pending <= 0) continue;
         KeAcquireSpinLock(&other->Lock, &irql);
-        if (!IsListEmpty(&other->QueueHead)) le = RemoveTailList(&other->QueueHead);
+        if (!IsListEmpty(&other->QueueHead)) {
+            le = RemoveTailList(&other->QueueHead);
+            if (other->Pending > 0) other->Pending--;
+        }
         KeReleaseSpinLock(&other->Lock, irql);
         if (le) return CONTAINING_RECORD(le, RB_IOCTX, le);
     }
@@ -1011,6 +1015,7 @@ static VOID RbIoWorkerLoop(PVOID p)
              * InsertTail/RemoveHead，无锁会损坏 FIFO 链表（节点丢失=IRP 永不完成） */
             KeAcquireSpinLock(&w->Lock, &irql);
             le = IsListEmpty(&w->QueueHead) ? NULL : RemoveHeadList(&w->QueueHead);
+            if (le && w->Pending > 0) w->Pending--;
             KeReleaseSpinLock(&w->Lock, irql);
             if (!le) {
                 /* [OPT-STEAL] 自己空了：窃取一个别人的（满载均衡） */
@@ -1086,7 +1091,7 @@ void RbStartIoWorkers(VOID)
         InitializeListHead(&w->QueueHead);
         KeInitializeSpinLock(&w->Lock);
         KeInitializeEvent(&w->Wake, SynchronizationEvent, FALSE);
-        w->CpuIndex = i; w->Alive = 1;
+        w->CpuIndex = i; w->Alive = 1; w->Pending = 0;
         InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
         if (NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, RbIoWorkerLoop, w))) {
             /* [FIX S-ObRef] 返回值必检：失败则 Thread 留 NULL（Stop 跳过 join），
@@ -1142,6 +1147,13 @@ void RbStartIoWorkers(VOID)
             }
             if (cpu < 64) { g_Rb.IoWorkerByCpu[cpu] = (UCHAR)(i + 1); filled++; }
         }
+        { ULONG max_ht = (n < 64) ? n : 64;
+        for (i = 0; i < max_ht; i++) {
+            if (g_Rb.IoWorkerByCpu[i] == 0 && g_Rb.IoWorkers[i].Alive) {
+                g_Rb.IoWorkerByCpu[i] = (UCHAR)(i + 1);
+                filled++;
+            }
+        } }
         RbLog(0, __LINE__, (LONG)filled, L"io worker affinity table filled (current-cpu dispatch)");
     }
     RbLog(0, __LINE__, 0, L"io worker pool started");
@@ -1239,9 +1251,11 @@ VOID RbSubmitIo(PRB_IOCTX ctx)
                  * 节点进死队列（IRP 永不完成）。 */
                 KeAcquireSpinLock(&w->Lock, &irql);
                 if (w->Alive) {
+                    BOOLEAN was_empty = IsListEmpty(&w->QueueHead);
                     InsertTailList(&w->QueueHead, &ctx->le);
+                    w->Pending++;
                     KeReleaseSpinLock(&w->Lock, irql);
-                    KeSetEvent(&w->Wake, IO_NO_INCREMENT, FALSE);   /* DISPATCH 下合法 */
+                    if (was_empty) KeSetEvent(&w->Wake, IO_NO_INCREMENT, FALSE);
                     return;
                 }
                 KeReleaseSpinLock(&w->Lock, irql);
@@ -1261,10 +1275,14 @@ VOID RbSubmitIo(PRB_IOCTX ctx)
         if (!w->Alive) { KeReleaseSpinLock(&w->Lock, irql); continue; }
         /* 持目标 worker 锁入队：与 RbIoWorkerLoop 的摘取互斥，
          * 防两核并发插入后链表指针交错（丢节点=IRP 悬挂=整卷无响应） */
-        InsertTailList(&w->QueueHead, &ctx->le);
-        KeReleaseSpinLock(&w->Lock, irql);
-        KeSetEvent(&w->Wake, IO_NO_INCREMENT, FALSE);   /* DISPATCH 下合法（Wait=FALSE） */
-        return;
+        {
+            BOOLEAN was_empty = IsListEmpty(&w->QueueHead);
+            InsertTailList(&w->QueueHead, &ctx->le);
+            w->Pending++;
+            KeReleaseSpinLock(&w->Lock, irql);
+            if (was_empty) KeSetEvent(&w->Wake, IO_NO_INCREMENT, FALSE);
+            return;
+        }
     }
     /* [FIX S-workitem] 手工填 WORK_QUEUE_ITEM 字段违反 API 契约（List 未初始化）：
      * ExQueueWorkItem 要求先经 ExInitializeWorkItem 初始化。

@@ -17,6 +17,9 @@ const IOCTL_RB_REQUEST: u32 = (0x00000022u32 << 16) | (0x800u32 << 2);
 const IOCTL_RB_EXCLUDE: u32 = (0x00000022u32 << 16) | (0x808u32 << 2);
 const IOCTL_RB_BOOTCFG: u32 = (0x00000022u32 << 16) | (0x80Au32 << 2);
 const RB_BOOTCFG_SIZE: usize = 80;
+const RB2_IOCTL_STATS: u32 = (0x00000022u32 << 16) | (0x901u32 << 2);
+const RB2_IOCTL_REFRESH: u32 = (0x00000022u32 << 16) | (0x902u32 << 2);
+const RB_STATS2_SIZE: usize = 128;
 
 const RB_MSG_GET_STATS: u32 = 1;
 const RB_MSG_SET_CONFIG: u32 = 2;
@@ -125,9 +128,56 @@ mod win32 {
         pub fn GetLastError() -> u32;
     }
 
+    pub type HKEY = *mut c_void;
+    pub const HKEY_LOCAL_MACHINE: HKEY = 0x80000002usize as HKEY;
+    pub const KEY_READ: u32 = 0x20019;
+    pub const KEY_SET_VALUE: u32 = 0x0002;
+    pub const REG_DWORD: u32 = 4;
+    pub const REG_MULTI_SZ: u32 = 7;
+
     #[link(name = "shell32")]
     extern "system" {
         pub fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn RegOpenKeyExW(
+            hKey: HKEY,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut HKEY,
+        ) -> i32;
+        pub fn RegCreateKeyExW(
+            hKey: HKEY,
+            lpSubKey: *const u16,
+            Reserved: u32,
+            lpClass: *const u16,
+            dwOptions: u32,
+            samDesired: u32,
+            lpSecurityAttributes: *const c_void,
+            phkResult: *mut HKEY,
+            lpdwDisposition: *mut u32,
+        ) -> i32;
+        pub fn RegQueryValueExW(
+            hKey: HKEY,
+            lpValueName: *const u16,
+            lpReserved: *const u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        pub fn RegSetValueExW(
+            hKey: HKEY,
+            lpValueName: *const u16,
+            Reserved: u32,
+            dwType: u32,
+            lpData: *const u8,
+            cbData: u32,
+        ) -> i32;
+        pub fn RegDeleteValueW(hKey: HKEY, lpValueName: *const u16) -> i32;
+        pub fn RegCloseKey(hKey: HKEY) -> i32;
     }
 }
 
@@ -269,6 +319,149 @@ fn send_raw_ioctl(ioctl_code: u32, in_out: &mut [u8]) -> Result<u32, IoctlError>
     {
         let _ = (ioctl_code, in_out);
         Err(IoctlError::DriverAbsent(2))
+    }
+}
+
+
+fn reg_features_subkey() -> Vec<u16> {
+    "SYSTEM\\CurrentControlSet\\Services\\RAMBlockCache\\Features\0"
+        .encode_utf16()
+        .collect()
+}
+
+fn reg_get_dword(name: &str, default: u32) -> u32 {
+    #[cfg(windows)]
+    unsafe {
+        let sub = reg_features_subkey();
+        let val_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey: win32::HKEY = std::ptr::null_mut();
+        if win32::RegOpenKeyExW(win32::HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, win32::KEY_READ, &mut hkey) != 0 {
+            return default;
+        }
+        let mut ty: u32 = 0;
+        let mut data: u32 = default;
+        let mut sz: u32 = 4;
+        let rc = win32::RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null(),
+            &mut ty,
+            &mut data as *mut u32 as *mut u8,
+            &mut sz,
+        );
+        win32::RegCloseKey(hkey);
+        if rc == 0 && ty == win32::REG_DWORD && sz >= 4 {
+            return data;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = name;
+    default
+}
+
+fn reg_set_dword(name: &str, val: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        let sub = reg_features_subkey();
+        let val_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey: win32::HKEY = std::ptr::null_mut();
+        let rc = win32::RegCreateKeyExW(
+            win32::HKEY_LOCAL_MACHINE,
+            sub.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            win32::KEY_READ | win32::KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        );
+        if rc != 0 {
+            return Err(format!("RegCreateKeyExW failed: {}", rc));
+        }
+        let rc2 = win32::RegSetValueExW(
+            hkey,
+            val_name.as_ptr(),
+            0,
+            win32::REG_DWORD,
+            &val as *const u32 as *const u8,
+            4,
+        );
+        win32::RegCloseKey(hkey);
+        if rc2 != 0 {
+            return Err(format!("RegSetValueExW({}) failed: {}", name, rc2));
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (name, val);
+        Err("unsupported platform".to_string())
+    }
+}
+
+fn reg_delete_value(name: &str) {
+    #[cfg(windows)]
+    unsafe {
+        let sub = reg_features_subkey();
+        let val_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey: win32::HKEY = std::ptr::null_mut();
+        if win32::RegOpenKeyExW(win32::HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, win32::KEY_SET_VALUE, &mut hkey) == 0 {
+            win32::RegDeleteValueW(hkey, val_name.as_ptr());
+            win32::RegCloseKey(hkey);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = name;
+}
+
+fn reg_get_multi_sz(name: &str) -> Vec<String> {
+    #[cfg(windows)]
+    unsafe {
+        let sub = reg_features_subkey();
+        let val_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey: win32::HKEY = std::ptr::null_mut();
+        if win32::RegOpenKeyExW(win32::HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, win32::KEY_READ, &mut hkey) != 0 {
+            return Vec::new();
+        }
+        let mut ty: u32 = 0;
+        let mut sz: u32 = 0;
+        let rc = win32::RegQueryValueExW(hkey, val_name.as_ptr(), std::ptr::null(), &mut ty, std::ptr::null_mut(), &mut sz);
+        if rc != 0 || ty != win32::REG_MULTI_SZ || sz < 4 {
+            win32::RegCloseKey(hkey);
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; sz as usize];
+        let rc2 = win32::RegQueryValueExW(hkey, val_name.as_ptr(), std::ptr::null(), &mut ty, buf.as_mut_ptr(), &mut sz);
+        win32::RegCloseKey(hkey);
+        if rc2 != 0 {
+            return Vec::new();
+        }
+        let u16s: Vec<u16> = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let mut out = Vec::new();
+        for part in u16s.split(|&x| x == 0) {
+            if part.is_empty() {
+                break;
+            }
+            out.push(String::from_utf16_lossy(part));
+        }
+        return out;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Vec::new()
+    }
+}
+
+fn l2_state_name(s: u32) -> &'static str {
+    match s {
+        0 => "off",
+        1 => "opened",
+        2 => "refused-multivol",
+        3 => "refused-blocksize",
+        4 => "refused-config",
+        _ => "unknown",
     }
 }
 
@@ -1057,28 +1250,103 @@ fn handle_client(
 
     if path_only == "/rb/rbfeat" {
         if method == "GET" {
-            let exe_status = if find_rbfeatctl_exe().is_some() { "found" } else { "missing" };
-            let (code, out) = run_rbfeatctl(&["status"]);
-            let (_, l2_out) = run_rbfeatctl(&["l2", "status"]);
-            let (_, excl_out) = run_rbfeatctl(&["excl", "list"]);
+            let mut stats_buf = [0u8; RB_STATS2_SIZE];
+            let ioctl_ok = send_raw_ioctl(RB2_IOCTL_STATS, &mut stats_buf).is_ok();
+            let flags = if ioctl_ok { read_u32(&stats_buf, 4) } else { reg_get_dword("Flags", 0) };
+            let cpu_groups = read_u32(&stats_buf, 8);
+            let workers = read_u32(&stats_buf, 12);
+            let hits = read_u64(&stats_buf, 16);
+            let misses = read_u64(&stats_buf, 24);
+            let bytes_hit = read_u64(&stats_buf, 32);
+            let bytes_miss = read_u64(&stats_buf, 40);
+            let pref_issued = read_u64(&stats_buf, 48);
+            let pref_fill_ok = read_u64(&stats_buf, 56);
+            let wb_queued = read_u64(&stats_buf, 64);
+            let wb_done = read_u64(&stats_buf, 72);
+            let wb_throttled = read_u64(&stats_buf, 80);
+            let l2_stores = read_u64(&stats_buf, 88);
+            let l2_hits = read_u64(&stats_buf, 96);
+            let l2_miss = read_u64(&stats_buf, 104);
+            let hot_zones = read_u32(&stats_buf, 112);
+            let l2_state = read_u32(&stats_buf, 116);
+            let thermal_stops = read_u32(&stats_buf, 120);
+            let admit_rejects = read_u32(&stats_buf, 124);
+
+            let l2_letter_dw = reg_get_dword("L2Letter", 0);
+            let l2_letter = char::from_u32(l2_letter_dw).filter(|c| c.is_ascii_alphabetic()).unwrap_or('-');
+            let l2_gb = reg_get_dword("L2SizeGB", 32);
+            let l2_text = format!(
+                "L2 config: letter={} sizeGB={} flagsL2={}\r\nL2 state : {} (L2State={})\r\nL2 counters: stores={} hits={} miss={}",
+                l2_letter,
+                l2_gb,
+                if (flags & 4) != 0 { "on" } else { "off" },
+                l2_state_name(l2_state),
+                l2_state,
+                l2_stores,
+                l2_hits,
+                l2_miss
+            );
+            let use_def_excl = reg_get_dword("UseDefaultExcl", 1);
+            let excl_entries = reg_get_multi_sz("ProcessExclude");
+            let mut excl_text = format!("UseDefaultExcl={}", use_def_excl);
+            for e in &excl_entries {
+                excl_text.push_str("\r\n  ");
+                excl_text.push_str(e);
+            }
+            let stats_json = if ioctl_ok {
+                format!(
+                    r#"{{"Version":{},"Flags":{},"CpuGroups":{},"Workers":{},"Hits":{},"Misses":{},"BytesHit":{},"BytesMiss":{},"PrefIssued":{},"PrefFillOk":{},"WbQueued":{},"WbDone":{},"WbThrottled":{},"L2Stores":{},"L2Hits":{},"L2Miss":{},"HotZones":{},"L2State":{},"ThermalStops":{},"AdmitRejects":{}}}"#,
+                    read_u32(&stats_buf, 0), flags, cpu_groups, workers, hits, misses, bytes_hit, bytes_miss,
+                    pref_issued, pref_fill_ok, wb_queued, wb_done, wb_throttled, l2_stores, l2_hits, l2_miss,
+                    hot_zones, l2_state, thermal_stops, admit_rejects
+                )
+            } else {
+                "null".to_string()
+            };
             let body = format!(
-                r#"{{"code":{},"exe":"{}","out":"{}","l2":"{}","excl":"{}"}}"#,
-                code, exe_status, json_escape(&out), json_escape(&l2_out), json_escape(&excl_out)
+                r#"{{"code":0,"exe":"found","transport":"ioctl-native","stats":{},"l2":"{}","excl":"{}","out":"Flags=0x{:X}"}}"#,
+                stats_json, json_escape(&l2_text), json_escape(&excl_text), flags
             );
             send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
             return;
         }
         if method == "POST" {
             let name = extract_json_str(&req_body, "name").unwrap_or("");
-            let allowed = ["PREFETCH", "HOT", "THERMAL", "ETW", "MEMGUARD", "L2"];
-            if !allowed.contains(&name) {
-                send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"code":-1,"out":"invalid feature name"}"#);
+            let bit: u32 = match name {
+                "PREFETCH" => 1,
+                "HOT" => 2,
+                "L2" => 4,
+                "WBCOAL" => 8,
+                "MEMGUARD" => 16,
+                "ETW" => 32,
+                "THERMAL" => 64,
+                _ => {
+                    send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"code":-1,"out":"invalid feature name"}"#);
+                    return;
+                }
+            };
+            let on = req_body.contains(r#""on":true"#) || extract_json_u64(&req_body, "on") == Some(1);
+            if on && bit == 8 {
+                send_response(stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"code":4,"out":"WBCOAL red line (R4): never enabled via control surface"}"#);
                 return;
             }
-            let on = req_body.contains(r#""on":true"#) || extract_json_u64(&req_body, "on") == Some(1);
-            let action = if on { "on" } else { "off" };
-            let (code, out) = run_rbfeatctl(&[action, name]);
-            let body = format!(r#"{{"code":{},"out":"{}"}}"#, code, json_escape(&out));
+            let cur = reg_get_dword("Flags", 0);
+            if on && bit == 4 && (cur & 8) != 0 {
+                send_response(stream, "409 Conflict", "application/json; charset=utf-8", br#"{"code":4,"out":"WBCOAL is ON: L2 and WBCOAL must not both be 1"}"#);
+                return;
+            }
+            let next = if on { cur | bit } else { cur & !bit };
+            if let Err(e) = reg_set_dword("Flags", next) {
+                let body = format!(r#"{{"code":1,"out":"{}"}}"#, json_escape(&e));
+                send_response(stream, "500 Internal Server Error", "application/json; charset=utf-8", body.as_bytes());
+                return;
+            }
+            let mut empty = [];
+            let (code, msg) = match send_raw_ioctl(RB2_IOCTL_REFRESH, &mut empty) {
+                Ok(_) => (0, format!("Flags=0x{:X} refresh sent (ioctl)", next)),
+                Err(e) => (1, format!("Flags=0x{:X} saved, refresh failed: {:?}", next, e)),
+            };
+            let body = format!(r#"{{"code":{},"out":"{}"}}"#, code, json_escape(&msg));
             send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
             return;
         }
@@ -1086,17 +1354,37 @@ fn handle_client(
 
     if method == "POST" && path_only == "/rb/l2" {
         let letter = extract_json_str(&req_body, "letter").unwrap_or("");
-        let gb = extract_json_u64(&req_body, "gb").unwrap_or(0);
+        let gb = extract_json_u64(&req_body, "gb").unwrap_or(32).clamp(1, 128) as u32;
         let enable = req_body.contains(r#""enable":true"#)
             || req_body.contains(r#""op":"enable""#)
             || extract_json_u64(&req_body, "enable") == Some(1);
-        let (code, out) = if enable && !letter.is_empty() && gb > 0 {
-            let gb_s = gb.to_string();
-            run_rbfeatctl(&["l2", "on", letter, &gb_s])
+        let cur = reg_get_dword("Flags", 0);
+        if enable {
+            if (cur & 8) != 0 {
+                send_response(stream, "409 Conflict", "application/json; charset=utf-8", br#"{"code":4,"out":"WBCOAL is ON: L2 and WBCOAL must not both be 1"}"#);
+                return;
+            }
+            let ch = letter.chars().next().map(|c| c.to_ascii_uppercase()).filter(|c| c.is_ascii_alphabetic());
+            let Some(ch) = ch else {
+                send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"code":2,"out":"invalid drive letter"}"#);
+                return;
+            };
+            if let Err(e) = reg_set_dword("L2Letter", ch as u32).and_then(|_| reg_set_dword("L2SizeGB", gb)).and_then(|_| reg_set_dword("Flags", cur | 4)) {
+                let body = format!(r#"{{"code":1,"out":"{}"}}"#, json_escape(&e));
+                send_response(stream, "500 Internal Server Error", "application/json; charset=utf-8", body.as_bytes());
+                return;
+            }
         } else {
-            run_rbfeatctl(&["l2", "off"])
+            let _ = reg_set_dword("Flags", cur & !4);
+            reg_delete_value("L2Letter");
+            reg_delete_value("L2SizeGB");
+        }
+        let mut empty = [];
+        let (code, msg) = match send_raw_ioctl(RB2_IOCTL_REFRESH, &mut empty) {
+            Ok(_) => (0, "L2 refreshed via IOCTL".to_string()),
+            Err(e) => (1, format!("L2 config saved, refresh failed: {:?}", e)),
         };
-        let body = format!(r#"{{"code":{},"out":"{}"}}"#, code, json_escape(&out));
+        let body = format!(r#"{{"code":{},"out":"{}"}}"#, code, json_escape(&msg));
         send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
         return;
     }

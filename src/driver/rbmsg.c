@@ -539,6 +539,10 @@ NTSTATUS RbDispatchPnp(PDEVICE_OBJECT dev, PIRP irp)
     }
 
     switch (sp->MinorFunction) {
+    case IRP_MN_QUERY_REMOVE_DEVICE:
+        RbDetachExtForQueryRemove(ext);
+        return RbForward(dev, irp);
+
     case IRP_MN_SURPRISE_REMOVAL:
         /* [P2-1] 仅停接 + 唤醒后台回写线程；真正落盘与拆栈等随后的 REMOVE
          * （PASSIVE 工作项内 RbVolumeRemove → rb_stream_destroy → flush）。

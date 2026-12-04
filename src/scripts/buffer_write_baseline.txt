@@ -73,7 +73,7 @@ if (pn.Group == 0 && pn.Number < 64) return pn.Number;
 if (c < 64) {
 if (c < 64) {
 for (i = 0; i < 64; i++) {
-if (mr->len > (1UL << 20) && ms >= rs && me <= re) {
+if (mr->len >= (64UL << 10) && ms >= rs && me <= re) {
 for (i = 0; i + 1 < RB_EVENT_TEXT && stageText[i]; i++)
 if (rc < 0 || mcnt < 0 || mcnt > RB_MAX_RANGES) {
 if (cpu < 64) { g_Rb.IoWorkerByCpu[cpu] = (UCHAR)(i + 1); filled++; }

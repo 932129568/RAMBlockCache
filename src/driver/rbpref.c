@@ -21,9 +21,9 @@
 #include "rb_common2.h"
 
 #define RB2_SLOTS             128
-#define RB2_PREF_MAX_GLOBAL   8
+#define RB2_PREF_MAX_GLOBAL   16
 #define RB2_PREF_CHUNK        (8u << 20)      /* 单个预读作业 <=8MB */
-#define RB2_PREF_COOLDOWN     20000000LL      /* 每流冷却 2s（100ns 单位） */
+#define RB2_PREF_COOLDOWN     2000000LL      /* 每流冷却 2s（100ns 单位） */
 
 typedef struct _RB2_ST {
     PVOID          Ext;
@@ -207,7 +207,7 @@ VOID RbPrefStream(PVOID Extp, ULONG64 lba, ULONG len)
     if (lba == f->Last && len) f->Seq++; else f->Seq = 1;
     f->Last = lba + len;
     f->Tick = now;
-    fire = (f->Seq >= 4) && (now.QuadPart - f->Cool.QuadPart) > RB2_PREF_COOLDOWN;
+    fire = (f->Seq >= 3) && (now.QuadPart - f->Cool.QuadPart) > RB2_PREF_COOLDOWN;
     if (fire) f->Cool = now;                 /* 冷却即互斥，重复触发被挡 */
     KeReleaseSpinLock(&s_Lk, irql);
 

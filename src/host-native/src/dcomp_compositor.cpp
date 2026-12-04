@@ -92,7 +92,8 @@ bool DCompCompositor::CreateBackbufferRtv() {
 }
 
 void DCompCompositor::Resize(uint32_t width, uint32_t height) {
-    if (width == 0 || height == 0 || (width == width_ && height == height_)) return;
+    // [FIX 309] WM_SIZE arrives synchronously inside CreateWindowExW before Initialize() runs
+    if (!context_ || !swapChain_ || width == 0 || height == 0 || (width == width_ && height == height_)) return;
     width_ = width;
     height_ = height;
     context_->OMSetRenderTargets(0, nullptr, nullptr);

@@ -544,6 +544,72 @@ void SetUserTranslucency(float t) noexcept;                                     
 
 ---
 
+## §0.14 v9 覆盖 —— 无边框窗口边缘拖拽调整 + 遮挡检测优化（2026-12-05 00:4x）
+
+用户令「覆盖」。包 = `RAMBlockCache_V11_0_Complete_Overwrite_v9.zip`（480 条目）。
+471 相同 / **7 变化** / **2 新增（均为 `__pycache__/*.pyc`，已跳过）**。
+
+**本包质量最好**：`main.cpp` 无破损转义；`HANDOVER-CURRENT.md` 与本地**逐字节相同**
+（44,521 B）——说明包是用最新交接册打的，不用跳过也不用改。
+
+### 覆盖 7 个
+
+| 文件 | 变化 | 性质 |
+|---|---|---|
+| `src/host-native/src/main.cpp` | 18,616 → 21,619（**+3,003**） | 边缘拖拽 + 遮挡检测 |
+| `src/host-native/src/glass_renderer.cpp` | 19,883 → 20,648（+765） | 渲染 |
+| `src/host-native/src/glass_renderer.hpp` | 3,974 → 4,062（+88） | 接口 |
+| `src/host-native/src/desktop_capture.cpp` | 7,107 → 7,352（+245） | 捕获 |
+| `src/host-native/shaders/blur_lds_1d.hlsl` | 1,447 → 1,551（+104） | 模糊 |
+| `src/ui/web/src/styles/liquid-glass-v11.css` | 4,342 → 4,455（+113） | 样式 |
+| `src/host-native/src/dcomp_compositor.cpp` | 4,853 → 4,833（**−20**） | 精简 |
+
+### 新增：无边框窗口可拖边缘改变大小
+
+```cpp
+case WM_NCHITTEST:   // 非最大化时才允许
+    constexpr LONG kBorder = 5;
+    if (top && left)  return HTTOPLEFT;
+    if (top && right) return HTTOPRIGHT;
+    if (bottom && left)  return HTBOTTOMLEFT;
+    if (bottom && right) return HTBOTTOMRIGHT;
+    if (left)   return HTLEFT;
+    if (right)  return HTRIGHT;
+    if (top)    return HTTOP;
+    if (bottom) return HTBOTTOM;
+    return HTCLIENT;
+```
+
+配套：`RenderOneFrame(..., bool syncPresent = true, bool knownOccluded = false)` 增加两参数；
+拖动时 `RenderOneFrame(*state, hwnd, true, false)`。
+遮挡检测改为 `GetWindowRect(prev)` **矩形相交预筛**，跳过与自身不重叠的窗口（减少无效枚举）。
+
+### 编译 + 运行
+
+`host-native-v11` **BUILD OK**；`RAMBlockCacheHost.exe` = **343,552 B / `01549157…`**
+`web` **BUILD OK**（2.53s）
+
+| 判据 | v8 | **v9** |
+|---|---|---|
+| 宿主 hwnd | 1705788 | 3344434 |
+| 宿主内存 | 162.7 MB | 104.8 MB |
+| `msedgewebview2.exe` | 22 | **21** |
+| `Id=1000` | 无 | 无 |
+
+> 21 vs 22 是 WebView2 子进程合并/波动，不影响"WebView 已加载"的判定。
+
+### 包质量观察（可复用的判断）
+
+v9 是这六轮里第一版**同时满足**「无破损转义 + HANDOVER 与本地同步 + 无活文件冲突」的包。
+前几轮每次都要处理其中至少一项。**逐文件比对这一步不能省**，但 v9 证明包作者在收敛。
+
+### 未做
+
+- **未提交**（用户只说「覆盖」）
+- 未跑全门禁；驱动未变
+
+---
+
 ## §1 当前任务与进度
 
 | 子任务 | 状态 | 验收判据 | 证据 |

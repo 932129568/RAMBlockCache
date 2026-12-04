@@ -227,7 +227,8 @@ bool GlassRenderer::Initialize(ID3D11Device* device, ID3D11DeviceContext* contex
     rbDesc.ByteWidth = sizeof(GlassCardGPU);
     rbDesc.Usage = D3D11_USAGE_STAGING;
     rbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    device_->CreateBuffer(&rbDesc, nullptr, &cardReadbackBuf_);
+    device_->CreateBuffer(&rbDesc, nullptr, &cardReadbackBuf_[0]);
+    device_->CreateBuffer(&rbDesc, nullptr, &cardReadbackBuf_[1]);
 
     D3D11_TEXTURE2D_DESC waveDesc{};
     waveDesc.Width = kWaveGridSize;
@@ -249,9 +250,9 @@ bool GlassRenderer::Initialize(ID3D11Device* device, ID3D11DeviceContext* contex
 }
 
 bool GlassRenderer::EnsureBlurTargets(uint32_t width, uint32_t height) {
-    // Full-resolution targets match blur_lds_1d.hlsl 1:1 gInput.Load() coordinates (prevents 2x zoom & top-left shift)
-    const uint32_t targetW = std::max(1u, width);
-    const uint32_t targetH = std::max(1u, height);
+    // Quarter-resolution targets (16x fewer pixels) sampled via normalized UV in blur_lds_1d.hlsl
+    const uint32_t targetW = std::max(1u, width / 4);
+    const uint32_t targetH = std::max(1u, height / 4);
     if (blurTexA_ && blurW_ == targetW && blurH_ == targetH) return true;
 
     blurW_ = targetW;
@@ -368,8 +369,10 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
     }
     impulse_.strength = 0.0f;
 
+    const uint32_t expectedBlurW = std::max(1u, screenW / 4);
+    const uint32_t expectedBlurH = std::max(1u, screenH / 4);
     static bool s_blurPopulated = false;
-    const bool needBgCompute = desktopDirtyIntersected || !s_blurPopulated || !blurTexA_ || blurW_ != screenW || blurH_ != screenH;
+    const bool needBgCompute = desktopDirtyIntersected || !s_blurPopulated || !blurTexA_ || blurW_ != expectedBlurW || blurH_ != expectedBlurH;
     ID3D11ShaderResourceView* activeBlurSrv = desktopSrv;
     if (EnsureBlurTargets(screenW, screenH)) {
         if (needBgCompute) {
@@ -377,8 +380,9 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
             ID3D11ShaderResourceView* nullSrv = nullptr;
             context_->CSSetShader(blurCs_.Get(), nullptr, 0);
             context_->CSSetConstantBuffers(0, 1, blurCb_.GetAddressOf());
+            context_->CSSetSamplers(0, 1, linearClampSampler_.GetAddressOf());
 
-            for (int pass = 0; pass < 3; ++pass) {
+            for (int pass = 0; pass < 2; ++pass) {
                 ID3D11ShaderResourceView* srcH = (pass == 0) ? desktopSrv : blurSrvB_.Get();
                 BlurParamsCBData bcbH{ blurW_, blurH_, 1, 0, 3.0f, 3, { 0.0f, 0.0f } };
                 context_->UpdateSubresource(blurCb_.Get(), 0, nullptr, &bcbH, 0, 0);
@@ -404,6 +408,22 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
         activeBlurSrv = blurSrvB_.Get();
     }
 
+    const uint32_t readIdx = readbackWriteIdx_ ^ 1u;
+    if (readbackPending_[readIdx] && cardReadbackBuf_[readIdx]) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        HRESULT hrMap = context_->Map(cardReadbackBuf_[readIdx].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (SUCCEEDED(hrMap)) {
+            const auto* gpuCard = static_cast<const GlassCardGPU*>(mapped.pData);
+            lastAvgLumaY_ = gpuCard->bgLumaY;
+            if (lastAvgLumaY_ < 0.30f) lastDarkPolarity_ = true;
+            else if (lastAvgLumaY_ > 0.42f) lastDarkPolarity_ = false;
+            context_->Unmap(cardReadbackBuf_[readIdx].Get(), 0);
+            readbackPending_[readIdx] = false;
+        } else if (hrMap != DXGI_ERROR_WAS_STILL_DRAWING) {
+            readbackPending_[readIdx] = false;
+        }
+    }
+
     if (needBgCompute || cardsDirty_) {
         ReduceCBData rcb{
             static_cast<float>(screenW), static_cast<float>(screenH),
@@ -426,18 +446,12 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
         context_->CSSetShaderResources(0, 1, &nullSrv);
 
         ULONGLONG nowMs = GetTickCount64();
-        if (cardReadbackBuf_ && (nowMs - lastPolarityTickMs_ >= 200)) {
+        if (cardReadbackBuf_[readbackWriteIdx_] && !readbackPending_[readbackWriteIdx_] && (nowMs - lastPolarityTickMs_ >= 250)) {
             lastPolarityTickMs_ = nowMs;
             D3D11_BOX srcBox{ 0, 0, 0, sizeof(GlassCardGPU), 1, 1 };
-            context_->CopySubresourceRegion(cardReadbackBuf_.Get(), 0, 0, 0, 0, cardBuffer_.Get(), 0, &srcBox);
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (SUCCEEDED(context_->Map(cardReadbackBuf_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-                const auto* gpuCard = static_cast<const GlassCardGPU*>(mapped.pData);
-                lastAvgLumaY_ = gpuCard->bgLumaY;
-                if (lastAvgLumaY_ < 0.30f) lastDarkPolarity_ = true;
-                else if (lastAvgLumaY_ > 0.42f) lastDarkPolarity_ = false;
-                context_->Unmap(cardReadbackBuf_.Get(), 0);
-            }
+            context_->CopySubresourceRegion(cardReadbackBuf_[readbackWriteIdx_].Get(), 0, 0, 0, 0, cardBuffer_.Get(), 0, &srcBox);
+            readbackPending_[readbackWriteIdx_] = true;
+            readbackWriteIdx_ ^= 1u;
         }
     }
 

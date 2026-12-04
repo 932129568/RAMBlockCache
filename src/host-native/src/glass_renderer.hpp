@@ -87,7 +87,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> cardBuffer_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>  cardSrv_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> cardUav_;
-    Microsoft::WRL::ComPtr<ID3D11Buffer> cardReadbackBuf_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cardReadbackBuf_[2];
+    bool readbackPending_[2] = { false, false };
+    uint32_t readbackWriteIdx_ = 0;
     float lastAvgLumaY_ = 0.5f;
     bool lastDarkPolarity_ = false;
     ULONGLONG lastPolarityTickMs_ = 0;

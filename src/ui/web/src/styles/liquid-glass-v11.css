@@ -158,3 +158,8 @@ html.rbc-host-transparent[data-rbc-polarity='dark'] .rbc-card .rbc-card,
 html.rbc-host-transparent[data-rbc-polarity='dark'] .rbc-card > div[class*="bg-"] {
   background: rgba(30, 41, 59, 0.52) !important;
 }
+
+html.rbc-host-transparent * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}

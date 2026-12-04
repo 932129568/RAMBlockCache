@@ -104,7 +104,6 @@ void DCompCompositor::Resize(uint32_t width, uint32_t height) {
         swapChain_->SetSourceSize(width_, height_);
         CreateBackbufferRtv();
         dcompDevice_->Commit();
-        DwmFlush();
     }
 }
 

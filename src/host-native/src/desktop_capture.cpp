@@ -137,6 +137,11 @@ bool DesktopCaptureService::AcquireLatestFrame(const RECT& roiPx,
         }
 
         frameAcquired_ = true;
+        if (frameInfo.LastPresentTime.QuadPart == 0 && frameInfo.AccumulatedFrames == 0 && hasValidFrame_) {
+            outDirtyIntersected = false;
+            *outSrv = sharedCopySrv_.Get();
+            return (*outSrv != nullptr);
+        }
         ComPtr<ID3D11Texture2D> frameTex;
         if (SUCCEEDED(desktopRes.As(&frameTex)) && sharedCopyTex_) {
             context_->CopyResource(sharedCopyTex_.Get(), frameTex.Get());

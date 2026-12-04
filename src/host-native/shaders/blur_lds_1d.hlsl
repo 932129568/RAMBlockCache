@@ -1,4 +1,4 @@
-// RAMBlockCache V11.0 - 1D LDS Separable Gaussian (Radius <= 3px, zero bank conflicts)
+// RAMBlockCache V11.0 - 1D LDS Separable Gaussian with Hardware Bilinear Downsample
 cbuffer BlurParams : register(b0) {
     uint2 gTextureSize;
     int2  gDirection;
@@ -7,8 +7,9 @@ cbuffer BlurParams : register(b0) {
     float2 gPad;
 };
 
-Texture2D<float4>   gInput  : register(t0);
-RWTexture2D<float4> gOutput : register(u0);
+Texture2D<float4>   gInput       : register(t0);
+RWTexture2D<float4> gOutput      : register(u0);
+SamplerState        gLinearClamp : register(s0);
 
 groupshared float4 gCache[256];
 
@@ -18,8 +19,9 @@ void CSMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : 
         ? int2(gid.x * 250 + int(gtid.x) - 3, gid.y)
         : int2(gid.x, gid.y * 250 + int(gtid.x) - 3);
 
-    int2 clampedCoord = clamp(baseCoord, int2(0, 0), int2(gTextureSize) - int2(1, 1));
-    gCache[gtid.x] = gInput.Load(int3(clampedCoord, 0));
+    float2 invSize = 1.0 / float2(max(gTextureSize, uint2(1, 1)));
+    float2 uv = (float2(baseCoord) + 0.5) * invSize;
+    gCache[gtid.x] = gInput.SampleLevel(gLinearClamp, saturate(uv), 0);
     GroupMemoryBarrierWithGroupSync();
 
     if (gtid.x < 3 || gtid.x >= 253) return;

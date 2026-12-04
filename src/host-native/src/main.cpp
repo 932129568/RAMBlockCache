@@ -129,9 +129,17 @@ bool IsWindowFullyOccluded(HWND hwnd) {
         LONG exStyle = GetWindowLongW(prev, GWL_EXSTYLE);
         if ((exStyle & WS_EX_TRANSPARENT) || (exStyle & WS_EX_LAYERED)) continue;
 
+        RECT roughRect{};
+        if (GetWindowRect(prev, &roughRect)) {
+            if (roughRect.right < selfRect.left || roughRect.left > selfRect.right ||
+                roughRect.bottom < selfRect.top || roughRect.top > selfRect.bottom) {
+                continue;
+            }
+        }
+
         RECT otherRect{};
         if (FAILED(DwmGetWindowAttribute(prev, DWMWA_EXTENDED_FRAME_BOUNDS, &otherRect, sizeof(otherRect)))) {
-            GetWindowRect(prev, &otherRect);
+            otherRect = roughRect;
         }
 
         if (otherRect.left <= selfRect.left && otherRect.top <= selfRect.top &&
@@ -159,7 +167,7 @@ void ShowTrayContextMenu(HWND hwnd, bool captureExcluded) {
 }
 
 
-void RenderOneFrame(AppState& state, HWND hwnd, bool forceMoveDirty) {
+void RenderOneFrame(AppState& state, HWND hwnd, bool forceMoveDirty, bool syncPresent = true, bool knownOccluded = false) {
     if (state.inRender || IsIconic(hwnd)) return;
     state.inRender = true;
 
@@ -170,7 +178,7 @@ void RenderOneFrame(AppState& state, HWND hwnd, bool forceMoveDirty) {
     if (dt < 0.0f || dt > 0.1f) dt = 0.016f;
     state.lastQpc = now;
 
-    const bool occluded = IsWindowFullyOccluded(hwnd);
+    const bool occluded = knownOccluded;
     RECT winRect{};
     GetClientRect(hwnd, &winRect);
     MapWindowPoints(hwnd, nullptr, reinterpret_cast<LPPOINT>(&winRect), 2);
@@ -217,7 +225,7 @@ void RenderOneFrame(AppState& state, HWND hwnd, bool forceMoveDirty) {
                                        relOriginX, relOriginY,
                                        state.compositor.GetWidth(), state.compositor.GetHeight(),
                                        state.colorInfo.sdrWhiteScale, dt, occluded, dirty || moved || forceMoveDirty)) {
-            state.compositor.EndFrameAndPresent(false);
+            state.compositor.EndFrameAndPresent(!syncPresent);
             static int s_lastPol = -1;
             const int curPol = state.renderer.IsDarkPolarity() ? 1 : 0;
             if (state.webview.IsReady() && curPol != s_lastPol) {
@@ -255,13 +263,26 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
     case WM_NCHITTEST: {
-        LRESULT hit = DefWindowProcW(hwnd, msg, wParam, lParam);
-        if (hit == HTCLIENT) {
+        if (!IsZoomed(hwnd)) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(hwnd, &pt);
-            if (pt.y < 36) return HTCAPTION;
+            constexpr LONG kBorder = 5;
+            const bool left = pt.x < kBorder;
+            const bool right = pt.x >= rc.right - kBorder;
+            const bool top = pt.y < kBorder && pt.x < rc.right - 140;
+            const bool bottom = pt.y >= rc.bottom - kBorder;
+            if (top && left) return HTTOPLEFT;
+            if (top && right) return HTTOPRIGHT;
+            if (bottom && left) return HTBOTTOMLEFT;
+            if (bottom && right) return HTBOTTOMRIGHT;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+            if (top) return HTTOP;
+            if (bottom) return HTBOTTOM;
         }
-        return hit;
+        return HTCLIENT;
     }
     case WM_ENTERSIZEMOVE: {
         SetTimer(hwnd, kDragTimerId, 16, nullptr);
@@ -269,19 +290,27 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
     case WM_EXITSIZEMOVE: {
         KillTimer(hwnd, kDragTimerId);
-        if (state) RenderOneFrame(*state, hwnd, true);
+        if (state) RenderOneFrame(*state, hwnd, true, false);
         return 0;
     }
     case WM_TIMER: {
         if (state && wParam == kDragTimerId) {
-            RenderOneFrame(*state, hwnd, true);
+            RenderOneFrame(*state, hwnd, true, false);
             return 0;
         }
         break;
     }
     case WM_WINDOWPOSCHANGED: {
         DefWindowProcW(hwnd, msg, wParam, lParam);
-        if (state) RenderOneFrame(*state, hwnd, true);
+        auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
+        if (state && wp && !(wp->flags & SWP_NOMOVE)) {
+            static ULONGLONG s_lastMoveTick = 0;
+            ULONGLONG nowTick = GetTickCount64();
+            if (nowTick - s_lastMoveTick >= 8) {
+                s_lastMoveTick = nowTick;
+                RenderOneFrame(*state, hwnd, true, false);
+            }
+        }
         return 0;
     }
     case WM_SIZE: {
@@ -290,7 +319,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             uint32_t h = HIWORD(lParam);
             state->compositor.Resize(w, h);
             state->webview.Resize(w, h);
-            RenderOneFrame(*state, hwnd, true);
+            if (state->webview.IsReady()) {
+                state->webview.PostJsonMessage(
+                    IsZoomed(hwnd)
+                        ? L"{\"type\":\"rbc-window-state\",\"maximized\":true}"
+                        : L"{\"type\":\"rbc-window-state\",\"maximized\":false}");
+            }
+            RenderOneFrame(*state, hwnd, true, false);
         }
         return 0;
     }
@@ -423,10 +458,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         state.compositor.GetWebVisual(),
         L"http://127.0.0.1:5199/",
         [&state, hwnd](const std::wstring& json) {
-            if (json.find(L"rbc-win-drag") != std::wstring::npos) {
+            if (json.find(L"rbc-window-drag") != std::wstring::npos ||
+                json.find(L"rbc-win-drag") != std::wstring::npos) {
                 ReleaseCapture();
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
                 return;
+            }
+            if (json.find(L"rbc-window-control") != std::wstring::npos) {
+                if (json.find(L"\"minimize\"") != std::wstring::npos) {
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                    return;
+                }
+                if (json.find(L"\"maximize\"") != std::wstring::npos) {
+                    ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                    return;
+                }
+                if (json.find(L"\"close\"") != std::wstring::npos) {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    return;
+                }
             }
             if (json.find(L"rbc-win-min") != std::wstring::npos) {
                 ShowWindow(hwnd, SW_MINIMIZE);
@@ -442,6 +492,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
             }
             auto parsed = ParseGlassRoiMessage(json);
             if (!parsed.empty()) {
+                static bool s_sentInitialWinState = false;
+                if (!s_sentInitialWinState && state.webview.IsReady()) {
+                    s_sentInitialWinState = true;
+                    state.webview.PostJsonMessage(
+                        IsZoomed(hwnd)
+                            ? L"{\"type\":\"rbc-window-state\",\"maximized\":true}"
+                            : L"{\"type\":\"rbc-window-state\",\"maximized\":false}");
+                }
                 state.renderer.UpdateCards(parsed);
             }
         }
@@ -473,13 +531,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
             continue;
         }
 
-        const bool occluded = IsWindowFullyOccluded(hwnd);
-        if (occluded) {
+        static bool s_cachedOccluded = false;
+        static ULONGLONG s_lastOccTick = 0;
+        ULONGLONG nowTick = GetTickCount64();
+        if (nowTick - s_lastOccTick >= 120) {
+            s_lastOccTick = nowTick;
+            s_cachedOccluded = IsWindowFullyOccluded(hwnd);
+        }
+        if (s_cachedOccluded) {
             MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         } else {
             WaitForSingleObjectEx(state.compositor.GetFrameWaitable(), 16, TRUE);
         }
-        RenderOneFrame(state, hwnd, false);
+        RenderOneFrame(state, hwnd, false, true, s_cachedOccluded);
     }
 
     state.webview.Shutdown();

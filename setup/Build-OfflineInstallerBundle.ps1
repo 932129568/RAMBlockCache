@@ -44,6 +44,10 @@ Write-Host "[2/5] Building RAMBlockCacheHost.exe + shaders (no CMake required)..
 if ($LASTEXITCODE -ne 0) { throw "host-native-v11 build failed." }
 Copy-Item -LiteralPath (Join-Path $RepoRoot "src\host-native\build\RAMBlockCacheHost.exe") `
           -Destination (Join-Path $OutBundle "bin\RAMBlockCacheHost.exe") -Force
+$wv2BuiltDll = Join-Path $RepoRoot "src\host-native\build\WebView2Loader.dll"
+if (Test-Path -LiteralPath $wv2BuiltDll) {
+    Copy-Item -LiteralPath $wv2BuiltDll -Destination (Join-Path $OutBundle "bin\WebView2Loader.dll") -Force
+}
 if (Test-Path -LiteralPath (Join-Path $RepoRoot "src\host-native\build\shaders")) {
     Copy-Item -LiteralPath (Join-Path $RepoRoot "src\host-native\build\shaders") -Destination (Join-Path $OutBundle "bin\shaders") -Recurse -Force
 }

@@ -290,6 +290,78 @@ if (!state.renderer.Initialize(...)) { OutputDebugStringW(L"...renderer Initiali
 
 ---
 
+## §0.10 v6(1) 覆盖 —— 宿主功能增强 + 修 3 处包内编译错误（2026-12-04 23:3x）
+
+用户令「覆盖」。包 = `RAMBlockCache_V11_0_Complete_Overwrite_v6 (1).zip`（477 条目 / 2.12 MB）。
+（原 `v6.zip` 已不在 Downloads，新包比旧包大 1,496 B。）
+
+### 覆盖 8 个，**刻意跳过 2 个**
+
+| 覆盖（8） | 字节变化 | 性质 |
+|---|---|---|
+| `build/build.ps1` | 40,132 → 41,833 | 构建调整 |
+| `setup/Build-OfflineInstallerBundle.ps1` | +235 | 安装包 |
+| `src/host-native/shaders/liquid_glass.hlsl` | +140 | 着色器 |
+| `src/host-native/src/glass_renderer.cpp` | +432 | 渲染 |
+| `src/host-native/src/main.cpp` | 14,984 → 16,848 | **功能增强（见下）** |
+| `src/host-native/src/webview_host.cpp` | 19,250 → 19,777 | WebView2 |
+| `src/ui/web/src/hooks/useNativeGlassSync.ts` | 3,681 → 4,437 | 前端 |
+| `src/ui/web/vite.config.ts` | +1 | 配置 |
+
+**跳过（保留本地版本，否则会回退我的工作）**：
+
+| 文件 | 本地 | 包内 | 覆盖后果 |
+|---|---|---|---|
+| `deliverables/HANDOVER-CURRENT.md` | 33,559 B | 29,960 B | **丢失 §0.9（v6 覆盖记录）** |
+| `.gitignore` | 5,127 B | 5,096 B | **丢失 `!deliverables/RB-v11-start.cmd` 白名单** |
+
+### v6(1) 的功能增强（`main.cpp` +148 行实质代码）
+
+- **F9 热键切换"捕获排除"**：`RegisterHotKey(hwnd, 1, 0, VK_F9)` + `WM_HOTKEY` →
+  `SetCaptureExclusion(!IsCaptureExcluded())`，解决玻璃窗口拍到自己
+- **WebView2 缺失时降级**：`webview.Initialize` 失败 → `MessageBoxW` 提示
+  + `ShellExecuteW` 用默认浏览器打开 `http://127.0.0.1:5199/`（不再黑屏无提示）
+- **多显示器**：`MonitorFromWindow` 变化时重新 `QueryMonitorColorInfo` + `capture.Initialize`
+- **`WM_NCCALCSIZE`** 返回 0（自绘无边框标题栏）
+- 捕获排除时缓存"最后干净帧"（`s_lastCleanSrv`）
+
+### 包内 3 处编译错误（已修，见 §4 新增 D-10）
+
+`webview_host.cpp` 首编译失败，cl 报 3 处 C2664 —— **包作者未编译验证**：
+
+| 行 | 错误 | 修法 |
+|---|---|---|
+| `:230` | `MoveFocus(0)` 不能把 `int` 转 `COREWEBVIEW2_MOVE_FOCUS_REASON` | 改 `COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC` |
+| `:234` | `add_WebMessageReceived(WebMessageHandler*)` 不匹配 | `WebMessageHandler` 改继承 `ICoreWebView2WebMessageReceivedEventHandler`，`QueryInterface` 认对应 IID，`Invoke` 加 `override` |
+| `:287` | `CreateCoreWebView2CompositionController(HWND, CompositionControllerHandler*)` 不匹配 | `CompositionControllerHandler` 改继承 `ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler`，同上 |
+
+**为什么改继承而不是 `reinterpret_cast`**：加 cast 能编过，但 `QueryInterface` 只认 `IID_IUnknown`，
+COM 侧按派生 IID 查询会拿到 `E_NOINTERFACE` → 运行期静默失效。改继承才能保证契约正确。
+
+### 编译 + 运行验证
+
+| 目标 | 结果 |
+|---|---|
+| `host-native-v11` | **BUILD OK**；`RAMBlockCacheHost.exe` = **313,344 B / `ea13057b…`**（原 288,256） |
+| `web` | **BUILD OK**（2.86s；仅 chunk>500kB 警告） |
+
+**启动实测**（daemon 在 5199）：
+
+| 判据 | v6 | v6(1) |
+|---|---|---|
+| hwnd | 1640286 | **1902220** |
+| 内存 | 113 MB | **163.4 MB**（新功能已加载） |
+| 存活 | 20.3 s | **15.1 s**（观察窗口内未退出） |
+| `Id=1000` | 无 | **无** |
+
+### 未做
+
+- **未提交**（用户只说「覆盖」）
+- 未签名、未部署（driver 本轮无改动，`248494ee…` 仍是未签名件）
+- 未跑全门禁（只编译了受影响的两个 target）
+
+---
+
 ## §1 当前任务与进度
 
 | 子任务 | 状态 | 验收判据 | 证据 |

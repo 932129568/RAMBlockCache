@@ -243,8 +243,9 @@ bool GlassRenderer::Initialize(ID3D11Device* device, ID3D11DeviceContext* contex
 }
 
 bool GlassRenderer::EnsureBlurTargets(uint32_t width, uint32_t height) {
-    const uint32_t targetW = std::max(1u, width / 2u);
-    const uint32_t targetH = std::max(1u, height / 2u);
+    // Full-resolution targets match blur_lds_1d.hlsl 1:1 gInput.Load() coordinates (prevents 2x zoom & top-left shift)
+    const uint32_t targetW = std::max(1u, width);
+    const uint32_t targetH = std::max(1u, height);
     if (blurTexA_ && blurW_ == targetW && blurH_ == targetH) return true;
 
     blurW_ = targetW;
@@ -361,9 +362,12 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
     }
     impulse_.strength = 0.0f;
 
+    static bool s_blurPopulated = false;
+    const bool needBgCompute = desktopDirtyIntersected || !s_blurPopulated || !blurTexA_ || blurW_ != screenW || blurH_ != screenH;
     ID3D11ShaderResourceView* activeBlurSrv = desktopSrv;
     if (EnsureBlurTargets(screenW, screenH)) {
-        BlurParamsCBData bcbH{ blurW_, blurH_, 1, 0, 1.5f, 3, { 0.0f, 0.0f } };
+        if (needBgCompute) {
+            BlurParamsCBData bcbH{ blurW_, blurH_, 1, 0, 2.4f, 3, { 0.0f, 0.0f } };
         context_->UpdateSubresource(blurCb_.Get(), 0, nullptr, &bcbH, 0, 0);
         ID3D11UnorderedAccessView* uavA = blurUavA_.Get();
         context_->CSSetShader(blurCs_.Get(), nullptr, 0);
@@ -377,20 +381,22 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
         context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
         context_->CSSetShaderResources(0, 1, &nullSrv);
 
-        BlurParamsCBData bcbV{ blurW_, blurH_, 0, 1, 1.5f, 3, { 0.0f, 0.0f } };
-        context_->UpdateSubresource(blurCb_.Get(), 0, nullptr, &bcbV, 0, 0);
-        ID3D11ShaderResourceView* srvA = blurSrvA_.Get();
-        ID3D11UnorderedAccessView* uavB = blurUavB_.Get();
-        context_->CSSetShaderResources(0, 1, &srvA);
-        context_->CSSetUnorderedAccessViews(0, 1, &uavB, nullptr);
-        context_->Dispatch(blurW_, (blurH_ + 249) / 250, 1);
+            BlurParamsCBData bcbV{ blurW_, blurH_, 0, 1, 2.4f, 3, { 0.0f, 0.0f } };
+            context_->UpdateSubresource(blurCb_.Get(), 0, nullptr, &bcbV, 0, 0);
+            ID3D11ShaderResourceView* srvA = blurSrvA_.Get();
+            ID3D11UnorderedAccessView* uavB = blurUavB_.Get();
+            context_->CSSetShaderResources(0, 1, &srvA);
+            context_->CSSetUnorderedAccessViews(0, 1, &uavB, nullptr);
+            context_->Dispatch(blurW_, (blurH_ + 249) / 250, 1);
 
-        context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-        context_->CSSetShaderResources(0, 1, &nullSrv);
+            context_->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+            context_->CSSetShaderResources(0, 1, &nullSrv);
+            s_blurPopulated = true;
+        }
         activeBlurSrv = blurSrvB_.Get();
     }
 
-    {
+    if (needBgCompute || cardsDirty_) {
         ReduceCBData rcb{
             static_cast<float>(screenW), static_cast<float>(screenH),
             winOriginX, winOriginY,

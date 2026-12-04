@@ -56,7 +56,7 @@ export default defineConfig({
   },
   build: {
     target: 'es2022',
-    sourcemap: true,
+    sourcemap: false,
     /* [A11 2026-11-11] 手动分包。此前 6 页 lazy 化后仍有 2 个 chunk 超 500KB：
      *   - BenefitPage 547KB：echarts 全量被打进该页（只有它用图表）；
      *   - index 524KB：react + router + motion + react-query 全在入口。

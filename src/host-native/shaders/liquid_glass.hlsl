@@ -105,7 +105,7 @@ float4 PSMain(VSOut inp) : SV_Target {
         }
     }
 
-    float edgeMask = saturate(0.5 - sd);
+    float edgeMask = smoothstep(0.75, -0.75, sd);
     if (edgeMask <= 0.001) discard;
 
     float distFromEdge = max(0.0, -sd);
@@ -168,14 +168,16 @@ float4 PSMain(VSOut inp) : SV_Target {
     refractedRGB += refractedRGB * caustic * 0.45;
 
     float luma = dot(refractedRGB, float3(0.2126729, 0.7151522, 0.0721750));
-    refractedRGB = lerp(luma.xxx, refractedRGB, 1.18);
+    refractedRGB = lerp(luma.xxx, refractedRGB, 1.12);
 
     float4 apcaScrim = ComputeApcaScrim(c.bgLumaY, c.bgVariance, c.polarityBlend, gUserTranslucency);
     float3 glassBody = lerp(refractedRGB, apcaScrim.rgb, apcaScrim.a);
 
     float fresnel = 0.04 + 0.96 * pow(1.0 - cosTheta, 5.0);
-    float rimBorder = smoothstep(2.0, 0.0, distFromEdge);
-    float3 rimHighlight = float3(1.0, 1.0, 1.0) * (fresnel * 0.75 + rimBorder * 0.35);
+    float rimBorder = smoothstep(1.6, 0.0, distFromEdge);
+    float2 lightDir = normalize(float2(-0.6, -0.8));
+    float dirSpec = saturate(dot(gradDir, lightDir)) * 0.55 + 0.45;
+    float3 rimHighlight = float3(1.0, 1.0, 1.0) * (fresnel * 0.45 + rimBorder * 0.28 * dirSpec);
 
     float3 outLinear = (glassBody + rimHighlight) * gSdrWhiteScale;
     return float4(outLinear * edgeMask, edgeMask);

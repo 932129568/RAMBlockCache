@@ -735,20 +735,49 @@ function Build-HostNativeV11 {
             'src\hdr_calibration.cpp', 'src\glass_renderer.cpp', 'src\spring_solver.cpp',
             'src\webview_host.cpp', 'src\driver_bridge_client.cpp'
         )
+        # Locate WebView2 SDK (static lib preferred so zero external WebView2Loader.dll is needed)
+        $wv2Inc = ''
+        $wv2Lib = ''
+        $wv2Dll = ''
+        $wv2SearchRoots = @(
+            (Join-Path $RepoRoot '.nuget\packages\microsoft.web.webview2'),
+            (Join-Path $env:USERPROFILE '.nuget\packages\microsoft.web.webview2')
+        )
+        foreach ($sr in $wv2SearchRoots) {
+            if (Test-Path -LiteralPath $sr) {
+                $verDir = Get-ChildItem -LiteralPath $sr -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+                if ($verDir) {
+                    $candInc = Join-Path $verDir.FullName 'build\native\include'
+                    $candLib = Join-Path $verDir.FullName 'build\native\x64\WebView2LoaderStatic.lib'
+                    $candDll = Join-Path $verDir.FullName 'build\native\x64\WebView2Loader.dll'
+                    if ((Test-Path -LiteralPath (Join-Path $candInc 'WebView2.h')) -and (Test-Path -LiteralPath $candLib)) {
+                        $wv2Inc = $candInc
+                        $wv2Lib = $candLib
+                        break
+                    }
+                    if (-not $wv2Dll -and (Test-Path -LiteralPath $candDll)) {
+                        $wv2Dll = $candDll
+                    }
+                }
+            }
+        }
+        $clFlags = @('/nologo', '/c', '/std:c++20', '/O2', '/W4', '/EHsc', '/utf-8', '/DUNICODE', '/D_UNICODE', '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN', '/Isrc', ("/I" + $winrtInc))
+        if ($wv2Inc) {
+            $clFlags += @('/DRBC_HAS_WEBVIEW2_SDK=1', ("/I" + $wv2Inc))
+            Write-Host "  WebView2 SDK static link: $wv2Lib"
+        }
         $objs = @()
         foreach ($c in $cpps) {
             $stem = Get-Stem $c
             $obj = Join-Path $od "$stem.obj"
-            $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\cl.exe') @(
-                '/nologo', '/c', '/std:c++20', '/O2', '/W4', '/EHsc', '/utf-8',
-                '/DUNICODE', '/D_UNICODE', '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN',
-                '/Isrc', ("/I" + $winrtInc), "/Fo$obj", $c
-            ) (Join-Path $env:TEMP "rbc-v11-$stem.log")
+            $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\cl.exe') ($clFlags + @("/Fo$obj", $c)) (Join-Path $env:TEMP "rbc-v11-$stem.log")
             if ($rc -ne 0) { Fail "host-native-v11 compile failed: $c" }
             $objs += $obj
         }
         $exe = Join-Path $od 'RAMBlockCacheHost.exe'
-        $libs = @('d3d11.lib','dxgi.lib','dcomp.lib','dwmapi.lib','d3dcompiler.lib','winhttp.lib','shell32.lib','user32.lib','gdi32.lib','ole32.lib','oleaut32.lib','shcore.lib','advapi32.lib','psapi.lib','windowscodecs.lib','runtimeobject.lib')
+        $libs = @('d3d11.lib','dxgi.lib','dcomp.lib','dwmapi.lib','d3dcompiler.lib','winhttp.lib','shell32.lib','user32.lib','gdi32.lib','ole32.lib','oleaut32.lib','shcore.lib','advapi32.lib','psapi.lib','windowscodecs.lib','runtimeobject.lib','version.lib')
+        if ($wv2Lib) { $libs += $wv2Lib }
+        elseif ($wv2Dll) { Copy-Item -LiteralPath $wv2Dll -Destination (Join-Path $od 'WebView2Loader.dll') -Force }
         $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\link.exe') (@('/nologo', "/OUT:$exe", '/SUBSYSTEM:WINDOWS', '/MACHINE:X64', '/OPT:REF', '/OPT:ICF') + $objs + $libs) (Join-Path $env:TEMP 'rbc-v11-link.log')
         if ($rc -ne 0) { Fail 'host-native-v11 link failed' }
         foreach ($o in $objs) { Delete-FileSilent $o }

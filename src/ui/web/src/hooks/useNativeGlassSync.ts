@@ -38,8 +38,11 @@ export function useNativeGlassSync(
   onPolarityChange?: (state: NativePolarityState) => void
 ) {
   const rafIdRef = useRef<number | null>(null);
+  const lastSigRef = useRef<string>('');
 
   useEffect(() => {
+    const radiusCache = new WeakMap<HTMLElement, number>();
+
     const postLayout = () => {
       rafIdRef.current = null;
       const dpr = window.devicePixelRatio || 1;
@@ -53,15 +56,20 @@ export function useNativeGlassSync(
 
         const tier = el.dataset.rbcGlass || 'regular';
         const isLip = tier === 'lip' || tier === 'nav-pill';
-        const style = window.getComputedStyle(el);
-        const radiusCss = parseFloat(style.borderTopLeftRadius || '18') || 18;
+        let radiusCss = radiusCache.get(el);
+        if (radiusCss === undefined) {
+          const style = window.getComputedStyle(el);
+          const parsed = parseFloat(style.borderTopLeftRadius || '18');
+          radiusCss = Number.isFinite(parsed) && parsed > 0 ? parsed : 18;
+          radiusCache.set(el, radiusCss);
+        }
 
         cards.push({
           id: el.dataset.rbcGlassId || '',
-          x: rect.left * dpr,
-          y: rect.top * dpr,
-          width: rect.width * dpr,
-          height: rect.height * dpr,
+          x: Math.round(rect.left * dpr),
+          y: Math.round(rect.top * dpr),
+          width: Math.round(rect.width * dpr),
+          height: Math.round(rect.height * dpr),
           cornerRadius: radiusCss * dpr,
           bezelWidth: (isLip ? 18 : 24) * dpr,
           glassDepth: (isLip ? 24 : 30) * dpr,
@@ -70,10 +78,15 @@ export function useNativeGlassSync(
         });
       }
 
+      const capped = cards.slice(0, 32);
+      const sig = `${dpr}:${capped.map((c) => `${c.id},${c.x},${c.y},${c.width},${c.height},${c.profileType}`).join(';')}`;
+      if (sig === lastSigRef.current) return;
+      lastSigRef.current = sig;
+
       window.chrome?.webview?.postMessage({
         type: 'RBC_GLASS_ROI_SYNC',
         dpr,
-        cards: cards.slice(0, 32),
+        cards: capped,
       });
     };
 
@@ -85,6 +98,8 @@ export function useNativeGlassSync(
 
     const resizeObserver = new ResizeObserver(scheduleSync);
     resizeObserver.observe(document.body);
+    const mutObserver = new MutationObserver(scheduleSync);
+    mutObserver.observe(document.body, { childList: true, subtree: true });
     window.addEventListener('scroll', scheduleSync, { passive: true, capture: true });
     window.addEventListener('resize', scheduleSync, { passive: true });
 
@@ -102,6 +117,7 @@ export function useNativeGlassSync(
     return () => {
       if (rafIdRef.current !== null) window.cancelAnimationFrame(rafIdRef.current);
       resizeObserver.disconnect();
+      mutObserver.disconnect();
       window.removeEventListener('scroll', scheduleSync, true);
       window.removeEventListener('resize', scheduleSync);
       window.chrome?.webview?.removeEventListener('message', handleHostMessage);

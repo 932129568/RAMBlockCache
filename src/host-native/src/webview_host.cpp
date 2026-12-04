@@ -152,13 +152,13 @@ public:
 
 using CreateWebView2EnvFn = HRESULT(STDAPICALLTYPE*)(PCWSTR, PCWSTR, IUnknown*, IUnknown*);
 
-class WebMessageHandler final : public IUnknown {
+class WebMessageHandler final : public ICoreWebView2WebMessageReceivedEventHandler {
 public:
     explicit WebMessageHandler(WebViewHost::MessageCallback cb) : cb_(std::move(cb)) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown) {
-            *ppv = static_cast<IUnknown*>(this);
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2WebMessageReceivedEventHandler) {
+            *ppv = static_cast<ICoreWebView2WebMessageReceivedEventHandler*>(this);
             AddRef();
             return S_OK;
         }
@@ -171,7 +171,7 @@ public:
         if (r == 0) delete this;
         return r;
     }
-    virtual HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) override {
         if (args && cb_) {
             LPWSTR json = nullptr;
             if (SUCCEEDED(args->get_WebMessageAsJson(&json)) && json) {
@@ -186,7 +186,7 @@ private:
     WebViewHost::MessageCallback cb_;
 };
 
-class CompositionControllerHandler final : public IUnknown {
+class CompositionControllerHandler final : public ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler {
 public:
     CompositionControllerHandler(HWND hwnd, IDCompositionVisual* webVisual,
                                  std::wstring initialUrl, WebViewHost::MessageCallback cb,
@@ -199,8 +199,8 @@ public:
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown) {
-            *ppv = static_cast<IUnknown*>(this);
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler) {
+            *ppv = static_cast<ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler*>(this);
             AddRef();
             return S_OK;
         }
@@ -213,7 +213,7 @@ public:
         if (r == 0) delete this;
         return r;
     }
-    virtual HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2CompositionController* compCtrl) {
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2CompositionController* compCtrl) override {
         if (FAILED(result) || !compCtrl) return result;
         outComp_ = compCtrl;
         compCtrl->put_RootVisualTarget(webVisual_);
@@ -226,6 +226,8 @@ public:
             GetClientRect(hwnd_, &rc);
             outCtrl_->put_Bounds(rc);
             outCtrl_->put_IsVisible(TRUE);
+            outCtrl_->NotifyParentWindowPositionChanged();
+            outCtrl_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             if (SUCCEEDED(outCtrl_->get_CoreWebView2(&outWebview_)) && outWebview_) {
                 EventRegistrationToken tok{};
                 auto* msgHandler = new WebMessageHandler(cb_);
@@ -334,7 +336,18 @@ bool WebViewHost::Initialize(HWND hwnd, IDCompositionDevice* /*dcompDevice*/,
 #if defined(RBC_HAS_WEBVIEW2_SDK)
     createEnvFn = reinterpret_cast<CreateWebView2EnvFn>(&CreateCoreWebView2EnvironmentWithOptions);
 #else
-    impl_->loaderDll = LoadLibraryW(L"WebView2Loader.dll");
+    wchar_t exePath[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+        std::wstring dir(exePath);
+        size_t slash = dir.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            std::wstring localLoader = dir.substr(0, slash + 1) + L"WebView2Loader.dll";
+            impl_->loaderDll = LoadLibraryW(localLoader.c_str());
+        }
+    }
+    if (!impl_->loaderDll) {
+        impl_->loaderDll = LoadLibraryW(L"WebView2Loader.dll");
+    }
     if (impl_->loaderDll) {
         createEnvFn = reinterpret_cast<CreateWebView2EnvFn>(
             GetProcAddress(impl_->loaderDll, "CreateCoreWebView2EnvironmentWithOptions"));

@@ -163,6 +163,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
         return TRUE;
     }
+    case WM_NCCALCSIZE: {
+        if (wParam == TRUE) return 0;
+        break;
+    }
+    case WM_HOTKEY: {
+        if (state && wParam == 1) {
+            state->compositor.SetCaptureExclusion(!state->compositor.IsCaptureExcluded());
+        }
+        return 0;
+    }
     case WM_NCHITTEST: {
         LRESULT hit = DefWindowProcW(hwnd, msg, wParam, lParam);
         if (hit == HTCLIENT) {
@@ -303,7 +313,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         { 24.0f, 24.0f, 1232.0f, 772.0f, 20.0f, 24.0f, 30.0f, 0, 0.0f }
     });
 
-    state.webview.Initialize(
+    RegisterHotKey(hwnd, 1, 0, VK_F9);
+    if (!state.webview.Initialize(
         hwnd,
         state.compositor.GetDCompDevice(),
         state.compositor.GetWebVisual(),
@@ -331,7 +342,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
                 state.renderer.UpdateCards(parsed);
             }
         }
-    );
+    )) {
+        MessageBoxW(hwnd,
+                    L"未找到 WebView2Loader.dll，无法在透明窗口内加载控制台界面。\n将为您在默认浏览器中打开 http://127.0.0.1:5199/。",
+                    L"RAMBlockCache V11.0", MB_ICONWARNING | MB_OK);
+        ShellExecuteW(hwnd, L"open", L"http://127.0.0.1:5199/", nullptr, nullptr, SW_SHOWNORMAL);
+    }
 
     ShowWindow(hwnd, nCmdShow);
 
@@ -370,17 +386,42 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         GetClientRect(hwnd, &winRect);
         MapWindowPoints(hwnd, nullptr, reinterpret_cast<LPPOINT>(&winRect), 2);
 
+        HMONITOR activeMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (activeMon && GetMonitorInfoW(activeMon, &mi)) {
+            if (activeMon != state.currentMonitor) {
+                state.currentMonitor = activeMon;
+                state.colorInfo = rbc::QueryMonitorColorInfo(activeMon);
+                state.capture.Initialize(state.compositor.GetDevice(), activeMon, state.colorInfo.isHdrActive);
+            }
+        }
+        const float relOriginX = static_cast<float>(winRect.left - mi.rcMonitor.left);
+        const float relOriginY = static_cast<float>(winRect.top - mi.rcMonitor.top);
+
         ID3D11ShaderResourceView* desktopSrv = nullptr;
         bool dirty = false;
-        if (!occluded) {
+        static bool s_wasExcluded = true;
+        static ID3D11ShaderResourceView* s_lastCleanSrv = nullptr;
+        const bool isExcluded = state.compositor.IsCaptureExcluded();
+        if (!occluded && isExcluded) {
             state.capture.AcquireLatestFrame(winRect, &desktopSrv, dirty);
+            s_lastCleanSrv = desktopSrv;
+            s_wasExcluded = true;
+        } else if (!occluded) {
+            if (!s_lastCleanSrv) {
+                state.capture.AcquireLatestFrame(winRect, &s_lastCleanSrv, dirty);
+            }
+            desktopSrv = s_lastCleanSrv;
+            dirty = s_wasExcluded;
+            s_wasExcluded = false;
         }
 
         ID3D11RenderTargetView* rtv = nullptr;
         if (state.compositor.BeginFrame(&rtv)) {
             if (state.renderer.RenderFrame(rtv, desktopSrv,
                                            state.capture.GetScreenWidth(), state.capture.GetScreenHeight(),
-                                           static_cast<float>(winRect.left), static_cast<float>(winRect.top),
+                                           relOriginX, relOriginY,
                                            state.compositor.GetWidth(), state.compositor.GetHeight(),
                                            state.colorInfo.sdrWhiteScale, dt, occluded, dirty)) {
                 state.compositor.EndFrameAndPresent(false);

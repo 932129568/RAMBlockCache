@@ -723,6 +723,102 @@ if (Test-Path -LiteralPath $appRc) {
 
 ---
 
+## §0.17 Gate11 改造完成 —— 18/18 全绿，且**更正了 §0.15 的一处误判**（2026-12-05 01:1x）
+
+用户令「先按 (a) 改 Gate11，把 build_setup.ps1 也改造」。
+
+### ⚠️ 先更正我自己的错误判断
+
+§0.15 我写过「重新跑 `build_setup.ps1` 会静默打出缺 bridge/server 的坏包」——**这个结论是错的**。
+
+`build_setup.ps1:58-63` 本来就有 V11 委派分支：
+
+```powershell
+if (-not (Test-Path -LiteralPath $ctl)) {
+    Write-Host "== V11 native mode: delegating to setup\Build-OfflineInstallerBundle.ps1 =="
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $v11Bundle
+    exit $LASTEXITCODE
+}
+```
+
+`$ctl = src\ui\controller\RAMBlockCache.Controller` **不存在** ⇒ 脚本立即委派并 `exit`，
+**根本走不到 `:86` 的 `Copy-Item bridge`**。而委派目标 `:39-40` 明确
+`Copy-Item ... rbc-bridge-daemon.exe`。
+
+⇒ **`build_setup.ps1` 不需要改造，交付链本来就是通的。**
+我当时只看了 `:86` 就下结论，没检查 `:58` 的前置 `exit`。
+
+### 改造内容：只改 `check_installer_contract.py`（7 个检查中动 2 个）
+
+**V11 模式判定**（两边都要有证据，不能"index.ts 不在就默认 V11"）：
+
+```python
+RUST_DAEMON = ROOT / "src" / "bridge-daemon" / "src" / "main.rs"
+V11_NATIVE_MODE = (not INDEX_TS.exists()) and RUST_DAEMON.is_file()
+V11_LAUNCHER = "rbc-bridge-daemon.exe"
+```
+
+**检查 3（launcher）**：从「要求 `build_setup.ps1` 自己 emit 启动器」改为**证明委派链**：
+
+| 断言 | 锚定动作 |
+|---|---|
+| `build_setup.ps1` 必须委派 | 文本含 `Build-OfflineInstallerBundle.ps1` |
+| 委派目标存在 | `setup/Build-OfflineInstallerBundle.ps1` + `Install-RAMBlockCache.ps1` |
+| 真的打包 daemon | `Copy-Item[^\n]*rbc-bridge-daemon\.exe` |
+| 真的启动 daemon | `Start-Process[^\n]*(\$daemonExe\|rbc-bridge-daemon)` |
+| 就绪探针仍在 | `5199/api/health` |
+| `start-webconsole.cmd` | **SKIP**（V10 payload 遗留，V11 不用；不判 FAIL 也不判 PASS） |
+
+**检查 4（SPA 托管）**：从 `index.ts` 的 `import.meta.url` 改为 daemon 的不变量：
+
+| 断言 | 值 |
+|---|---|
+| `fn resolve_web_root()` 存在 | 静态根解析器 |
+| `env::current_exe()` 出现 | **锚在 exe 路径，不依赖 cwd** |
+| `RBC_WEB_ROOT` 出现 | 显式覆盖 |
+| `fn sanitize_rel_path` + `Component::CurDir` | **路径穿越防护** |
+
+其余 5 个检查（payload 文件名集合、README 模板、engine_c WARN、wrappers、ci.yml）**未动**。
+
+### 判据收紧（关键：从"名字出现"到"动作存在"）
+
+首版写成 `if V11_LAUNCHER not in bt` —— 太松：bundle 里 `Write-Host "Building rbc-bridge-daemon.exe..."`
+这种**日志**也能满足，哪怕 `Copy-Item` 被删。已改为正则锚到动词本身。
+
+### 验证：变异测试 **4/4 KILL**
+
+| 变异 | 结果 |
+|---|---|
+| bundle 的 `Copy-Item` 破坏 | rc=1，抓 `has no Copy-Item` ✅ |
+| install 的 `Start-Process` 破坏 | rc=1，抓 `has no Start-Process` ✅ |
+| install 删 `5199/api/health`（3 处） | rc=1，抓 `lost its /api/health` ✅ |
+| `build_setup.ps1` 删委派目标（2 处） | rc=1，抓 `does not delegate` ✅ |
+
+baseline PASS；所有文件变异后逐字节恢复（sha 校验通过）。
+
+### 全门禁：**18/18 全绿（本仓首次）**
+
+```
+check_repo / proto_sync / xaml / node / geom / stats / ctl_freshness / blocksize
+check_installer_contract(ok) / config_decode / poolcopy / buffer_write
+check_layout / build_manifest / ioctl_registry / proto_codegen / ts_proto_sync / l2_contract
+红: 无
+```
+
+### 一条要记住的变异测试陷阱
+
+首轮变异用了**超串替换**（`rbc-bridge-daemon.exe` → `rbc-bridge-daemonX.exe`），
+结果 `"…exe" in "…exeX"` 恒为 True ⇒ 变异根本没生效 ⇒ "没 KILL" 是**假信号**。
+**变异必须让被检字符串彻底消失**（替换成不含原串的内容，或破坏动词），
+否则测的是替换动作不是判据。
+
+### 未做
+
+- **未提交**（用户只说「改」，未说提交）
+- `start-webconsole.cmd` 仍留在 payload（属 V10 的 13 件之一，删它会让检查 1 红）
+
+---
+
 ## §1 当前任务与进度
 
 | 子任务 | 状态 | 验收判据 | 证据 |

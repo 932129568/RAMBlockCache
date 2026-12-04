@@ -41,6 +41,15 @@ BUILD_SETUP = ROOT / "src" / "scripts" / "build_setup.ps1"
 ENGINE_C = ROOT / "src" / "setup" / "ramboostsetup.c"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
+# [2026-12-05] V11.0 用 Rust daemon 替代 Node bridge
+# （src/ui/web/bridge/server 已随 V11 隔离删除）。安装链契约随之切换：
+#   V10: launcher = node.exe + bridge\server\index.ts，SPA 由 index.ts 托管
+#   V11: launcher = rbc-bridge-daemon.exe，SPA 由 daemon 的 resolve_web_root() 托管
+# 判定必须两边都有证据，不能"index.ts 不在就默认 V11"（那会把路径漂移当架构替换）。
+RUST_DAEMON = ROOT / "src" / "bridge-daemon" / "src" / "main.rs"
+V11_NATIVE_MODE = (not INDEX_TS.exists()) and RUST_DAEMON.is_file()
+V11_LAUNCHER = "rbc-bridge-daemon.exe"
+
 LAUNCHER = "bridge\\server\\index.ts"
 KNOWN_WRAPPERS = (
     "RB-finalize-geom-rebuild.cmd",
@@ -63,7 +72,10 @@ def main() -> int:
     warns = []
     skips = []
 
-    tracked = (PAYLOAD_CS, README_TEMPLATE, INDEX_TS, BUILD_SETUP, ENGINE_C, CI_YML)
+    if V11_NATIVE_MODE:
+        tracked = (PAYLOAD_CS, README_TEMPLATE, RUST_DAEMON, BUILD_SETUP, ENGINE_C, CI_YML)
+    else:
+        tracked = (PAYLOAD_CS, README_TEMPLATE, INDEX_TS, BUILD_SETUP, ENGINE_C, CI_YML)
     for p in tracked:
         if not p.is_file():
             fails.append("missing tracked source: %s" % p.relative_to(ROOT).as_posix())
@@ -76,8 +88,12 @@ def main() -> int:
 
     cs = PAYLOAD_CS.read_text(encoding="utf-8-sig")
     readme = README_TEMPLATE.read_text(encoding="utf-8-sig")
-    index_bytes = INDEX_TS.read_bytes()
-    index_ts = index_bytes.decode("utf-8-sig")
+    if V11_NATIVE_MODE:
+        index_bytes = b""
+        index_ts = ""
+    else:
+        index_bytes = INDEX_TS.read_bytes()
+        index_ts = index_bytes.decode("utf-8-sig")
     setup_ps = BUILD_SETUP.read_text(encoding="utf-8-sig")
     engine_c = ENGINE_C.read_text(encoding="utf-8-sig", errors="replace")
     ci = CI_YML.read_text(encoding="utf-8")
@@ -114,34 +130,86 @@ def main() -> int:
         fails.append("build_setup.ps1 no longer generates the payload README from the template")
 
     # --- 3) launcher entry point -------------------------------------------
-    if LAUNCHER not in setup_ps:
-        fails.append("build_setup.ps1 generator no longer emits " + LAUNCHER)
-    if LAUNCHER_CMD.is_file():
-        if LAUNCHER not in LAUNCHER_CMD.read_text(encoding="utf-8-sig", errors="replace"):
-            fails.append("start-webconsole.cmd no longer launches " + LAUNCHER)
+    if V11_NATIVE_MODE:
+        # V11 的形态是「委派」：build_setup.ps1 不再自己生成启动器，而是把整包
+        # 交给 setup\ 安装套件。所以判据必须证明这条委派链完整、且末端真的
+        # 打包并启动 daemon —— 而不是只看 build_setup.ps1 文本里有没有某个字符串。
+        V11_BUNDLE = ROOT / "setup" / "Build-OfflineInstallerBundle.ps1"
+        V11_INSTALL = ROOT / "setup" / "Install-RAMBlockCache.ps1"
+        if "Build-OfflineInstallerBundle.ps1" not in setup_ps:
+            fails.append("build_setup.ps1 does not delegate to "
+                         "setup\\Build-OfflineInstallerBundle.ps1 (V11 entry point)")
+        for vp in (V11_BUNDLE, V11_INSTALL):
+            if not vp.is_file():
+                fails.append("missing V11 installer source: "
+                             + vp.relative_to(ROOT).as_posix())
+        if V11_BUNDLE.is_file():
+            bt = V11_BUNDLE.read_text(encoding="utf-8-sig", errors="replace")
+            # 必须锚到「复制动作」，不能只认文件名出现——注释或 Write-Host 日志
+            # 里也写着 rbc-bridge-daemon.exe，那不代表真的打包进去。
+            if not re.search(r"Copy-Item[^\n]*rbc-bridge-daemon\.exe", bt):
+                fails.append("Build-OfflineInstallerBundle.ps1 has no Copy-Item of "
+                             + V11_LAUNCHER + " (name may appear only in comments/logs)")
+        if V11_INSTALL.is_file():
+            it = V11_INSTALL.read_text(encoding="utf-8-sig", errors="replace")
+            # 同理锚到启动动作：Start-Process 的对象必须是 daemon 变量或 exe 名。
+            if not re.search(r"Start-Process[^\n]*(\$daemonExe|rbc-bridge-daemon)", it):
+                fails.append("Install-RAMBlockCache.ps1 has no Start-Process of the daemon")
+            if not re.search(r"5199/api/health", it):
+                fails.append("Install-RAMBlockCache.ps1 lost its /api/health readiness probe")
+        # V10 的 start-webconsole.cmd 在 V11 安装链里不参与 —— 明确 SKIP 并说明
+        # 替代者是谁。这里不判 FAIL（文件存在但未被使用，不是缺陷），也不判 PASS
+        # （它确实没被验证过）。
+        if LAUNCHER_CMD.is_file():
+            skips.append("start-webconsole.cmd is a V10 payload leftover, not used by V11; "
+                         "V11 launcher = setup/Install-RAMBlockCache.ps1 -> " + V11_LAUNCHER)
     else:
-        skips.append("start-webconsole.cmd absent (clean checkout): direct check SKIPPED")
+        if LAUNCHER not in setup_ps:
+            fails.append("build_setup.ps1 generator no longer emits " + LAUNCHER)
+        if LAUNCHER_CMD.is_file():
+            if LAUNCHER not in LAUNCHER_CMD.read_text(encoding="utf-8-sig", errors="replace"):
+                fails.append("start-webconsole.cmd no longer launches " + LAUNCHER)
+        else:
+            skips.append("start-webconsole.cmd absent (clean checkout): direct check SKIPPED")
 
     # --- 4) cwd-independent SPA hosting + no literal NUL -------------------
-    if b"\x00" in index_bytes:
-        fails.append("index.ts contains literal NUL byte(s) (88 M-4 regression)")
-    if "process.cwd()" in index_ts:
-        fails.append("index.ts still uses process.cwd() (88 B-3: cwd-dependent SPA root)")
-    if "fileURLToPath(new URL('../../dist', import.meta.url))" not in index_ts:
-        fails.append("index.ts: distDir is no longer resolved from import.meta.url")
-    m_dist = re.search(r"const\s+distDir\s*=\s*([^\n;]+)", index_ts)
-    if not m_dist:
-        fails.append("index.ts: distDir declaration not found")
-    elif "cwd()" in m_dist.group(1):
-        fails.append("index.ts: distDir expression still depends on cwd")
-    m_static = re.search(r"app\.use\('/assets/\*',\s*serveStatic\(\{([^}]*)\}\)\)", index_ts)
-    if not m_static:
-        fails.append("index.ts: /assets/* serveStatic registration not found")
+    if V11_NATIVE_MODE:
+        # V11 代偿：静态托管由 daemon 承担，不变量是「锚在 exe 路径、不依赖 cwd、
+        # 且对相对路径做穿越防护」。这三条与 V10 的 import.meta.url / serveStatic 等价。
+        rd_bytes = RUST_DAEMON.read_bytes()
+        rd_text = rd_bytes.decode("utf-8", errors="replace")
+        if b"\x00" in rd_bytes:
+            fails.append("main.rs contains literal NUL byte(s)")
+        if "fn resolve_web_root()" not in rd_text:
+            fails.append("main.rs: resolve_web_root() missing (SPA root resolver gone)")
+        if "env::current_exe()" not in rd_text:
+            fails.append("main.rs: SPA root not anchored on current_exe (cwd-dependent)")
+        if "RBC_WEB_ROOT" not in rd_text:
+            fails.append("main.rs: RBC_WEB_ROOT override missing")
+        if "fn sanitize_rel_path" not in rd_text:
+            fails.append("main.rs: sanitize_rel_path() missing (path traversal guard)")
+        elif "Component::CurDir" not in rd_text:
+            fails.append("main.rs: sanitize_rel_path lost its path-component guard")
     else:
-        if "cwd()" in m_static.group(1):
-            fails.append("index.ts: serveStatic root still derived from cwd")
-        if "root: distDir" not in m_static.group(1):
-            fails.append("index.ts: serveStatic root is not the absolute distDir")
+        if b"\x00" in index_bytes:
+            fails.append("index.ts contains literal NUL byte(s) (88 M-4 regression)")
+        if "process.cwd()" in index_ts:
+            fails.append("index.ts still uses process.cwd() (88 B-3: cwd-dependent SPA root)")
+        if "fileURLToPath(new URL('../../dist', import.meta.url))" not in index_ts:
+            fails.append("index.ts: distDir is no longer resolved from import.meta.url")
+        m_dist = re.search(r"const\s+distDir\s*=\s*([^\n;]+)", index_ts)
+        if not m_dist:
+            fails.append("index.ts: distDir declaration not found")
+        elif "cwd()" in m_dist.group(1):
+            fails.append("index.ts: distDir expression still depends on cwd")
+        m_static = re.search(r"app\.use\('/assets/\*',\s*serveStatic\(\{([^}]*)\}\)\)", index_ts)
+        if not m_static:
+            fails.append("index.ts: /assets/* serveStatic registration not found")
+        else:
+            if "cwd()" in m_static.group(1):
+                fails.append("index.ts: serveStatic root still derived from cwd")
+            if "root: distDir" not in m_static.group(1):
+                fails.append("index.ts: serveStatic root is not the absolute distDir")
 
     # --- 5) KNOWN DEVIATION (batch B), WARN only ---------------------------
     if "SERVICE_DEMAND_START" not in engine_c:
@@ -182,7 +250,8 @@ def main() -> int:
     print("== check_installer_contract (Gate11) ==")
     print("  payload expected : %d names (KernelFiles=%s AppFiles=%s)"
           % (len(expected), len(kernel) if kernel else "?", len(app) if app else "?"))
-    print("  guarded sources  : Payload.cs / README template / index.ts / "
+    print("  guarded sources  : Payload.cs / README template / "
+          + ("rbc-bridge-daemon (main.rs) / " if V11_NATIVE_MODE else "index.ts / ") +
           "build_setup.ps1 / ramboostsetup.c / RB-*.cmd / ci.yml")
     for s in skips:
         print("[SKIP] " + s)

@@ -20,6 +20,7 @@ constexpr UINT kCmdToggleDemoMode = 4001;
 constexpr UINT kCmdRestartDaemon  = 4002;
 constexpr UINT kCmdExit           = 4003;
 constexpr UINT_PTR kDragTimerId   = 101;
+constexpr int kAppIconId          = 101;
 
 struct AppState {
     rbc::DCompCompositor compositor;
@@ -88,8 +89,40 @@ void LaunchLocalDaemonIfNeeded(rbc::DriverBridgeClient& client) {
     size_t slash = dir.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return;
     dir.resize(slash);
-    std::wstring daemonExe = dir + L"\\rbc-bridge-daemon.exe";
-    if (GetFileAttributesW(daemonExe.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+
+    const std::wstring candidates[] = {
+        dir + L"\\rbc-bridge-daemon.exe",
+        dir + L"\\..\\..\\bridge-daemon\\target\\release\\rbc-bridge-daemon.exe",
+        dir + L"\\..\\..\\..\\bridge-daemon\\target\\release\\rbc-bridge-daemon.exe",
+        dir + L"\\..\\bridge-daemon\\target\\release\\rbc-bridge-daemon.exe",
+    };
+    std::wstring daemonExe;
+    for (const auto& c : candidates) {
+        if (GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            daemonExe = c;
+            break;
+        }
+    }
+    if (daemonExe.empty()) return;
+
+    if (GetEnvironmentVariableW(L"RBC_WEB_ROOT", nullptr, 0) == 0) {
+        const std::wstring webCandidates[] = {
+            dir + L"\\web",
+            dir + L"\\..\\..\\ui\\web\\dist",
+            dir + L"\\..\\..\\..\\ui\\web\\dist",
+        };
+        for (const auto& w : webCandidates) {
+            std::wstring idx = w + L"\\index.html";
+            if (GetFileAttributesW(idx.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                SetEnvironmentVariableW(L"RBC_WEB_ROOT", w.c_str());
+                break;
+            }
+        }
+    }
+
+    std::wstring workDir = daemonExe;
+    size_t dSlash = workDir.find_last_of(L"\\/");
+    if (dSlash != std::wstring::npos) workDir.resize(dSlash);
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -97,12 +130,12 @@ void LaunchLocalDaemonIfNeeded(rbc::DriverBridgeClient& client) {
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(daemonExe.c_str(), nullptr, nullptr, nullptr, FALSE,
-                       CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, dir.c_str(), &si, &pi)) {
+                       CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, workDir.c_str(), &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-        for (int attempt = 0; attempt < 15; ++attempt) {
-            if (client.PingHealth(60)) break;
-            Sleep(40);
+        for (int attempt = 0; attempt < 30; ++attempt) {
+            if (client.PingHealth(100)) break;
+            Sleep(100);
         }
     }
 }
@@ -396,12 +429,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+    HICON hBigIcon = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(kAppIconId), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    if (!hBigIcon) hBigIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    HICON hSmallIcon = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(kAppIconId), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    if (!hSmallIcon) hSmallIcon = hBigIcon;
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = MainWndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = hBigIcon;
+    wc.hIconSm = hSmallIcon;
     wc.lpszClassName = kWindowClassName;
     RegisterClassExW(&wc);
 
@@ -429,7 +472,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     state.trayIcon.uID = 1;
     state.trayIcon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     state.trayIcon.uCallbackMessage = kTrayMsgId;
-    state.trayIcon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hBigIcon));
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hSmallIcon));
+    state.trayIcon.hIcon = hSmallIcon;
     wcscpy_s(state.trayIcon.szTip, L"RAMBlockCache V11.0");
     Shell_NotifyIconW(NIM_ADD, &state.trayIcon);
 

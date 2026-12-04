@@ -610,6 +610,69 @@ v9 是这六轮里第一版**同时满足**「无破损转义 + HANDOVER 与本�
 
 ---
 
+## §0.15 v10 覆盖 —— 图标资源 + 修 cargo 缺 --offline（2026-12-05 01:0x）
+
+用户令「覆盖」。包 = `RAMBlockCache_V11_0_Complete_Overwrite_v10.zip`（482 条目）。
+474 相同 / **4 变化** / **4 新增**（2 个是 `.pyc`，跳过）。
+
+### 覆盖 3 个 + 新增 2 个资源
+
+| 文件 | 变化 | 处理 |
+|---|---|---|
+| `src/host-native/src/main.cpp` | 21,619 → 23,445（**+1,826**） | 覆盖 |
+| `src/bridge-daemon/src/main.rs` | 60,021 → 60,213（+192） | 覆盖 |
+| `src/host-native/CMakeLists.txt` | 3,883 → 3,898（+15） | 覆盖 |
+| `src/host-native/src/app.ico` | **新增** 25,015 B | 覆盖 |
+| `src/host-native/src/app.rc` | **新增** 19 B（`101 ICON "app.ico"`） | 覆盖 |
+| `deliverables/HANDOVER-CURRENT.md` | 本地 47,231 vs 包内 44,521 | **跳过**（缺 §0.14） |
+| `__pycache__/*.pyc` ×2 | — | **跳过**（编译缓存） |
+
+### 🔴 发现 1：`cargo build` 缺 `--offline` → 构建卡死 9 分钟（已修）
+
+`build.ps1:695` 原为 `& $cargoExe build --release`。
+本项目 `Cargo.toml` 的 `[dependencies]` **为空**（零外部 crate），但 cargo 默认仍会尝试
+访问 registry 索引；本机代理间歇 502 ⇒ **bridge-daemon 构建挂起 9 分 19 秒**（本次实测卡住）。
+处置：加 `--offline`，实测 **0.7 秒**完成。
+
+```diff
+- & $cargoExe build --release
++ & $cargoExe build --release --offline
+```
+
+### 🟠 发现 2：`app.rc` 未被构建链接入 —— 图标当前不生效（未修，需决策）
+
+v10 新增 `app.ico`（25 KB）+ `app.rc`（`101 ICON "app.ico"`），但：
+
+- `build/build.ps1` 里 `.rc` 只出现在**日志文件名**（`"$($h.name).rc.log"`），**没有 `rc.exe` 调用**
+- 也就是说这两个文件目前是**死资源**：exe 不会带图标
+- `CMakeLists.txt` 虽然 +15 行（可能加了 .rc），但我们的构建走 `cl+fxc`，**不走 cmake**
+
+⇒ 要真正生效需要给 `build.ps1` 的 `host-native-v11` 段加一步：
+`rc.exe /fo app.res app.rc` → link 时把 `app.res` 加进 `$objs`。
+**本轮未做**（超出「覆盖」范围，且改构建链需单独验证）。
+
+### 编译 + 运行
+
+| 目标 | 结果 |
+|---|---|
+| `host-native-v11` | **BUILD OK** — `RAMBlockCacheHost.exe` **347,648 B / `3af7212b…`** |
+| `bridge-daemon` | **BUILD OK**（`--offline` 后 0.7s）— `rbc-bridge-daemon.exe` 342,016 B |
+
+| 判据 | v9 | **v10** |
+|---|---|---|
+| 宿主 hwnd | 3344434 | 1968132 |
+| 宿主内存 | 104.8 MB | 94.9 MB |
+| `msedgewebview2.exe` | 21 | **21** |
+| `Id=1000` | 无 | 无 |
+
+### 未做
+
+- **未提交**（用户只说「覆盖」）
+- **`app.rc` 未接入构建**（见发现 2）
+- 未签名、未部署；driver 未变
+
+---
+
 ## §1 当前任务与进度
 
 | 子任务 | 状态 | 验收判据 | 证据 |

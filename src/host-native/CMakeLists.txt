@@ -22,6 +22,7 @@ add_executable(RAMBlockCacheHost WIN32
     src/spring_solver.cpp
     src/webview_host.cpp
     src/driver_bridge_client.cpp
+    src/app.rc
 )
 
 target_include_directories(RAMBlockCacheHost PRIVATE

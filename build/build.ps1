@@ -692,7 +692,7 @@ function Build-BridgeDaemon {
     }
     Push-Location $wd
     try {
-        & $cargoExe build --release
+        & $cargoExe build --release --offline
         if ($LASTEXITCODE -ne 0) { Fail "cargo build --release failed (exit $LASTEXITCODE)" }
         Write-Host '  BRIDGE-DAEMON BUILD OK'
     }

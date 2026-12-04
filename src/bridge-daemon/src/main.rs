@@ -927,6 +927,10 @@ fn resolve_web_root() -> PathBuf {
             if dev_candidate.is_dir() {
                 return dev_candidate;
             }
+            let release_dev = dir.join("..").join("..").join("..").join("ui").join("web").join("dist");
+            if release_dev.is_dir() {
+                return release_dev;
+            }
         }
     }
     PathBuf::from("web")

@@ -32,15 +32,17 @@ foreach ($dstDir in @($OutBundle, (Join-Path $OutBundle "setup"))) {
 }
 Copy-Item -LiteralPath (Join-Path $RepoRoot "setup\Install-RAMBlockCache.ps1") -Destination (Join-Path $OutBundle "setup\Install-RAMBlockCache.ps1") -Force
 
-# [2026-12-05] User-facing install guide, staged at root AND under setup\ (the guide
-# documents both locations). Fail-closed: a bundle shipped without its install
-# instructions is a defect, not a warning, so a missing source aborts the build.
-$guideSrc = Join-Path $RepoRoot "setup\INSTALL-GUIDE.md"
+# [2026-12-05] User-facing install guide: plain-text Chinese .txt (openable in
+# Notepad without mojibake), staged at root AND under setup\ (the guide documents
+# both). Fail-closed: a bundle shipped without its install instructions is a
+# defect, not a warning, so a missing source aborts the build.
+$guideName = '安装说明.txt'
+$guideSrc = Join-Path $RepoRoot ("setup\" + $guideName)
 if (-not (Test-Path -LiteralPath $guideSrc)) {
-    throw "INSTALL-GUIDE.md missing: $guideSrc (the offline bundle must ship install instructions)."
+    throw "Install guide missing: $guideSrc (the offline bundle must ship install instructions)."
 }
-Copy-Item -LiteralPath $guideSrc -Destination (Join-Path $OutBundle "INSTALL-GUIDE.md") -Force
-Copy-Item -LiteralPath $guideSrc -Destination (Join-Path $OutBundle "setup\INSTALL-GUIDE.md") -Force
+Copy-Item -LiteralPath $guideSrc -Destination (Join-Path $OutBundle $guideName) -Force
+Copy-Item -LiteralPath $guideSrc -Destination (Join-Path $OutBundle ("setup\" + $guideName)) -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "setup\Uninstall-RAMBlockCache.ps1") -Destination (Join-Path $OutBundle "setup\Uninstall-RAMBlockCache.ps1") -Force
 
 $buildPs1 = Join-Path $RepoRoot "build\build.ps1"

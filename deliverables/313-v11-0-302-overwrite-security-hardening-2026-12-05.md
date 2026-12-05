@@ -160,6 +160,81 @@ Get-ChildItem -LiteralPath $Src -Force | Copy-Item -Destination $Dst -Recurse -F
 | 312 | `78b3355` | 11.0.301 覆盖 + `rbL2` 自递归（P0）/ 记录池泄漏（P1） |
 | **313** | **本次** | 11.0.302 覆盖（24 项加固）+ 全量构建 + 签名部署 + setup 打包 |
 
-## §8 签名部署与 setup 打包（随后追加）
+## §8 签名部署与 setup 打包（实测记录）
 
-见本报告末尾「实测记录」小节。
+### 8.1 签名
+
+| 项 | 值 |
+|---|---|
+| 送签源 | `713118c1a9cbb8dac3e96087c19dbb855f489e2dab660fc95979e156e8c0ca6f` / 204,800 B（未签名） |
+| 签名后 | **`ed55cbd5fd7be3dff043d67beb75fd359f8e20a5bfa265d27f9d507fe60724ac`** / **207,072 B** |
+| 签名者 | `CN=RAMBoostFS Root, O=RAMBoostFS, C=CN` |
+| Authenticode | `Successfully verified`（`signtool verify /pa`，`Number of errors: 0`） |
+| 证书 | 指纹 `DF1A0ADA…`，`HasPrivateKey=True`，`NotAfter=2126-10-10` |
+
+> 签名会把文件从 204,800 B 撑到 207,072 B（Authenticode 段），与 312 轮 **`06e54eb1` 同为 207,072 B** —— 尺寸递增不是异常。
+
+### 8.2 部署后五值一致（同一时刻读取）
+
+| 来源 | SHA256 |
+|---|---|
+| `dist\RAMBlockCache.sys` | `ed55cbd5…0724ac` |
+| `dist\RAMBlockCache.sys.sha256`（sidecar） | `ed55cbd5…0724ac` |
+| `deploy.ps1:42` `$DefaultExpectedSha256` | `ed55cbd5…0724ac` |
+| `verify_deploy_signature.ps1:27` `$DefaultExpectedSha256` | `ed55cbd5…0724ac` |
+| `C:\Windows\System32\drivers\RAMBlockCache.sys` | `ed55cbd5…0724ac` |
+
+### 8.3 注册表与服务状态
+
+| 项 | 实测 | 判据 |
+|---|---|---|
+| `Start` | **0** | `0` = BOOT_START ✔ |
+| `Group` | `System Bus Extender` | ✔ |
+| `UpperFilters` | `volsnap,RAMBlockCache` | 保留前序、追加本驱动 ✔ |
+| `FilterArmed` | **1** | 武装态，待重启后由 `logon_disarm` 清零 ✔ |
+| `DeploySeq` | **68**（312 轮为 67） | +1 ✔ |
+| `DeployAck` | 0 | 宽限期，下次启动确认 ✔ |
+| `BootFailCount` | 0 | ✔ |
+| `LastBootHealthy` | 0 | 待首次健康启动置位 ✔ |
+| `Features\Flags` | **0** | 直写姿态 ✔（见 8.4 路径澄清） |
+| `TestSigned` | 1 | ✔ |
+| `BlockSize` | 4096 | 白名单内 ✔ |
+| `CachePagingIo` | 0 | ✔（开回写前需先处置） |
+| `WriteBack` | 0 | ✔ |
+
+### 8.4 路径澄清（我自己的一处查错，必须留痕）
+
+第一次核对 `Features\Flags` 时我查的是
+`HKLM\SYSTEM\CurrentControlSet\Services\RAMBlockCache\**Parameters**\Features`，返回 `Test-Path = False`，
+一度准备按「键不存在」记录。
+
+**这是路径写错**。实际位置是 `...\Services\RAMBlockCache\**Features**\Flags`（**不在 `Parameters` 下**），
+值为 **0**。依据：
+
+- `deploy.ps1:73` `$featKey = "$svcReg\Features"`，`$svcReg = 'HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache'`
+- 驱动 `Rb2Query()`（`rbfeat.c`）以 `RB2_SVC` 为基路径再拼 `\Features`，与部署侧同源
+- `Rb2GetDW()` 语义：`*Out = Def` 先赋默认，查询失败不覆盖 ⇒ 即便键缺失也等价 0
+
+⇒ 「键不存在」与「值为 0」在本例中都满足直写姿态，但**观测值必须报对**：实测是「键存在且 = 0」。
+
+### 8.5 setup 离线安装包
+
+| 项 | 值 |
+|---|---|
+| 产物目录 | `dist\RAMBlockCache_V11_0_Offline_Setup`（46 文件，含 `setup\redist` 2 个） |
+| 产物 ZIP | `dist\RAMBlockCache_V11_0_Offline_Setup.zip` / **28,373,035 B** |
+| 桌面副本 | `C:\Users\陈\Desktop\RAMBlockCache_V11_0_Offline_Setup.zip` |
+| 桌面副本 SHA256 | **`ddcdae70c2849169757bd289308b100a…`**（与 `dist` 同名件一致） |
+| payload 驱动 | `ed55cbd5…0724ac` / **207,072 B** —— **与已部署件逐字节相同** |
+| redist | `vc_redist.x64.exe` 25,635,768 B + `MicrosoftEdgeWebview2Setup.exe` 1,846,536 B |
+| 清单 | `SHA256SUMS.txt` 47 行（46 文件 + 标题） |
+
+> 打包脚本 `Build-OfflineInstallerBundle.ps1:75-76` 优先取 `dist\RAMBlockCache.sys`、回退未签名编译产物。
+> 因签名已完成，本次打进包内的是**已签名**件，不是 `src\driver\x64\Release` 的裸件。
+
+### 8.6 本轮未做
+
+- **未重启**。`FilterArmed=1` / `DeployAck=0` 状态下，新驱动尚未加载 ⇒ **无运行时证据**。
+  按记录，`0x7F` 只能写「未复现」；`L2`/4K 快路径的收益一律未验证。
+- 重启后需验：`DeployAck` 是否追平 `DeploySeq`、`BootReachedUser`、无 BugCheck、
+  `FilterArmed` 是否被 `logon_disarm` 清零、`LastBootHealthy` 是否置位。

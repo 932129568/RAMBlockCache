@@ -12,10 +12,11 @@
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 12:30 → 见 §0.26**：11.0.302 覆盖（**24 项安全/健壮性加固**）已落地，
-> `-Target all` OK + `ALL GATES PASS`。**包名 302，但版本号仍是 11.0.300**（见 §0.26）。
-> 仍待用户判定 **J-1**（`rbio.c` 命中路径不喂预取器）。
+> **最新状态 = 2026-12-05 12:35 → 见 §0.27**：11.0.302 覆盖（24 项加固）已完成并推送（`7f4364d`）；
+> 驱动已签名部署 **`ed55cbd5…` / 207,072 B**，五值一致，**已武装 `FilterArmed=1` / `DeploySeq=68`**；
+> setup 离线包已出（28,373,035 B，桌面副本 `ddcdae70…`）。**唯一待办 = 重启一次并验 5 项。**
 >
+> **（2026-12-05 12:30 → §0.26）** 11.0.302 覆盖审查。**包名 302，版本号仍 11.0.300**。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归（蓝屏级）/ 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -1384,6 +1385,55 @@ WriteReq=236 WriteBytes=1,455,104 DirtyBytes=0 WriteBackMode=0
 
 1. **J-1 仍未定**（312 遗留）：`rbio.c` 命中路径不喂 `RbPrefStream`。本包未动 `rbio.c`，**维持现状**。
 2. 签名 + 部署 + 一次重启 —— 见 §0.27。
+
+---
+
+## §0.27 签名部署 + setup 打包已完成 —— **待重启**（2026-12-05 12:35）
+
+**当前姿态：已武装，等一次重启。** 报告细则 = `deliverables/313-...md` §8。
+
+### 签名
+
+| 项 | 值 |
+|---|---|
+| 送签源 | `713118c1a9cbb8da…` / 204,800 B |
+| **签名后（当前 dist / System32 / 三锚点）** | **`ed55cbd5fd7be3df…` / 207,072 B** |
+| Authenticode | `Successfully verified` / `Issued to: RAMBoostFS Root` / 0 errors |
+| 证书 | 指纹 `DF1A0ADA…`，HasPrivateKey=True，NotAfter=2126-10-10 |
+
+**五值一致**（同一时刻读）：dist = sidecar = `deploy.ps1:42` = `verify_deploy_signature.ps1:27` = `System32\drivers`。
+
+### 部署后状态
+
+`Start=0`(BOOT_START) / `Group=System Bus Extender` / `UpperFilters=volsnap,RAMBlockCache` /
+`FilterArmed=1` / **`DeploySeq=68`**（67+1） / `DeployAck=0` / `BootFailCount=0` /
+`LastBootHealthy=0` / `BootReachedUser=0` / `TestSigned=1` / `BlockSize=4096` /
+`CachePagingIo=0` / `WriteBack=0` / **`Features\Flags=0`**。
+
+> ⚠ **`Features\Flags` 的正确路径是 `...\Services\RAMBlockCache\Features`，不在 `Parameters` 下。**
+> 我第一次查 `Parameters\Features` 得 `Test-Path=False`，差点按「键不存在」记录——**是我路径写错**。
+> `deploy.ps1:73` 用 `"$svcReg\Features"`，驱动 `Rb2Query()` 以 `RB2_SVC` 为基路径，两侧同源。
+> 另外 `Rb2GetDW()` 先 `*Out = Def` 再查询，键缺失也等价 0。
+
+### setup 离线包
+
+- 目录 `dist\RAMBlockCache_V11_0_Offline_Setup`（**46 文件**，含 `setup\redist` 2 个）
+- ZIP `dist\RAMBlockCache_V11_0_Offline_Setup.zip` = **28,373,035 B**
+- **桌面副本** `C:\Users\陈\Desktop\RAMBlockCache_V11_0_Offline_Setup.zip`，sha256 `ddcdae70c2849169…`（与 dist 一致）
+- payload 驱动 = `ed55cbd5…` / 207,072 B —— **与已部署件逐字节相同**
+- redist：`vc_redist.x64.exe` 25,635,768 B + `MicrosoftEdgeWebview2Setup.exe` 1,846,536 B
+
+### 下一步（唯一动作）
+
+**重启一次**，然后验 5 项：
+
+1. `DeployAck` 是否追平 `DeploySeq=68`（`Seq==Ack` ⇒ 宽限期结束）
+2. `BootReachedUser=1`（`boot_guard.ps1:59` 健康路径票据）
+3. 无 BugCheck（`Get-WinEvent` 查 1001 / 0x7F / 0x7B）
+4. `FilterArmed` 被 `logon_disarm` 清零（=0）
+5. `LastBootHealthy=1` + 驱动文件 mtime **早于**系统启动时间（⇒ 新映像已加载，而非仅写到磁盘）
+
+**重启前不要再跑 deploy**（R8：一次部署只重启一次）。
 
 ---
 

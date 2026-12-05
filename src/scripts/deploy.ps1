@@ -39,7 +39,7 @@ $ErrorActionPreference = 'Stop'
 
 # Build19 delivered driver pin. Override with -ExpectedSha256 or a <sys>.sha256
 # sidecar file next to the source sys. If none is available the gate FAILS CLOSED.
-$DefaultExpectedSha256 = '06e54eb1921edee0f02f213f5e7db099b854fc2f276be2d98fb86e82e1ea4b0f'
+$DefaultExpectedSha256 = 'ed55cbd5fd7be3dff043d67beb75fd359f8e20a5bfa265d27f9d507fe60724ac'
 
 Write-Host '== RAMBlockCache V10.4.3 deploy (verify-before-change) =='
 # [FIX G1 2026-11-15] 记录引擎身份：门禁失败时必须能区分"文件不对"和"宿主编译器退化"。

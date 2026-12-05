@@ -486,7 +486,7 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      * worker 又放行并命中缓存（124 号 T4 实测 MSMPENG.EXE 仍 18/18 命中）。
      * 本版把结果存入 RB_IOCTX.Admitted 随 IRP 传递，worker 直接消费，
      * 每条 IRP 的 Rb2Count(15,1) 也恰好只计一次。 */
-    admitted = ((irp->Flags & IRP_PAGING_IO) && KeGetCurrentIrql() > PASSIVE_LEVEL) ? TRUE : RbFeatAdmit(ext);
+    admitted = (KeGetCurrentIrql() >= DISPATCH_LEVEL || ((irp->Flags & IRP_PAGING_IO) && KeGetCurrentIrql() > PASSIVE_LEVEL)) ? TRUE : RbFeatAdmit(ext);
     /* [OPT 2026-11-01] 内联写吸收快路径（回写模式）：rb_write_ex 吸收成功且无
      * direct 区间时就地完成（省 dispatch→worker 往返）。pre=NULL = 无写前快照
      * （core 契约 "mask==NULL 视为 0 容量"）：吸收成功则快照本就不需要（无失败

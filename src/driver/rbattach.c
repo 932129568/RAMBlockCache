@@ -600,7 +600,13 @@ static void RbResumeTrack(WCHAR letter, BOOLEAN add)
         val.Buffer = (PWSTR)nm; val.Length = (USHORT)(sizeof(nm) - sizeof(WCHAR)); val.MaximumLength = (USHORT)sizeof(nm);
         InitializeObjectAttributes(&oa, &key, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
         cur[0] = 0;
-        if (NT_SUCCESS(ZwOpenKey(&h, KEY_QUERY_VALUE, &oa))) {
+        st = ZwOpenKey(&h, KEY_QUERY_VALUE, &oa);
+        if (!NT_SUCCESS(st)) {
+            if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
+                RbLog(2, __LINE__, st, L"resume list update aborted: ZwOpenKey failed (preserving existing)");
+                return;
+            }
+        } else {
             st = ZwQueryValueKey(h, &val, KeyValuePartialInformation, buf, sizeof(buf), &len);
             if (NT_SUCCESS(st)) {
                 PKEY_VALUE_PARTIAL_INFORMATION k = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
@@ -611,6 +617,10 @@ static void RbResumeTrack(WCHAR letter, BOOLEAN add)
                       for (i = 0; i < n && pw[i]; i++) cur[i] = RtlUpcaseUnicodeChar(pw[i]);
                       cur[i] = 0; n = i; }
                 }
+            } else if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
+                ZwClose(h);
+                RbLog(2, __LINE__, st, L"resume list update aborted: ZwQueryValueKey failed (preserving existing)");
+                return;
             }
             ZwClose(h);
         }

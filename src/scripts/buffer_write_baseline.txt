@@ -103,4 +103,3 @@ if (cur->Use && cur->Lba != (blk << 16)) {
 if (rec->Lba != (blk << 16))                    return FALSE;   /* 索引错/撕裂 -> MISS */
 while (InterlockedCompareExchange(&g_Rb.PersistInFlight, 0, 0) != 0 && spin++ < 1500)
 for (i = 0; i < 256; i++) {
-while (batchN < 8 && !IsListEmpty(&w->QueueHead)) {

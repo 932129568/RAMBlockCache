@@ -165,9 +165,10 @@ static __inline VOID RbNoteBypass(PRB_DEV_EXT ext, LONG reason)
 }
 
 /* 一条被拦截、转投 worker 的 IRP 上下文 */
-typedef struct _RB_IOCTX {
+typedef struct DECLSPEC_ALIGN(16) _RB_IOCTX {
+    SLIST_ENTRY      sle;       /* [323 0x133] 16B-aligned lock-free SLIST node for RbSubmitIo */
     WORK_QUEUE_ITEM  Item;      /* 兜底路径（池未启动时仍可走系统队列） */
-    LIST_ENTRY       le;        /* FIX[多核]: per-CPU worker 池 FIFO */
+    LIST_ENTRY       le;        /* worker 线程本地 FIFO 批处理链表 */
     PIRP             Irp;
     PRB_DEV_EXT      Ext;
     UCHAR            Major;
@@ -187,9 +188,8 @@ typedef struct _RB_IOCTX {
 
 /* per-CPU I/O worker：FIX[多核] 系统 DelayedWorkQueue 线程有限，
  * 是“少数核心拉满、多数闲置”的根源；每逻辑 CPU 一个常驻 worker（绑核，含超线程）。 */
-typedef struct _RB_IOWORKER {
-    LIST_ENTRY      QueueHead;
-    KSPIN_LOCK      Lock;
+typedef struct DECLSPEC_ALIGN(16) _RB_IOWORKER {
+    DECLSPEC_ALIGN(16) SLIST_HEADER LockFreeQueue; /* [323 0x133] lock-free submission queue (zero spinlock) */
     KEVENT          Wake;        /* SynchronizationEvent */
     ULONG           CpuIndex;
     volatile LONG   Alive;

@@ -6,24 +6,22 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 323**
+> **下一个可用编号 = 324**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 19:30 → 见 §0.39**：**第二次蓝屏** —— `CachePagingIo=2` 下读 160 MB
-> ⇒ **`0x133 DPC_WATCHDOG_VIOLATION`**。根因：309 放行 APC 读后，`RbSubmitIo` 在 **APC 级**
-> 用 `KeAcquireSpinLock` 投递，自旋等 PASSIVE worker ⇒ ≥2 s ⇒ watchdog。
-> **熔断生效**（`CachePagingIo` 已复位 0，`uncleanRuntime` 真实救回机器）；
-> `ResumeLetters` 又变空（P1-6 未闭环）。
-> ⇒ **`CachePagingIo` 必须保持 0**，直到 `RbSubmitIo` 有 APC 安全版本。
-> 分析 = `deliverables/322-dpc-watchdog-0x133-2026-12-05.md`。
+> **最新状态 = 2026-12-05 21:15 → 见 §0.40**：**310 用无锁 SLIST 根治 0x133** ——
+> `RB_IOWORKER` 的 `LIST_ENTRY + KSPIN_LOCK` 换成 `SLIST_HEADER LockFreeQueue`，
+> `RbSubmitIo` 改 `InterlockedPushEntrySList`（**零自旋锁、零 IRQL 抬升**）+ `KeSetEvent` 异步唤醒；
+> `RbStealOne`/`StopIoWorkers` 同步改无锁。另加 `ResumeLetters` 写前保护（P1-6 加固）。
+> 驱动 **206,848 B / `87d8ec83`**（未签名）。**下一步：部署 310 + 重启 + 按 320 §5 四条判据验。**
 >
-> **（2026-12-05 18:05 → §0.38）** 309：APC 预读放行 + 运行期熔断 + PendingIrp（**APC 放行已证不可用**）。
+> **（2026-12-05 19:30 → §0.39）** 第二次蓝屏 0x133（APC 级 `RbSubmitIo` 自旋锁）。
+> **（2026-12-05 18:05 → §0.38）** 309：APC 预读放行 + 运行期熔断 + PendingIrp。
 > **（2026-12-05 17:50 → §0.37）** 320：IRQL 边界 + 307 风险 6 条。
 > **（2026-12-05 17:45 → §0.36）** 307：`CachePagingIo=2` 成默认 + 内核熔断。
-> **（2026-12-05 17:30 → §0.35）** 318：18 项全问题 + 一次性解决 8 步。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -2203,6 +2201,59 @@ Cc 在 APC 级发预读 IRP（CcScheduleReadAhead）
 本次分析基于**代码路径 + 错误码语义 + 时间线**，不是栈证据。
 补齐：跑 `deliverables\RB-collect-dump.cmd` 复制 `120526-38421-01.dmp`，
 解析 `BugCheckCode / P1 / P2 / P3` 可算出**实际自旋时长**。
+
+---
+
+## §0.40 310 覆盖：无锁 SLIST 根治 0x133（322 §6.2 方案 A 落地）（2026-12-05 21:15）
+
+上游报告 = `deliverables/323-lockfree-submitio-and-resume-fix-2026-12-05.md`（包里自带，已采）
+
+### ① 0x133 的根治：自旋锁 → 无锁 SLIST
+
+| 项 | 改动 | 位置 |
+|---|---|---|
+| 节点 | `RB_IOCTX` 加 `SLIST_ENTRY sle`（16 字节对齐，首字段） | `rb_common.h:169` |
+| 队列头 | `LIST_ENTRY QueueHead + KSPIN_LOCK Lock` → **`DECLSPEC_ALIGN(16) SLIST_HEADER LockFreeQueue`** | `rb_common.h:192` |
+| 投递 | `RbSubmitIo` 改 **`InterlockedPushEntrySList`**（零自旋锁、零 IRQL 抬升）+ `KeSetEvent` 异步唤醒 | `rbio_worker.c:1277/1298` |
+| 消费 | `RbIoWorkerLoop` 在 PASSIVE 用 `InterlockedFlushSList` 批量取 + 反转 FIFO | `rbio_worker.c` |
+| 窃取 | `RbStealOne` 改 `InterlockedPopEntrySList` | 同上 |
+| 停机 | 原子 `Alive=0` + `QueryDepthSList` 排空 | 同上 |
+
+**效果**：APC 级的 `CcScheduleReadAhead` 预读 IRP 投递**全程无锁、不自旋** ⇒ 从架构上杜绝 0x133。
+`InterlockedPushEntrySList` 是 `lock` 前缀原子指令，不抬 IRQL；`KeSetEvent` 异步唤醒。
+
+**注释债务（不影响功能，但会误导）**：`rbio_worker.c:29` 仍写着「入队必经 RbSubmitIo 的
+KeAcquireSpinLock」——代码里已无该调用（`grep` 仅命中注释）。该注释是 `issued` 可见性论证的一部分，
+论证本身仍成立（`InterlockedPushEntrySList` 同为 LOCK 类指令，同样清 store buffer），但**引用的函数名过时**。
+
+### ② `ResumeLetters` 写前保护（322 §5 P1-6）
+
+`rbattach.c`：`RbResumeTrack` 在 `ZwOpenKey` / `ZwQueryValueKey` 遇**非** `STATUS_OBJECT_NAME_NOT_FOUND`
+的瞬态错误时**直接中止 + 记录日志**，绝不用空串覆写既有 `Parameters\ResumeLetters`。
+
+### 编译
+
+| 项 | 值 |
+|---|---|
+| 驱动 | **206,848 B / `87d8ec83…`**（未签名；309 是 205,824，+1,024 B 来自 SLIST 结构与无锁逻辑） |
+| 栈帧预算 | OK |
+| `buffer_write_baseline.txt` | -52 B（门禁基线，已同步采） |
+
+### 这条路径的完整演进（三个错误码）
+
+| 配置 | 结果 | 修法 |
+|---|---|---|
+| `=1` | 0xA（`ERESOURCE` 缺临界区 + PAGED） | 306 修 `ERESOURCE`、304 改 NON_PAGED |
+| `=2`（309 放行 APC 读） | **0x133**（APC 级 `RbSubmitIo` 自旋锁） | **310 改无锁 SLIST** |
+| `=0` | 无功能（分页 IO 全透传） | — |
+
+### 下一步
+
+**部署 310 + 重启**，然后按 320 §5 四条判据验：
+`CachePagingIo=2` / `ReadReq` 增长 / `ChunkCount>0` / 二次读 `ReadHit>0`。
+
+**风险**：仍未经真机验证（上游自述无 WDK/MSVC）；但这次改动直接在 `RbSubmitIo`，
+若有效，0x133 应不再出现。**熔断仍在**（`uncleanRuntime` 已验证有效）。
 
 ---
 

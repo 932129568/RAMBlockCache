@@ -954,14 +954,16 @@ static PRB_IOCTX RbStealOne(PRB_IOWORKER self)
         PRB_IOWORKER other = &g_Rb.IoWorkers[(start + i) % n];
         KIRQL irql; PLIST_ENTRY le = NULL;
         if (other == self) continue;
-        if (other->Pending <= 0) continue;
-        KeAcquireSpinLock(&other->Lock, &irql);
-        if (!IsListEmpty(&other->QueueHead)) {
-            le = RemoveTailList(&other->QueueHead);
-            if (other->Pending > 0) other->Pending--;
+        if (InterlockedCompareExchange(&other->Pending, 0, 0) <= 0) continue;
+        {
+            PSLIST_ENTRY e = InterlockedPopEntrySList(&other->LockFreeQueue);
+            UNREFERENCED_PARAMETER(irql);
+            UNREFERENCED_PARAMETER(le);
+            if (e) {
+                InterlockedDecrement(&other->Pending);
+                return CONTAINING_RECORD(e, RB_IOCTX, sle);
+            }
         }
-        KeReleaseSpinLock(&other->Lock, irql);
-        if (le) return CONTAINING_RECORD(le, RB_IOCTX, le);
     }
     return NULL;
 }
@@ -1025,19 +1027,21 @@ static VOID RbIoWorkerLoop(PVOID p)
     for (;;) {
         KeWaitForSingleObject(&w->Wake, Executive, KernelMode, FALSE, NULL);
         for (;;) {
-            KIRQL irql; LIST_ENTRY batch; ULONG batchN = 0; PRB_IOCTX ctx;
+            LIST_ENTRY batch; LONG batchN = 0; PRB_IOCTX ctx;
+            PSLIST_ENTRY flushed;
             InitializeListHead(&batch);
-            /* [KERNEL-REFACTOR] 单次持锁批量摘取最多 8 个 IRP，将高 QD 下的自旋锁开销降至 1/8 */
-            KeAcquireSpinLock(&w->Lock, &irql);
-            while (batchN < 8 && !IsListEmpty(&w->QueueHead)) {
-                PLIST_ENTRY le = RemoveHeadList(&w->QueueHead);
-                InsertTailList(&batch, le);
+            /* [323 0x133] Lock-free flush of SLIST_HEADER; reverse LIFO -> FIFO locally at PASSIVE. */
+            flushed = InterlockedFlushSList(&w->LockFreeQueue);
+            while (flushed) {
+                PSLIST_ENTRY cur = flushed;
+                flushed = flushed->Next;
+                ctx = CONTAINING_RECORD(cur, RB_IOCTX, sle);
+                InsertHeadList(&batch, &ctx->le);
                 batchN++;
             }
             if (batchN > 0) {
-                w->Pending = (w->Pending >= batchN) ? (w->Pending - batchN) : 0;
+                InterlockedAdd(&w->Pending, -batchN);
             }
-            KeReleaseSpinLock(&w->Lock, irql);
             if (batchN == 0) {
                 /* [OPT-STEAL] 自己空了：窃取一个别人的（满载均衡） */
                 ctx = RbStealOne(w);
@@ -1051,15 +1055,10 @@ static VOID RbIoWorkerLoop(PVOID p)
                 RbDispatchCtx(ctx, w);
             }
         }
-        /* [FIX D6-10] 退出判定持锁：仅当"队列空且 Alive==0"才退出。原无锁判定与
-         * RbSubmitIo 的插入竞态——插入晚于末次 drain 即孤儿（IRP 永不完成）。 */
-        {
-            KIRQL qirql; BOOLEAN empty, alive;
-            KeAcquireSpinLock(&w->Lock, &qirql);
-            empty = IsListEmpty(&w->QueueHead);
-            alive = w->Alive;
-            KeReleaseSpinLock(&w->Lock, qirql);
-            if (!alive && empty) break;
+        /* [323 0x133] Lock-free exit check: only exit when Alive==0 AND queue depth is 0. */
+        if (InterlockedCompareExchange(&w->Alive, 0, 0) == 0 &&
+            QueryDepthSList(&w->LockFreeQueue) == 0) {
+            break;
         }
     }
     /* [FIX M6] worker 退出前对称释放 miss staging 缓冲（至多 32MB/核，
@@ -1112,8 +1111,7 @@ void RbStartIoWorkers(VOID)
     for (i = 0; i < n; i++) {
         RB_IOWORKER *w = &g_Rb.IoWorkers[i];
         OBJECT_ATTRIBUTES oa; HANDLE h = NULL;
-        InitializeListHead(&w->QueueHead);
-        KeInitializeSpinLock(&w->Lock);
+        ExInitializeSListHead(&w->LockFreeQueue);
         KeInitializeEvent(&w->Wake, SynchronizationEvent, FALSE);
         w->CpuIndex = i; w->Alive = 1; w->Pending = 0;
         InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -1199,8 +1197,7 @@ VOID RbRestartDeadIoWorkers(VOID)
             ObDereferenceObject(w->Thread);
             w->Thread = NULL;
         }
-        InitializeListHead(&w->QueueHead);
-        KeInitializeSpinLock(&w->Lock);
+        ExInitializeSListHead(&w->LockFreeQueue);
         KeInitializeEvent(&w->Wake, SynchronizationEvent, FALSE);
         w->CpuIndex = i; w->Alive = 1;
         InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -1226,7 +1223,7 @@ NTSTATUS RbStopIoWorkers(VOID)   /* FIX[UNLOAD]: 必须等待线程真正退出�
         LARGE_INTEGER to;
         /* [FIX D6-10] Alive 清零持锁：与 SubmitIo 的锁内检查/worker 退出判定
          * 构成同一临界区，消除"检查通过→入队前停机"的孤儿窗口。 */
-        { KIRQL sirql; KeAcquireSpinLock(&w->Lock, &sirql); w->Alive = 0; KeReleaseSpinLock(&w->Lock, sirql); }
+        InterlockedExchange(&w->Alive, 0);
         KeSetEvent(&w->Wake, IO_NO_INCREMENT, FALSE);
         if (w->Thread) {
             to.QuadPart = -300000000LL;   /* 30s：C5-r2 后 worker 可能久等坏盘 */
@@ -1273,16 +1270,15 @@ VOID RbSubmitIo(PRB_IOCTX ctx)
                 /* [FIX D6-10] Alive 判定移入锁内：原锁外检查与 RbStopIoWorkers 的
                  * Alive=0 + worker 退出竞态——检查通过后、入队前 worker 死亡即
                  * 节点进死队列（IRP 永不完成）。 */
-                KeAcquireSpinLock(&w->Lock, &irql);
-                if (w->Alive) {
-                    BOOLEAN was_empty = IsListEmpty(&w->QueueHead);
-                    InsertTailList(&w->QueueHead, &ctx->le);
-                    w->Pending++;
-                    KeReleaseSpinLock(&w->Lock, irql);
-                    if (was_empty) KeSetEvent(&w->Wake, IO_NO_INCREMENT, FALSE);
+                UNREFERENCED_PARAMETER(irql);
+                if (InterlockedCompareExchange(&w->Alive, 0, 0) != 0) {
+                    PSLIST_ENTRY prev;
+                    InterlockedIncrement(&w->Pending);
+                    prev = InterlockedPushEntrySList(&w->LockFreeQueue, &ctx->sle);
+                    if (prev == NULL || InterlockedCompareExchange(&w->Alive, 0, 0) == 0)
+                        KeSetEvent(&w->Wake, IO_NO_INCREMENT, FALSE);
                     return;
                 }
-                KeReleaseSpinLock(&w->Lock, irql);
                 /* 目标已死：落入轮询兜底（绝不丢请求） */
             }
         }
@@ -1295,16 +1291,13 @@ VOID RbSubmitIo(PRB_IOCTX ctx)
     for (i = 0; i < n; i++) {
         RB_IOWORKER *w = &g_Rb.IoWorkers[(start + i) % n];
         /* [FIX D6-10] Alive 判定在锁内（同亲和路径）：锁外检查与停机竞态=孤儿节点 */
-        KeAcquireSpinLock(&w->Lock, &irql);
-        if (!w->Alive) { KeReleaseSpinLock(&w->Lock, irql); continue; }
-        /* 持目标 worker 锁入队：与 RbIoWorkerLoop 的摘取互斥，
-         * 防两核并发插入后链表指针交错（丢节点=IRP 悬挂=整卷无响应） */
+        if (InterlockedCompareExchange(&w->Alive, 0, 0) == 0) continue;
         {
-            BOOLEAN was_empty = IsListEmpty(&w->QueueHead);
-            InsertTailList(&w->QueueHead, &ctx->le);
-            w->Pending++;
-            KeReleaseSpinLock(&w->Lock, irql);
-            if (was_empty) KeSetEvent(&w->Wake, IO_NO_INCREMENT, FALSE);
+            PSLIST_ENTRY prev;
+            InterlockedIncrement(&w->Pending);
+            prev = InterlockedPushEntrySList(&w->LockFreeQueue, &ctx->sle);
+            if (prev == NULL || InterlockedCompareExchange(&w->Alive, 0, 0) == 0)
+                KeSetEvent(&w->Wake, IO_NO_INCREMENT, FALSE);
             return;
         }
     }

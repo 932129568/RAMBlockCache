@@ -6,24 +6,23 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 326**
+> **下一个可用编号 = 327**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 22:05 → 见 §0.42**：**0x133 已定性（有栈证据）** ——
-> `=2` 让 `Cc` 在**缺页上下文（APC 级）**的**同步读**（`CcMapAndRead`）被我们接住并
-> **异步化**（返回 `STATUS_PENDING`），缺页路径无法等异步完成 ⇒ 该 CPU **累计 DISPATCH 7.68 s**
-> ⇒ `KeAccumulateTicks` 判超时。栈上 `IopCompleteRequest + KeSetEvent` 就是"完成来得太晚"。
-> **310 的无锁改错了层**（改投递机制，没改同步/异步契约）。
-> 修法：**`rbio.c:458` 撤回 APC 读放行**（仅 PASSIVE 进缓存），一行条件。
-> 分析 = `deliverables/325-0x133-root-cause-proven-2026-12-05.md`。
+> **最新状态 = 2026-12-05 22:45 → 见 §0.43**：**311 落地 325 §5.1 方案 B** ——
+> `rbio.c:452` 的 `=2` 条件从「PASSIVE + APC读」收敛为**严格仅 PASSIVE**，
+> APC 级分页读恢复同步透传 ⇒ **0x133 的契约错位被移除**，`=2` 对用户态读的覆盖保留。
+> 另加 `rbattach.c` 18 行**纯诊断日志**（引擎失败 / resume track 方向 / auto-attach 跳过原因），
+> 正好补 X-3（D 卷）与 X-5（ResumeLetters）的盲区，**零逻辑变更**。
+> 驱动 **207,360 B / `3baded9d`**（未签名）。**下一步：签名+部署+重启+设 `=2`+验三条。**
 >
+> **（2026-12-05 22:30 → §0.42）** 0x133 定性 + 全问题汇总（325）。
 > **（2026-12-05 21:30 → §0.41）** 第三次 0x133（P1=1），当时未定位。
-> **（2026-12-05 21:15 → §0.40）** 310：无锁 SLIST（**归因已被 325 证伪**）。
+> **（2026-12-05 21:15 → §0.40）** 310：无锁 SLIST（归因已被 325 证伪）。
 > **（2026-12-05 19:30 → §0.39）** 第二次蓝屏 0x133（APC 级 `RbSubmitIo` 自旋锁）。
-> **（2026-12-05 18:05 → §0.38）** 309：APC 预读放行 + 运行期熔断 + PendingIrp。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -2396,6 +2395,66 @@ NtQueryAttributesFile → IopParseDevice → FLTMGR → Ntfs 深层 8 层
 **§8 里新登记的两条**：
 - **C-4 / X-3：D 卷挂不上**（E/F/N 可挂，D 几何正常，`ResumeLetters` 无 D）—— 未定位
 - **O-2 / U-8：`daemon.log` 从未产生**（306 加了 `log_daemon_event`，但 `C:\ProgramData\RAMBlockCache\logs\daemon.log` 不存在）
+
+---
+
+## §0.43 311 覆盖：**方案 B 落地**（APC 读不再放行）+ 诊断日志（2026-12-05 22:45）
+
+上游报告 = `deliverables/326-0x133-paging-contract-fix-2026-12-05.md`（包里自带，已采）
+
+### ① 核心修复：`rbio.c:452-462` 方案 B（一行条件）
+
+```c
+// 改前（309 引入）
+(g_Rb.Config.CachePagingIo == 2 &&
+ !(curIrql == PASSIVE_LEVEL ||
+   (curIrql == APC_LEVEL && sp->MajorFunction == IRP_MJ_READ)))
+
+// 改后（326 / 325 §5.1 方案 B）
+(g_Rb.Config.CachePagingIo == 2 && curIrql != PASSIVE_LEVEL)
+```
+
+- **APC 级分页读重新走 `RbDispatchPassthrough`** ⇒ 同步完成，不再返回 `STATUS_PENDING`
+  ⇒ **契约错位消除** ⇒ 0x133 根因被移除
+- **`=2` 对 PASSIVE 用户态读的覆盖完全保留**（普通 `ReadFile` 仍是 PASSIVE）
+- **损失的只有 APC 级 readahead** —— 而它正是 0x133 的来源
+
+### ② `rbattach.c` +18 行：**纯诊断日志，零逻辑变更**
+
+| 位置 | 日志 | 解决哪个盲区 |
+|---|---|---|
+| `:493` | `engine create FAILED` | X-2 引擎 NULL 真因 |
+| `:597` | `resume track: enter`（含 `add` 位） | **X-5：能看走 add 还是 detach** |
+| `:771-780` | `auto-attach sweep: attach failed` / `skipped (geometry invalid)` / `skipped (diskSize==0)` | **X-3：能看 D 为什么被跳过** |
+| `:1224-1227` | `attach refused: volume geometry invalid` | 同上 |
+
+**这符合 325 §11 的变量隔离纪律**：不改逻辑，只加观测点。
+
+### 编译
+
+| 项 | 值 |
+|---|---|
+| 驱动 | **207,360 B / `3baded9d…`**（未签名；310 是 206,848，+512 B 来自日志与条件） |
+| 栈帧预算 | OK |
+| 门禁 | 待跑 |
+
+### 下一步（325 §11 的第 1–3 步）
+
+1. **签名 + 部署 311**（`RB-deploy-306.cmd`，签的是当前 Release 件）
+2. **重启**
+3. **`SET_CONFIG` 设 `CachePagingIo=2`**（注册表仍是 0，需手动设）
+4. 验三条：`ReadReq` 增长 / `ChunkCount>0` / 二次读 `ReadHit>0`
+
+### **如果通过 ⇒ 读缓存第一次真正可用**
+
+这是从 12:30 到现在第 4 次尝试；前三次分别是：
+`=1` 崩 0xA → `=2`(309) 崩 0x133 `P1=0` → `=2`(310 无锁) 崩 0x133 `P1=1`。
+**这一次不是赌**：325 有完整因果链，311 精确按方案 B 改。
+
+### 未验证（R7）
+
+- 311 未经真机验证（上游自述无 WDK/MSVC）。
+- `rbattach.c` 的新日志能否真正捕获 D 卷被跳过的原因，需真机跑一轮巡检。
 
 ---
 

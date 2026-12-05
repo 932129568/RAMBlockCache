@@ -449,15 +449,14 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      * （rbdriver.c）从无消费者——事故（微信"无法定位程序输入点"×2，重启
      * 自愈）实锤驱动装配层存在间歇错服务，根因未定位前先把最敏感的
      * 分页流移出缓存爆炸半径（配置语义本就承诺此行为）。 */
-    /* [321] CachePagingIo=0: 全透传; =1: 全分页IO;
-     * =2: PASSIVE 分页读写 + APC 级分页读（Cc readahead，仅走 PASSIVE worker 池，不走内联）；
-     * DISPATCH 级分页 IO 与 APC 级分页写仍透传。 */
+    /* [326 / 325 §5.1 方案 B] CachePagingIo=0: 全透传; =1: 全分页IO(禁用);
+     * =2: 严格仅 PASSIVE_LEVEL 分页 IO 进缓存。APC_LEVEL 分页读（如缺页上下文中的
+     * CcMapAndRead 同步读）必须同步直通，绝不返回 STATUS_PENDING 交由 worker 异步完成，
+     * 从根因上消除 0x133 DPC_WATCHDOG_VIOLATION。 */
     if (irp->Flags & IRP_PAGING_IO) {
         KIRQL curIrql = KeGetCurrentIrql();
         if (g_Rb.Config.CachePagingIo == 0 ||
-            (g_Rb.Config.CachePagingIo == 2 &&
-             !(curIrql == PASSIVE_LEVEL ||
-               (curIrql == APC_LEVEL && sp->MajorFunction == IRP_MJ_READ)))) {
+            (g_Rb.Config.CachePagingIo == 2 && curIrql != PASSIVE_LEVEL)) {
             RbNoteBypass(ext, RB_BYPASS_PAGING);
             return RbDispatchPassthrough(ext, dev, irp);
         }

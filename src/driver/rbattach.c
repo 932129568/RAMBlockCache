@@ -490,6 +490,8 @@ NTSTATUS RbEnsureEngine(VOID)
         cfg.tinylfu = (int)g_Rb.Config.TinyLFU;   /* [F1] 创建期初值；运行期 SET_CONFIG 下发 */
         g_Rb.Engine = rb_engine_create(&cfg);
         st = g_Rb.Engine ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+        if (!g_Rb.Engine)
+            RbLog(2, __LINE__, (LONG)cfg.block_size, L"engine create FAILED (insufficient resources)");
         if (g_Rb.Engine) created = TRUE;
     }
     ExReleaseFastMutex(&g_Rb.EngineMutex);
@@ -592,6 +594,7 @@ static void RbResumeTrack(WCHAR letter, BOOLEAN add)
     ULONG n = 0, i, j = 0;
     WCHAR up = RtlUpcaseUnicodeChar(letter);
     NTSTATUS st;
+    RbLog(0, __LINE__, (LONG)(((ULONG)up << 16) | (add ? 1u : 0u)), L"resume track: enter");
 
     /* 读当前值（与 s_ResumeLetters 不同：这里要实时读，避免与自身缓存脱节） */
     {
@@ -765,8 +768,16 @@ VOID RbAutoAttachSweep(VOID)
         if (!e->GeometryValid) RbRefreshVolumeGeometry(e);
         if (g_Rb.AutoAttach && e->IsRemovable) { RbDerefExt(e); continue; }
         if (!e->Removed && e->GeometryValid && e->DiskSize > 0 && !e->IsAttached && e->Letter) {
+            NTSTATUS ast;
             tried++;
-            RbAttachVolumeByLetter(e->Letter);  /* 内部自带全部拒绝闸门与日志 */
+            ast = RbAttachVolumeByLetter(e->Letter);  /* 内部自带全部拒绝闸门与日志 */
+            if (!NT_SUCCESS(ast)) {
+                RbLog(2, __LINE__, ast, L"auto-attach sweep: attach failed for volume");
+            }
+        } else if (!e->Removed && !e->IsAttached && e->Letter) {
+            RbLog(1, __LINE__, (LONG)e->Letter,
+                  !e->GeometryValid ? L"auto-attach sweep: skipped (geometry invalid)"
+                                    : L"auto-attach sweep: skipped (diskSize==0)");
         }
         RbDerefExt(e);
     }
@@ -1210,7 +1221,10 @@ static NTSTATUS RbAttachVolumeByLetterImpl(WCHAR letter, BOOLEAN forRebuild)
         /* 几何若仍未知（START 工作项失败/未跑），PASSIVE 下惰性再测一次 */
         if (!ext->GeometryValid)
             RbRefreshVolumeGeometry(ext);
-        if (!ext->GeometryValid) { st = STATUS_DEVICE_NOT_READY; break; }
+        if (!ext->GeometryValid) {
+            RbLog(2, __LINE__, (LONG)letter, L"attach refused: volume geometry invalid");
+            st = STATUS_DEVICE_NOT_READY; break;
+        }
 
         st = RbEnsureEngine();
         if (!NT_SUCCESS(st)) break;

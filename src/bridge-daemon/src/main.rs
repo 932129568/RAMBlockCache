@@ -1206,6 +1206,11 @@ fn handle_client(
         return;
     }
 
+    if method == "GET" && path_only == "/rb/log" {
+        handle_rb_rpc(stream, r#"{"method":9}"#);
+        return;
+    }
+
     if method == "GET" && path_only == "/rb/logs" {
         let dir = resolve_logs_dir();
         let exists = dir.is_dir();

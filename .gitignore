@@ -149,6 +149,7 @@ deliverables/*
 !deliverables/325-*.md
 !deliverables/326-*.md
 !deliverables/327-*.md
+!deliverables/328-*.md
 !deliverables/RB-v11-open-console.cmd
 !deliverables/RB-v11-start.cmd
 !deliverables/RB-diag-guard.cmd

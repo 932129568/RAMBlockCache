@@ -453,6 +453,15 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      * =2: 严格仅 PASSIVE_LEVEL 分页 IO 进缓存。APC_LEVEL 分页读（如缺页上下文中的
      * CcMapAndRead 同步读）必须同步直通，绝不返回 STATUS_PENDING 交由 worker 异步完成，
      * 从根因上消除 0x133 DPC_WATCHDOG_VIOLATION。 */
+    /* [328 / 327 §5.1] 同步分页读必须同步完成，绝不投递 worker 返回 STATUS_PENDING。
+     * 实测 dump (!irp): CcMapAndRead 发出的读 IRP Flags=0x00060040，仅含
+     * IRP_SYNCHRONOUS_PAGING_IO(0x40) 而无 IRP_PAGING_IO(0x2)。
+     * 0x40 在 IRP_MJ_WRITE 下是 IRP_INPUT_OPERATION，故必须同时判 MajorFunction == IRP_MJ_READ。 */
+    if (sp->MajorFunction == IRP_MJ_READ &&
+        (irp->Flags & IRP_SYNCHRONOUS_PAGING_IO)) {
+        RbNoteBypass(ext, RB_BYPASS_PAGING);
+        return RbDispatchPassthrough(ext, dev, irp);
+    }
     if (irp->Flags & IRP_PAGING_IO) {
         KIRQL curIrql = KeGetCurrentIrql();
         if (g_Rb.Config.CachePagingIo == 0 ||

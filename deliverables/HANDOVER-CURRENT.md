@@ -6,25 +6,23 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 328**
+> **下一个可用编号 = 329**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 23:10 → 见 §0.44**：**第四次 0x133 定性** ——
-> `!thread`/`!irp` 实测证明：`Cc` 的同步分页读 **Flags 只有 `0x40`（`IRP_SYNCHRONOUS_PAGING_IO`），
-> 没有 `0x2`（`IRP_PAGING_IO`）** ⇒ 我们的 `if (irp->Flags & IRP_PAGING_IO)` 整段被跳过 ⇒
-> 同步读被异步化 ⇒ 线程等 7.68 秒 ⇒ 0x133。
-> **311 的方案 B 改在了不会执行的分支里。**
-> 修法：把 `MajorFunction==IRP_MJ_READ && (Flags & 0x40)` 的透传判据放到 `IRP_PAGING_IO` 检查**之前**。
-> **今天三次归因，322（锁）与 325（IRQL）均已被证伪。**
-> 分析 = `deliverables/327-0x133-irp-paging-flag-missing-2026-12-05.md`。
+> **最新状态 = 2026-12-05 23:25 → 见 §0.45**：**312 落地 327 §5.1 判据** ——
+> `rbio.c` +9 行：`sp->MajorFunction == IRP_MJ_READ && (irp->Flags & IRP_SYNCHRONOUS_PAGING_IO)`
+> ⇒ **同步分页读强制透传**（放在 `IRP_PAGING_IO` 门之前，已 read-back 核对位置）。
+> 另 daemon 加 `GET /rb/log` → `{"method":9}`（`RB_MSG_GET_LOG=9` 已核实）修 O-5。
+> 驱动 **207,360 B / `3F9266AA`**（未签名）；daemon 新编 355,328 B（**安装目录仍是 14:48 旧版，需 `RB-swap-daemon.cmd`**）。
+> **下一步：部署驱动 + 换 daemon + 重启 + 设 `=2` + 验三条。**
 >
-> **（2026-12-05 22:45 → §0.43）** 311：方案 B（`=2` 严格仅 PASSIVE）—— **已被 327 证伪**（未执行到）。
+> **（2026-12-05 23:10 → §0.44）** 第四次 0x133 定性：`IRP_PAGING_IO` 根本不在 Flags 里。
+> **（2026-12-05 22:45 → §0.43）** 311：方案 B（`=2` 严格仅 PASSIVE）—— 已被 327 证伪。
 > **（2026-12-05 22:30 → §0.42）** 0x133 定性（325，含全问题汇总）。
 > **（2026-12-05 21:30 → §0.41）** 第三次 0x133（P1=1），当时未定位。
-> **（2026-12-05 21:15 → §0.40）** 310：无锁 SLIST（归因已被 325 证伪）。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -2535,6 +2533,62 @@ if (sp->MajorFunction == IRP_MJ_READ &&
 1. 改 `rbio.c`（§5.1 判据，放在 `IRP_PAGING_IO` 检查之前）
 2. 编译 → 用户签名+部署+重启 → 设 `=2` → 验三条
 3. **若仍崩** ⇒ 下一个查「worker 为什么慢到 7.68 秒」（队列积压 / 单线程串行）
+
+---
+
+## §0.45 312 覆盖：`IRP_SYNCHRONOUS_PAGING_IO` 判据落地 + `GET /rb/log` 端点（2026-12-05 23:25）
+
+上游报告 = `deliverables/328-sync-paging-read-0x40-fix-2026-12-05.md`（包里自带，已采）
+
+### ① 核心修复：`rbio.c` +9 行（327 §5.1 精确落地）
+
+```c
+/* [328 / 327 §5.1] 同步分页读必须同步完成，绝不投递 worker 返回 STATUS_PENDING。
+ * 实测 dump (!irp): CcMapAndRead 发出的读 IRP Flags=0x00060040，仅含
+ * IRP_SYNCHRONOUS_PAGING_IO(0x40) 而无 IRP_PAGING_IO(0x2)。
+ * 0x40 在 IRP_MJ_WRITE 下是 IRP_INPUT_OPERATION，故必须同时判 MajorFunction == IRP_MJ_READ。 */
+if (sp->MajorFunction == IRP_MJ_READ &&
+    (irp->Flags & IRP_SYNCHRONOUS_PAGING_IO)) {
+    RbNoteBypass(ext, RB_BYPASS_PAGING);
+    return RbDispatchPassthrough(ext, dev, irp);
+}
+// ← 位置确认：在 if (irp->Flags & IRP_PAGING_IO) 【之前】（已 read-back 核对）
+```
+
+### ② daemon：`GET /rb/log` 端点（修 O-5）
+
+```rust
+if method == "GET" && path_only == "/rb/log" {
+    handle_rb_rpc(stream, r#"{"method":9}"#);
+    return;
+}
+```
+
+**`RB_MSG_GET_LOG = 9`**（已核实 `src/ctl/rb_proto.h` 枚举，目录注意是 `src/ctl/` 不是 `src/driver/`）。
+
+**顺带纠正我自己的一个错误**：之前用 `Rpc 6` 取日志得到 500 —— **`6` 其实是 `RB_MSG_SET_VOLUME`**，
+我传错了方法号，不是驱动的问题。
+
+### 编译
+
+| 产物 | 大小 | 哈希 |
+|---|---|---|
+| 驱动 | **207,360 B** | **`3F9266AACEC2420F8E7D4B537F7F931B4D0930C0F4A694B34DCCF45F44B9D701`**（未签名） |
+| daemon（新编） | 355,328 B | `900498EF8B4E4079` |
+| daemon（已安装） | 349,184 B | **14:48 的旧版，需替换** |
+
+**注**：驱动与 311 同为 207,360 B，但哈希不同（`3baded9d` → `3F9266AA`）—— 9 行代码未改变对齐后总长。
+
+### 下一步（两件事）
+
+1. **驱动**：`RB-deploy-306.cmd`（签名 + 部署 + 重启）
+2. **daemon**：`RB-swap-daemon.cmd`（替换 `C:\Program Files\RAMBlockCache\rbc-bridge-daemon.exe`）
+   —— 否则 `/rb/log` 端点不存在（旧 daemon 没这个路由）
+
+### 若仍崩（1 次 0x133 都没再出现则为成功）
+
+327 §8 已写明下一个方向：**查「worker 为什么慢到 7.68 秒」**
+—— 那时同步读已被强制透传，剩下的只能是 PASSIVE 分支里 worker 路径的队列积压或串行处理。
 
 ---
 

@@ -449,26 +449,19 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      * （rbdriver.c）从无消费者——事故（微信"无法定位程序输入点"×2，重启
      * 自愈）实锤驱动装配层存在间歇错服务，根因未定位前先把最敏感的
      * 分页流移出缓存爆炸半径（配置语义本就承诺此行为）。 */
-    /* [326 / 325 §5.1 方案 B] CachePagingIo=0: 全透传; =1: 全分页IO(禁用);
-     * =2: 严格仅 PASSIVE_LEVEL 分页 IO 进缓存。APC_LEVEL 分页读（如缺页上下文中的
-     * CcMapAndRead 同步读）必须同步直通，绝不返回 STATUS_PENDING 交由 worker 异步完成，
-     * 从根因上消除 0x133 DPC_WATCHDOG_VIOLATION。 */
-    /* [328 / 327 §5.1] 同步分页读必须同步完成，绝不投递 worker 返回 STATUS_PENDING。
-     * 实测 dump (!irp): CcMapAndRead 发出的读 IRP Flags=0x00060040，仅含
-     * IRP_SYNCHRONOUS_PAGING_IO(0x40) 而无 IRP_PAGING_IO(0x2)。
-     * 0x40 在 IRP_MJ_WRITE 下是 IRP_INPUT_OPERATION，故必须同时判 MajorFunction == IRP_MJ_READ。 */
-    if (sp->MajorFunction == IRP_MJ_READ &&
-        (irp->Flags & IRP_SYNCHRONOUS_PAGING_IO)) {
+    /* [FIX 2026-12-05] 329 §5.1 / §8 根因修复（330 号）：
+     * 1) 同步分页读 (IRP_MJ_READ + IRP_SYNCHRONOUS_PAGING_IO 0x40) 必须同步直通，
+     *    防止 APC_LEVEL/CcMapAndRead 下返回 STATUS_PENDING 引发 0x133。
+     * 2) 凡非显式调试强制模式 (CachePagingIo != 1)，所有 IRP_PAGING_IO（含 PASSIVE_LEVEL
+     *    的 CcFetchDataForRead / MmWaitForCacheManagerPrefetch 预取 IRP）一律同步透传：
+     *    实测 329 dump 证明异步完成分页读会在发起方释放 IRP->UserEvent 后触发
+     *    IopCompleteRequest -> KeSetEvent+0xad (DISPATCH_LEVEL) -> 0xA。
+     * 由此 CachePagingIo=2 语义收敛为：仅缓存非分页用户态普通 I/O（如 ReadFile），
+     * 绝不对任何分页 IRP 返回 STATUS_PENDING。 */
+    if ((sp->MajorFunction == IRP_MJ_READ && (irp->Flags & IRP_SYNCHRONOUS_PAGING_IO)) ||
+        ((irp->Flags & IRP_PAGING_IO) && g_Rb.Config.CachePagingIo != 1)) {
         RbNoteBypass(ext, RB_BYPASS_PAGING);
         return RbDispatchPassthrough(ext, dev, irp);
-    }
-    if (irp->Flags & IRP_PAGING_IO) {
-        KIRQL curIrql = KeGetCurrentIrql();
-        if (g_Rb.Config.CachePagingIo == 0 ||
-            (g_Rb.Config.CachePagingIo == 2 && curIrql != PASSIVE_LEVEL)) {
-            RbNoteBypass(ext, RB_BYPASS_PAGING);
-            return RbDispatchPassthrough(ext, dev, irp);
-        }
     }
     /* [FIX 2026-11-06 变更窗] 元数据钩子窗口（改名/删除/截断/TRIM 的
      * flush→discard→forward 期间）：读写一律透传。窗口内吸收的写会在

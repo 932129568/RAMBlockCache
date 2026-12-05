@@ -6,23 +6,24 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 325**
+> **下一个可用编号 = 326**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 21:30 → 见 §0.41**：**第三次 `0x133`，`P1=1`**（系统级 DISPATCH 累计
-> **7.68 秒**），驱动已是 **310 无锁版** ⇒ **322 的「自旋锁是根因」被证伪**。
-> 已排除三条：`RbSubmitIo` 自旋锁（已删）/ `RbMapIrpBuffer` 在 APC（不可达）/ 缓存层自旋锁（无）。
-> **新根因未定位** —— dump 缺 ntoskrnl 符号（`WRONG_SYMBOLS`），栈未展开。
-> ⇒ **`CachePagingIo` 保持 0；缺符号时不再开 `=2`。唯一下一步是拿符号出栈。**
-> 分析 = `deliverables/324-third-0x133-system-wide-2026-12-05.md`。
+> **最新状态 = 2026-12-05 22:05 → 见 §0.42**：**0x133 已定性（有栈证据）** ——
+> `=2` 让 `Cc` 在**缺页上下文（APC 级）**的**同步读**（`CcMapAndRead`）被我们接住并
+> **异步化**（返回 `STATUS_PENDING`），缺页路径无法等异步完成 ⇒ 该 CPU **累计 DISPATCH 7.68 s**
+> ⇒ `KeAccumulateTicks` 判超时。栈上 `IopCompleteRequest + KeSetEvent` 就是"完成来得太晚"。
+> **310 的无锁改错了层**（改投递机制，没改同步/异步契约）。
+> 修法：**`rbio.c:458` 撤回 APC 读放行**（仅 PASSIVE 进缓存），一行条件。
+> 分析 = `deliverables/325-0x133-root-cause-proven-2026-12-05.md`。
 >
-> **（2026-12-05 21:15 → §0.40）** 310：无锁 SLIST 根治 0x133（**该归因已被本次证伪**）。
+> **（2026-12-05 21:30 → §0.41）** 第三次 0x133（P1=1），当时未定位。
+> **（2026-12-05 21:15 → §0.40）** 310：无锁 SLIST（**归因已被 325 证伪**）。
 > **（2026-12-05 19:30 → §0.39）** 第二次蓝屏 0x133（APC 级 `RbSubmitIo` 自旋锁）。
 > **（2026-12-05 18:05 → §0.38）** 309：APC 预读放行 + 运行期熔断 + PendingIrp。
-> **（2026-12-05 17:50 → §0.37）** 320：IRQL 边界 + 307 风险 6 条。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -2321,6 +2322,67 @@ FAULTING_MODULE: nt / MODULE_NAME: nt_wrong_symbols（无 ntoskrnl 符号，栈�
 | **3** | **`=2`(310)** | **`0x133`** | **`P1=1` 7.68s** | **未定位** | **待符号** |
 
 **第 2 次的归因被第 3 次证伪** ⇒ 单点归因 + 立即修，容易修错对象。**下次先拿栈再改代码。**
+
+---
+
+## §0.42 **0x133 已定性**：`=2` 把缺页上下文的同步读异步化（2026-12-05 22:05）
+
+完整分析 = `deliverables/325-0x133-root-cause-proven-2026-12-05.md`
+
+### 证据
+
+`C:\Windows\MEMORY.DMP`（kernel dump，2,664,986,658 B，21:26:21）
++ `ntkrnlmp.pdb`（`D9499DA34CF930A1AE6C5B9B7D5BB9FB1`，11,554,816 B，联网取得）
+⇒ **完整符号栈已展开**（见 325 §1）。
+
+### 根因（有栈帧支撑的因果链）
+
+```
+NtQueryAttributesFile → IopParseDevice → FLTMGR → Ntfs 深层 8 层
+ → CcMapData → CcMapAndRead          ← Cc 的**同步**读
+  → MmAccessFault                    ← 缺页（APC 级上下文）
+   → 我们（=2）放行 APC 级 IRP_MJ_READ（rbio.c:458）→ 接住
+    → 投递 PASSIVE worker（rbio.c:526 守卫禁内联）→ 返回 STATUS_PENDING
+     → Cc 的同步读期望"返回即完成"，却拿到 STATUS_PENDING
+      → 缺页路径无法在被打断的上下文里等异步完成
+       → 该 CPU 累计 DISPATCH ≥ 7.68 秒 → KeAccumulateTicks 判超时 → 0x133
+        （同时另一 CPU worker 才完成：IopCompleteRequest + KeSetEvent 就在栈上）
+```
+
+**`=0` 不崩**：APC 读直接 `RbDispatchPassthrough`，`Cc` 拿到同步完成的 IRP，没有错位。
+
+### 为什么 310 的无锁没解决
+
+310 改的是**投递机制**（自旋锁→`InterlockedPushEntrySList`）；
+根因是**契约错位**（`Cc` 要同步，我们给 `STATUS_PENDING`）。
+**无论有无锁，返回 `STATUS_PENDING` 就已经破了契约。** 322 看错了层。
+
+### `volmgr.sys` 的 blame 不可采信
+
+`!analyze` 报 `IMAGE_volmgr.sys`，但：① 栈上**没有一帧 `volmgr`**；
+② `volmgr.pdb` 加载失败（`mismatched timestamp`）；③ 它只是 `IopParseDevice` 的关联方。
+
+### 修法（325 §5）
+
+- **方案 B（推荐）**：`rbio.c:458` 把 APC 级读的放行**撤回**，改回"仅 PASSIVE 进缓存"。
+  一行条件回退 ⇒ 立刻消除 0x133，且 `=2` 对**用户态 PASSIVE 读**的覆盖保留。
+- 方案 A：APC 级读**就地同步处理**（需重新验证 APC 级安全）。
+- **待验证的更精确方案**：识别 `IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO` 组合，强制透传。
+- **禁止**：再改锁 / 开 `=1` / 相信 `volmgr` blame。
+
+### 方法论教训（325 §7）
+
+- minidump 只有崩溃 CPU；**kernel dump 才有全部**（`!allstacks` 在该 kd 版本不可用，用 `~*` 需注意语法）
+- 本机 pdb 若 `mismatched timestamp` ⇒ 必须联网下匹配版本
+- 真实 GUID 用 `lmvm nt` 取（不是 kd 拼的 `CB94C270…`）
+- **没有符号栈时只记录观察，不下根因结论** —— 322→310 白改一轮的教训
+
+### 下一步
+
+1. 改 `rbio.c:458`（方案 B）
+2. 编译 + 签名 + 部署 + 重启
+3. **保持 `CachePagingIo=2`**，验 `ReadReq` 是否增长
+4. 若涨且不崩 ⇒ **读缓存第一次真正可用**
 
 ---
 

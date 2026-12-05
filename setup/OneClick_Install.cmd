@@ -13,6 +13,14 @@ if %errorlevel% neq 0 (
     exit /b %errorlevel%
 )
 
+rem [FIX 2026-12-05] Reset PSModulePath before invoking powershell.exe (5.1).
+rem If this .cmd is launched from a pwsh 7 session (e.g. user runs it from a
+rem PS7 prompt), the inherited PSModulePath contains "...\PowerShell\7\Modules"
+rem and 5.1 then loads the PS7 module binaries instead of its own: Get-FileHash,
+rem Import-Certificate and friends vanish with CommandNotFoundException.
+rem Pin it to the two 5.1 default locations.
+if defined PSModulePath set "PSModulePath=C:\Program Files\WindowsPowerShell\Modules;C:\Windows\system32\WindowsPowerShell\v1.0\Modules"
+
 set "PS_SCRIPT=%~dp0Install-RAMBlockCache.ps1"
 if not exist "%PS_SCRIPT%" set "PS_SCRIPT=%~dp0setup\Install-RAMBlockCache.ps1"
 if not exist "%PS_SCRIPT%" (

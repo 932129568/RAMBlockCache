@@ -120,7 +120,21 @@ function Verify-PackageManifest {
             if (-not (Test-Path -LiteralPath $fullPath)) {
                 throw "Missing package file listed in SHA256SUMS.txt: $relPath"
             }
-            $actual = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            # [FIX 2026-12-05] Get-FileHash lives in Microsoft.PowerShell.Utility. When
+            # this script is started by powershell.exe (5.1) launched FROM a pwsh 7
+            # session, the inherited PSModulePath makes 5.1 load the PS7 Utility module
+            # (binary/syntax incompatible) and Get-FileHash disappears entirely:
+            #   "无法将 Get-FileHash 项识别为 cmdlet ... CommandNotFoundException"
+            # Use the .NET API so the integrity check works on any host, whether or
+            # not a usable module path was inherited.
+            $actual = $null
+            $sha256 = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $fs = [System.IO.File]::OpenRead($fullPath)
+                try {
+                    $actual = ([BitConverter]::ToString($sha256.ComputeHash($fs)) -replace '-', '').ToLowerInvariant()
+                } finally { $fs.Dispose() }
+            } finally { $sha256.Dispose() }
             if ($actual -ne $expected) {
                 throw "SHA-256 mismatch for $relPath (expected $expected, got $actual)"
             }

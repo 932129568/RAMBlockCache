@@ -73,7 +73,7 @@ if (pn.Group == 0 && pn.Number < 64) return pn.Number;
 if (c < 64) {
 if (c < 64) {
 for (i = 0; i < 64; i++) {
-if (mr->len >= (64UL << 10) && ms >= rs && me <= re) {
+if (ms >= rs && me <= re && mr->len <= (32UL << 20) && me <= (ULONGLONG)ext->DiskSize) {
 for (i = 0; i + 1 < RB_EVENT_TEXT && stageText[i]; i++)
 if (rc < 0 || mcnt < 0 || mcnt > RB_MAX_RANGES) {
 if (cpu < 64) { g_Rb.IoWorkerByCpu[cpu] = (UCHAR)(i + 1); filled++; }
@@ -102,3 +102,5 @@ for (i = 0; i < 50 && g_Rb.PanicSettleEpoch < fresh; i++) {
 if (cur->Use && cur->Lba != (blk << 16)) {
 if (rec->Lba != (blk << 16))                    return FALSE;   /* 索引错/撕裂 -> MISS */
 while (InterlockedCompareExchange(&g_Rb.PersistInFlight, 0, 0) != 0 && spin++ < 1500)
+for (i = 0; i < 256; i++) {
+while (batchN < 8 && !IsListEmpty(&w->QueueHead)) {

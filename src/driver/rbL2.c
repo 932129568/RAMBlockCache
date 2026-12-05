@@ -135,8 +135,8 @@ static VOID  RbL2LazyOpenInt(BOOLEAN ControlPath);
 static ULONG RbL2CountAttached(VOID);
 static ULONG64 RbL2AttachedVolId(VOID);
 
-/* ---- CRC32（表惰性初始化，RbFeatInit 单线程期预热） ---- */
-static ULONG s_CrcTbl[256]; static volatile LONG s_CrcReady = 0;
+/* ---- Slicing-by-4 CRC32（4x 吞吐提升，与 IEEE 802.3 CRC32 逐位等价） ---- */
+static ULONG s_CrcTbl[4][256]; static volatile LONG s_CrcReady = 0;
 VOID RbCrcInit(VOID)
 {
     ULONG i, j, t;
@@ -144,16 +144,95 @@ VOID RbCrcInit(VOID)
     for (i = 0; i < 256; i++) {
         t = i;
         for (j = 0; j < 8; j++) t = (t & 1) ? (0xEDB88320u ^ (t >> 1)) : (t >> 1);
-        s_CrcTbl[i] = t;
+        s_CrcTbl[0][i] = t;
+    }
+    for (i = 0; i < 256; i++) {
+        s_CrcTbl[1][i] = (s_CrcTbl[0][i] >> 8) ^ s_CrcTbl[0][s_CrcTbl[0][i] & 0xFF];
+        s_CrcTbl[2][i] = (s_CrcTbl[1][i] >> 8) ^ s_CrcTbl[0][s_CrcTbl[1][i] & 0xFF];
+        s_CrcTbl[3][i] = (s_CrcTbl[2][i] >> 8) ^ s_CrcTbl[0][s_CrcTbl[2][i] & 0xFF];
     }
     InterlockedExchange(&s_CrcReady, 2);
 }
 static ULONG RbCrc32(const VOID *p, ULONG n)
 {
-    ULONG c = 0xFFFFFFFFu, i; const UCHAR *b = (const UCHAR *)p;
+    ULONG c = 0xFFFFFFFFu, i = 0; const UCHAR *b = (const UCHAR *)p;
     if (s_CrcReady != 2) return 0;                 /* 未初始化：探测端视为校验失败=MISS，安全 */
-    for (i = 0; i < n; i++) c = s_CrcTbl[(c ^ b[i]) & 0xFF] ^ (c >> 8);
+    while (i + 4 <= n) {
+        c ^= (ULONG)b[i] | ((ULONG)b[i + 1] << 8) | ((ULONG)b[i + 2] << 16) | ((ULONG)b[i + 3] << 24);
+        c = s_CrcTbl[3][c & 0xFF] ^
+            s_CrcTbl[2][(c >> 8) & 0xFF] ^
+            s_CrcTbl[1][(c >> 16) & 0xFF] ^
+            s_CrcTbl[0][(c >> 24) & 0xFF];
+        i += 4;
+    }
+    while (i < n) {
+        c = s_CrcTbl[0][(c ^ b[i]) & 0xFF] ^ (c >> 8);
+        i++;
+    }
     return c ^ 0xFFFFFFFFu;
+}
+
+/* ---- 16 槽无锁 L2 记录缓冲池（消除每 IO 64KB+ 非分页池分配释放开销） ---- */
+#define RB2_L2_POOL_SLOTS 16
+static PRB2_L2HDR s_L2RecPool[RB2_L2_POOL_SLOTS];
+static volatile LONG s_L2RecMask = 0;
+
+static PRB2_L2HDR RbL2RecGet(VOID)
+{
+    LONG m, n;
+    ULONG idx;
+    for (idx = 0; idx < RB2_L2_POOL_SLOTS; idx++) {
+        LONG bit = (1L << idx);
+        m = InterlockedOr(&s_L2RecMask, 0);
+        if (m & bit) continue;
+        n = m | bit;
+        if (InterlockedCompareExchange(&s_L2RecMask, n, m) == m) {
+            if (!s_L2RecPool[idx]) {
+                s_L2RecPool[idx] = (PRB2_L2HDR)Rb2Alloc(RB2_L2REC);
+                if (!s_L2RecPool[idx]) {
+                    InterlockedAnd(&s_L2RecMask, ~bit);
+                    return NULL;
+                }
+            }
+            return s_L2RecPool[idx];
+        }
+    }
+    return (PRB2_L2HDR)Rb2Alloc(RB2_L2REC);
+}
+
+static VOID RbL2RecPut(PRB2_L2HDR rec)
+{
+    ULONG idx;
+    if (!rec) return;
+    for (idx = 0; idx < RB2_L2_POOL_SLOTS; idx++) {
+        if (s_L2RecPool[idx] == rec) {
+            InterlockedAnd(&s_L2RecMask, ~(1L << idx));
+            return;
+        }
+    }
+    /* [FIX 11.0.301-P0] 原此处写 `RbL2RecPut(rec)` —— 自递归，无终止条件。
+     * 触发条件是活路径不是理论：RbL2RecGet 在 16 槽全被占时走 fallback
+     * `Rb2Alloc` 直接返回池外指针（:200），该指针在本循环中永远找不到匹配槽，
+     * 于是无限递归。内核栈无界增长 → 0x7F(STACK_OVERFLOW) / 0x1A。
+     * 11.0.301 同时放宽了 RbReadMissRange 直读快路径准入（去掉 64KB 下限），
+     * 4K 随机读现在每次都会进 RbL2ProbeFill 取槽，QD>16 即必然耗尽槽位 ——
+     * 两条改动叠加把这条递归从「罕见」变成「高压力下必现」。池外指针必须真释放。 */
+    Rb2Free(rec);
+}
+
+static VOID RbL2RecPoolDrain(VOID)
+{
+    ULONG idx;
+    /* [FIX 11.0.301-P1] 原实现先 Rb2Free 再置 NULL：两步之间池槽仍指向已释放
+     * 内存，并发 RbL2RecGet 会把它当有效记录返回（UAF）。改为原子摘指针后再
+     * 释放（与 :991 s_Idx 同款纪律）。调用点已先排空 s_Ops（:958/:977），
+     * 这里的原子性是对未来调用方的兜底。 */
+    for (idx = 0; idx < RB2_L2_POOL_SLOTS; idx++) {
+        PRB2_L2HDR old = (PRB2_L2HDR)InterlockedExchangePointer(
+            (PVOID volatile *)&s_L2RecPool[idx], NULL);
+        if (old) Rb2Free(old);
+    }
+    InterlockedExchange(&s_L2RecMask, 0);
 }
 
 /* [172/A.1] 块号 -> 槽号的乘数：RbL2Hash* 与 RbL2DropRange（局部槽数快照版）
@@ -922,6 +1001,11 @@ static BOOLEAN RbL2CloseIntEx(BOOLEAN Persist)
     old = InterlockedExchangePointer(&s_Idx, NULL);   /* [F1] 原子摘指针后再释放，收窄 free->NULL 间解引用窗口 */
     if (old) Rb2Free(old);
     s_Slots = 0;
+    /* [FIX 11.0.301-P1] 记录缓冲池原只定义、无任何调用点 —— 16 × (24+64KB)
+     * ≈ 1 MB 非分页池随驱动卸载/REFRESH 关闭永久泄漏，每次重装再漏一份。
+     * 放在 s_Ops 已排空（:958/:977）、s_Idx 已摘之后：此刻无 ProbeFill/Store
+     * 在飞，槽位不可能被占用。 */
+    RbL2RecPoolDrain();
     InterlockedExchange64(&s_VolId, 0);            /* [FIX R6-01] 容器身份随关闭作废 */
     s_State = 0;                                   /* [D7/F3] 关闭回零（拒绝码由调用方随后覆盖） */
     InterlockedExchange(&s_Closing, 0);
@@ -1057,7 +1141,7 @@ static NTSTATUS RbL2FillSpan(ULONG64 lba, ULONG len, PVOID dst, ULONG slots)
     }
 
     /* 阶段 2：逐片填充（单缓冲复用，≤17 片） */
-    rec = (PRB2_L2HDR)Rb2Alloc(RB2_L2REC);
+    rec = RbL2RecGet();
     if (!rec) { Rb2Count(9, 1); return STATUS_NOT_FOUND; }
     for (cur = lba; cur < end; ) {
         ULONG64 blk;
@@ -1077,11 +1161,11 @@ static NTSTATUS RbL2FillSpan(ULONG64 lba, ULONG len, PVOID dst, ULONG slots)
     /* 首尾夹逼：区间内有 drop（哪怕只是脏标记）一律放弃，宁可多下一次盘 */
     if (RbL2Gen() != gen) goto fail;
     Rb2Count(7, (LONG64)pieces);
-    Rb2Free(rec);
+    RbL2RecPut(rec);
     return STATUS_SUCCESS;
 fail:
     Rb2Count(9, 1);
-    Rb2Free(rec);
+    RbL2RecPut(rec);
     return STATUS_NOT_FOUND;
 }
 
@@ -1153,7 +1237,7 @@ NTSTATUS RbL2ProbeFill(PVOID Extp, ULONG64 lba, ULONG len, PVOID dst)
 
     if (!RbL2IdxProbe(blk, slots)) { Rb2Count(9, 1); goto cleanup; }
 
-    rec = (PRB2_L2HDR)Rb2Alloc(RB2_L2REC);
+    rec = RbL2RecGet();
     if (!rec) goto cleanup;
     st = RbL2Io(s_File, FALSE, 4096 + (ULONG64)slot * RB2_L2REC, rec, RB2_L2REC);
     if (NT_SUCCESS(st) &&
@@ -1169,7 +1253,7 @@ NTSTATUS RbL2ProbeFill(PVOID Extp, ULONG64 lba, ULONG len, PVOID dst)
         st = STATUS_NOT_FOUND;
     }
 cleanup:
-    if (rec) Rb2Free(rec);
+    if (rec) RbL2RecPut(rec);
     InterlockedDecrement(&s_Ops);
     return st;
 }
@@ -1244,9 +1328,9 @@ VOID RbL2Store(PVOID Extp, ULONG64 lba, ULONG len, PVOID src, ULONG64 Gen)
                 RbLog(1, __LINE__, 0, L"l2: hash slot collision (overwrite) [diag C]");
         }
     }
-    rec = (PRB2_L2HDR)Rb2Alloc(RB2_L2REC);
+    rec = RbL2RecGet();
     if (!rec) goto cleanup;
-    rec->Lba = blk << 16; rec->Stamp = ++s_Stamp;
+    rec->Lba = blk << 16; rec->Stamp = (ULONG)InterlockedIncrement((volatile LONG *)&s_Stamp);
     rec->VolId = InterlockedOr64(&s_VolId, 0);    /* [FIX R6-01] 记录卷身份 */
     RtlCopyMemory((PCHAR)(rec + 1), src, RB2_L2BLK);
     rec->Crc = RbCrc32((PCHAR)(rec + 1), RB2_L2BLK);
@@ -1276,6 +1360,6 @@ VOID RbL2Store(PVOID Extp, ULONG64 lba, ULONG len, PVOID src, ULONG64 Gen)
         }
     }
 cleanup:
-    if (rec) Rb2Free(rec);
+    if (rec) RbL2RecPut(rec);
     InterlockedDecrement(&s_Ops);
 }

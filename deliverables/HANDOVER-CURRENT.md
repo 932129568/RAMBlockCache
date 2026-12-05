@@ -6,11 +6,17 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 312**
+> **下一个可用编号 = 313**
 
 ---
 
 ## §0 一句话状态
+
+> **最新状态 = 2026-12-05 11:50 → 见 §0.25**：11.0.301 覆盖已落地，包内 **1 处蓝屏级缺陷
+> （`RbL2RecPut` 自递归）+ 1 处 ~1 MB 泄漏**已修；`BUILD OK` + `ALL GATES PASS`；
+> **驱动未签名 / 未部署 / 未上机**。必须做的第一件事是判定 §0.25 的 **J-1**（预取语义）。
+
+**（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
 
 **2026-12-04 01:46（最新）= V11 覆盖已到 v5，链路全部打通并已部署。**
 `build\build.ps1 -Target all` → **BUILD OK / exit 0 / 347.7s**，9 个目标全过；
@@ -1280,6 +1286,52 @@ WriteReq=236 WriteBytes=1,455,104 DirtyBytes=0 WriteBackMode=0
 - **L-1** 4K 快路径未验证（回归无该断言；当前 `ReadReq=1` 无足够 IO 触发）
 - **L-2** `/api/health` 版本号仍显 `11.0.0`（Cargo.toml 已改 11.0.300）。疑似 `main.rs` 硬编码。**未查证**
 - **L-3** §2.3 那处「快捷添加」的语义归属是推理判断（`entries`/3 参数 `call` 是硬证据，但“该放哪个组件”属产品意图）
+
+---
+
+## §0.25 v11.0.301 L2_IO 覆盖 + 2 处包内缺陷修复（含 1 处蓝屏级）（2026-12-05 11:50）
+
+**§1 / §2 / §4 中 311 期的待办与下一步已被本节取代，接手请以本节为准。**
+
+用户令「覆盖」→「直接覆盖」（跳过逐项确认）。完整报告 =
+`deliverables/312-v11-0-301-l2-io-overwrite-review-and-rbl2-p0-fix-2026-12-05.md`
+
+### 覆盖结果：6 个实质变更（475 一致 / 0 新增 / 0 缺失）
+
+| 文件 | 内容 |
+|---|---|
+| `src/driver/rbL2.c` +95 −13 | CRC32 → slicing-by-4；**新增 16 槽记录池**；`s_Stamp` 改原子自增 |
+| `src/driver/rbio_worker.c` +27 −13 | 直读快路径**去掉 64KB 下限**（改 ≤32MB + `me<=DiskSize`）；出队改批量摘 ≤8 |
+| `src/driver/rbio.c` +14 −5 | 命中路径 `RbFeatOnRead` 改为条件调用 |
+| `src/scripts/buffer_write_baseline.txt` +4 −1 | Gate14 基线同步 |
+| `src/core/cache.c` −2 | 删嵌套重复 `#ifdef` |
+| `src/ui/web/.../icons.tsx` 0 | 仅 CRLF→LF；311 的 `aria-hidden` 修复未回退 |
+
+### 修复的 2 处缺陷（均在 `rbL2.c`）
+
+- **P0 蓝屏级**：`RbL2RecPut()` 尾部原本是 `RbL2RecPut(rec)` **自递归**。`RbL2RecGet` 在 16 槽全占时走 fallback 返回**池外指针**，该指针永远匹配不到槽 ⇒ 无限递归 ⇒ `0x7F`/`0x1A`。
+  本包另放开 64KB 下限后 **4K 读每次进 L2 取槽**，QD>16 必耗尽 ⇒ 从罕见变必现。已改 `Rb2Free(rec)`。
+- **P1 泄漏**：`RbL2RecPoolDrain()` 原**无任何调用点**，16×(24+64KB)≈**1 MB** 非分页池每次关闭/卸载漏一份；
+  且原实现先 `Rb2Free` 后置 NULL（UAF 窗口）。已改原子摘指针 + 接入 `RbL2CloseIntEx`（在 `s_Ops` 排空、`s_Idx` 摘除之后）。
+
+### 验证（未上机）
+
+| 项 | 结果 |
+|---|---|
+| CRC slicing-by-4 vs `zlib.crc32` | **57 例 0 失配**（含 0–17 全边界、残字节 0~3、64KB、100003 B 随机） |
+| `check_buffer_write_contract` | **PASS**（修复前后各一次） |
+| `build.ps1 -Target driver` | **BUILD OK** / `8c0e1fbc…` / **204,800 B** / 未签名 / 栈帧预算过 |
+| `build.ps1 -Target gates` | **ALL GATES PASS** |
+| `rbL2.c` 编码 | 无 BOM / CRLF=0 / 1,365 行全 LF / 82,745 B |
+
+`dist\RAMBlockCache.sys` **未动**，仍是运行中的已签名 `06e54eb1` / 207,072 B / Valid。
+
+### 下一步（按优先级）
+
+1. **判定 J-1**（唯一需产品决策项）：`rbio.c` 命中路径不再调 `RbFeatOnRead` ⇒ `RB2F_PREFETCH` 开启时全命中读不再喂预取器。
+   thermal 有 `|| RB2F_THERMAL` 兜住不受影响。要保留原语义就把它改回无条件调用。
+2. 要取运行时证据：签名（三锚点同步）→ `RB-v11-sign-deploy.cmd` 自提权（**一次 UAC**）→ **一次重启** → 验 5 项。
+3. **J-2 不得当结论**：4K 读走 L2 时每次读 64 KB 记录（读放大 16×），净收益必须实测。
 
 ---
 

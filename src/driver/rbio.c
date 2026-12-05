@@ -525,15 +525,23 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
         PVOID tgt;
         LARGE_INTEGER lat0;
         BOOLEAN latS, allHit;
-        RbFeatOnRead(ext, (ULONG64)sp->Parameters.Read.ByteOffset.QuadPart, len);
-        if (!admitted) goto workerpath;
+        if (!admitted) {
+            RbFeatOnRead(ext, (ULONG64)sp->Parameters.Read.ByteOffset.QuadPart, len);
+            goto workerpath;
+        }
         tgt = RbMapIrpBuffer(irp);
-        if (!tgt) goto workerpath;
+        if (!tgt) {
+            RbFeatOnRead(ext, (ULONG64)sp->Parameters.Read.ByteOffset.QuadPart, len);
+            goto workerpath;
+        }
         latS = RbLatSampleStart(&lat0);
         allHit = rb_read_try_cache(ext->Stream,
                                    (rb_u64)sp->Parameters.Read.ByteOffset.QuadPart,
                                    tgt, len) != 0;
         RbLatNote(latS, lat0, allHit ? 0 : 1);
+        if (!allHit || (g_Rb2Flags & RB2F_THERMAL)) {
+            RbFeatOnRead(ext, (ULONG64)sp->Parameters.Read.ByteOffset.QuadPart, len);
+        }
         if (allHit) {
             irp->IoStatus.Status = STATUS_SUCCESS;
             irp->IoStatus.Information = len;

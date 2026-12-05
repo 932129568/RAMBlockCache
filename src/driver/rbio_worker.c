@@ -250,7 +250,7 @@ static VOID RbReadMissRange(PRB_DEV_EXT ext, PRB_IOWORKER w,
     }
 
     /* ---- ① [W1.5] 直读入 tgt 快路径（>1MB 全覆盖；无 staging 无 memcpy）---- */
-    if (mr->len >= (64UL << 10) && ms >= rs && me <= re) {
+    if (ms >= rs && me <= re && mr->len <= (32UL << 20) && me <= (ULONGLONG)ext->DiskSize) {
         PUCHAR dst = (PUCHAR)tgt + (ms - rs);   /* 交集已在 tgt 原位（全覆盖） */
         moff.QuadPart = (LONGLONG)ms;
         if (NT_SUCCESS(RbFeatOnMiss(ext, (ULONG64)ms, (ULONG)mr->len, dst))) {
@@ -1010,22 +1010,31 @@ static VOID RbIoWorkerLoop(PVOID p)
     for (;;) {
         KeWaitForSingleObject(&w->Wake, Executive, KernelMode, FALSE, NULL);
         for (;;) {
-            KIRQL irql; PLIST_ENTRY le; PRB_IOCTX ctx;
-            /* 持 worker 锁摘节点：RbSubmitIo(DISPATCH) 与本循环并发
-             * InsertTail/RemoveHead，无锁会损坏 FIFO 链表（节点丢失=IRP 永不完成） */
+            KIRQL irql; LIST_ENTRY batch; ULONG batchN = 0; PRB_IOCTX ctx;
+            InitializeListHead(&batch);
+            /* [KERNEL-REFACTOR] 单次持锁批量摘取最多 8 个 IRP，将高 QD 下的自旋锁开销降至 1/8 */
             KeAcquireSpinLock(&w->Lock, &irql);
-            le = IsListEmpty(&w->QueueHead) ? NULL : RemoveHeadList(&w->QueueHead);
-            if (le && w->Pending > 0) w->Pending--;
+            while (batchN < 8 && !IsListEmpty(&w->QueueHead)) {
+                PLIST_ENTRY le = RemoveHeadList(&w->QueueHead);
+                InsertTailList(&batch, le);
+                batchN++;
+            }
+            if (batchN > 0) {
+                w->Pending = (w->Pending >= batchN) ? (w->Pending - batchN) : 0;
+            }
             KeReleaseSpinLock(&w->Lock, irql);
-            if (!le) {
+            if (batchN == 0) {
                 /* [OPT-STEAL] 自己空了：窃取一个别人的（满载均衡） */
                 ctx = RbStealOne(w);
                 if (!ctx) break;
                 RbDispatchCtx(ctx, w);
                 continue;
             }
-            ctx = CONTAINING_RECORD(le, RB_IOCTX, le);
-            RbDispatchCtx(ctx, w);
+            while (!IsListEmpty(&batch)) {
+                PLIST_ENTRY le = RemoveHeadList(&batch);
+                ctx = CONTAINING_RECORD(le, RB_IOCTX, le);
+                RbDispatchCtx(ctx, w);
+            }
         }
         /* [FIX D6-10] 退出判定持锁：仅当"队列空且 Alive==0"才退出。原无锁判定与
          * RbSubmitIo 的插入竞态——插入晚于末次 drain 即孤儿（IRP 永不完成）。 */

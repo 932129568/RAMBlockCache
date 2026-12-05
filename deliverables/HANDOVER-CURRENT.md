@@ -6,22 +6,23 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 324**
+> **下一个可用编号 = 325**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 21:15 → 见 §0.40**：**310 用无锁 SLIST 根治 0x133** ——
-> `RB_IOWORKER` 的 `LIST_ENTRY + KSPIN_LOCK` 换成 `SLIST_HEADER LockFreeQueue`，
-> `RbSubmitIo` 改 `InterlockedPushEntrySList`（**零自旋锁、零 IRQL 抬升**）+ `KeSetEvent` 异步唤醒；
-> `RbStealOne`/`StopIoWorkers` 同步改无锁。另加 `ResumeLetters` 写前保护（P1-6 加固）。
-> 驱动 **206,848 B / `87d8ec83`**（未签名）。**下一步：部署 310 + 重启 + 按 320 §5 四条判据验。**
+> **最新状态 = 2026-12-05 21:30 → 见 §0.41**：**第三次 `0x133`，`P1=1`**（系统级 DISPATCH 累计
+> **7.68 秒**），驱动已是 **310 无锁版** ⇒ **322 的「自旋锁是根因」被证伪**。
+> 已排除三条：`RbSubmitIo` 自旋锁（已删）/ `RbMapIrpBuffer` 在 APC（不可达）/ 缓存层自旋锁（无）。
+> **新根因未定位** —— dump 缺 ntoskrnl 符号（`WRONG_SYMBOLS`），栈未展开。
+> ⇒ **`CachePagingIo` 保持 0；缺符号时不再开 `=2`。唯一下一步是拿符号出栈。**
+> 分析 = `deliverables/324-third-0x133-system-wide-2026-12-05.md`。
 >
+> **（2026-12-05 21:15 → §0.40）** 310：无锁 SLIST 根治 0x133（**该归因已被本次证伪**）。
 > **（2026-12-05 19:30 → §0.39）** 第二次蓝屏 0x133（APC 级 `RbSubmitIo` 自旋锁）。
 > **（2026-12-05 18:05 → §0.38）** 309：APC 预读放行 + 运行期熔断 + PendingIrp。
 > **（2026-12-05 17:50 → §0.37）** 320：IRQL 边界 + 307 风险 6 条。
-> **（2026-12-05 17:45 → §0.36）** 307：`CachePagingIo=2` 成默认 + 内核熔断。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -2254,6 +2255,66 @@ KeAcquireSpinLock」——代码里已无该调用（`grep` 仅命中注释）�
 
 **风险**：仍未经真机验证（上游自述无 WDK/MSVC）；但这次改动直接在 `RbSubmitIo`，
 若有效，0x133 应不再出现。**熔断仍在**（`uncleanRuntime` 已验证有效）。
+
+---
+
+## §0.41 第三次 0x133：`P1=1` 系统级 7.68 秒（322 归因被证伪，新根因未定位）（2026-12-05 21:30）
+
+完整分析 = `deliverables/324-third-0x133-system-wide-2026-12-05.md`
+
+### 事故
+
+21:26:45 `0x133`，驱动 **310（无锁 SLIST）**，`CachePagingIo=2`，dump 10,536,356 B。
+
+```
+P1 = 1              → 系统累计在 DISPATCH 及以上 7.68 秒（阈值 2 秒），不是单 DPC
+P2 = 0x1E00 (7680)  → 7.68 s
+P3 = nt!DPC_WATCHDOG_GLOBAL_TRIAGE_BLOCK
+FAULTING_MODULE: nt / MODULE_NAME: nt_wrong_symbols（无 ntoskrnl 符号，栈未展开）
+```
+
+### 322 的归因被证伪
+
+310 已把 `RbSubmitIo` 改成 `InterlockedPushEntrySList`（`rbio_worker.c:1277/1298`），
+`grep KeAcquireSpinLock` **只命中一行注释**。⇒「自旋锁是 0x133 根因」**不成立**。
+
+### 已排除三条（有代码证据）
+
+| # | 项 | 排除依据 |
+|---|---|---|
+| 1 | `RbSubmitIo` 自旋锁 | 310 无锁；代码无 `KeAcquireSpinLock` |
+| 2 | `RbMapIrpBuffer` 在 APC 级 | 4 个调用点中，`rbio.c:504` 需 `WriteBack=1`（当前 0 不可达）、`:543` 需 PASSIVE、另两处在 worker |
+| 3 | 缓存层自旋锁 | `grep KSPIN_LOCK` 在 `src/core` **零命中**；用 `ERESOURCE`（306 已补临界区），不抬 DISPATCH |
+
+### 未定位（R7：不编根因）
+
+7.68 秒 DISPATCH 累计的来源**没有证据**。候选 A（worker 占 CPU）/ B（FastMutex）/ C（KeSetEvent
+风暴）/ D（worker 队列爆炸）/ E（外部）**都不能确认**。
+
+### 下一步（按代价）
+
+1. **拿 ntoskrnl 符号出栈**（`.symfix; .reload; !analyze -v`，联网 ~40-60 MB PDB）
+   —— 唯一能定性的路，`STACK_COMMAND: .cxr; .ecxr ; kb` 就能看到真实栈。
+2. 给 `GET_STATS` 加 `IoWorkerPending` / `MaxDepth`（证伪候选 D）。
+3. 分发入口加 IRQL + 耗时采样（区分"分发慢"还是"worker 慢"）。
+4. `!dpcs` / `!cpuinfo` 看逐 CPU DPC 队列。
+
+### 硬约束
+
+- **`CachePagingIo` 保持 0**（当前已是，熔断复位）。
+- **缺符号时不再开 `=2`** —— 每次只换来同样的无符号 dump。
+- 熔断仍在工作（`uncleanRuntime` 已两次复位成功）。
+- `ResumeLetters` 第三次被清空，310 的 P1-6 加固**未阻止**。
+
+### 三次蓝屏演进（教训）
+
+| 次序 | 配置 | 错误码 | 参数 | 归因 | 结果 |
+|---|---|---|---|---|---|
+| 1 | `=1` | `0xA` | IRQL2 读 paged | `ERESOURCE`+PAGED | 306/304 修 |
+| 2 | `=2`(309) | `0x133` | `P1=0` 单 DPC | `RbSubmitIo` 自旋锁 | 310 改无锁 |
+| **3** | **`=2`(310)** | **`0x133`** | **`P1=1` 7.68s** | **未定位** | **待符号** |
+
+**第 2 次的归因被第 3 次证伪** ⇒ 单点归因 + 立即修，容易修错对象。**下次先拿栈再改代码。**
 
 ---
 

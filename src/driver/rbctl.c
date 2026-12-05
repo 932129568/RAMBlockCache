@@ -178,6 +178,7 @@ VOID RbClampConfig(RB_CONFIG *c)
     if (c->ParallelFlush > RB_FLUSH_WORKERS) c->ParallelFlush = RB_FLUSH_WORKERS;
     /* [F1 2026-11-06] TinyLFU 0/1 二值；非法值归 0（默认 OFF） */
     if (c->TinyLFU > 1) c->TinyLFU = 0;
+    if (c->CachePagingIo == 1) c->CachePagingIo = 0;   /* [335] 永久禁用 =1 */
     if (c->CachePagingIo > 2) c->CachePagingIo = 2;
     /* [FIX F6→DECOUPLE 2026-11-02] BlockSize 解钳位：白名单 {4K,8K,16K,32K,64K,128K}
      * 与 core rb_engine_create 的 legal[] 完全同款（几何全派生：chunk=block*16、

@@ -414,7 +414,7 @@ typedef struct _RB_GLOB {
     /* ---- [332 2026-12-06] 同步读分发与完成例程回填（默认 SyncReadFill=0 保持 313 基线） ---- */
     NPAGED_LOOKASIDE_LIST ReadFillLa;
     volatile LONG    ReadFillInFlightBytes;
-    volatile ULONG   SyncReadFill;      /* 0=关闭(313基线); 1=非分页读同步命中+回填; 2=含分页读 */
+    volatile ULONG   SyncReadFill;      /* 0=关闭(313基线); 1=非分页读(NO_BUFFERING)同步命中+回填; >=2永久禁用 */
 } RB_GLOB;
 
 extern RB_GLOB g_Rb;

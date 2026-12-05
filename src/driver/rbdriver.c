@@ -440,7 +440,9 @@ VOID RbBootFailLoad(VOID)
     {
         BOOLEAN uncleanRuntime = (BOOLEAN)((healthy == 1 || ticket == 1) && clean == 0 &&
                                            RbRegGetDW(L"LastCleanWithheld", 0) == 0);
-        if ((fails >= 1 || uncleanRuntime) && !grace) {
+        /* [335 / 334 U-1 修复] CachePagingIo / SyncReadFill 熔断不接受 !grace 豁免：
+         * grace 仅豁免新部署首次引导的 SelfDisable，不得放行高危实验开关连崩多轮。 */
+        if (fails >= 1 || uncleanRuntime) {
             if (RbRegGetDW(L"CachePagingIo", 0) != 0 || g_Rb.Config.CachePagingIo != 0) {
                 RbRegSetDW(L"CachePagingIo", 0);
                 g_Rb.Config.CachePagingIo = 0;
@@ -1357,8 +1359,16 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
      * 安装）置 1。开启后 ATTACH 对无 ext 的既有卷走"运行时开卷→Safe 挂栈→建流"
      * 路径（零重启 dev loop）；生产安装不写该项 → 路径不可达，行为零变化。 */
     g_Rb.TestMode = RbRegGetDW(L"TestMode", 0);
+    if (g_Rb.Config.CachePagingIo == 1) {
+        g_Rb.Config.CachePagingIo = 0;
+        RbLog(2, __LINE__, 0, L"CachePagingIo=1 permanently disabled: forced 0");
+    }
     g_Rb.SyncReadFill = RbRegGetDW(L"SyncReadFill", 0);
-    if (g_Rb.SyncReadFill > 2) g_Rb.SyncReadFill = 2;
+    if (g_Rb.SyncReadFill > 1) {
+        RbLog(2, __LINE__, (LONG)g_Rb.SyncReadFill,
+              L"SyncReadFill>=2 permanently disabled (Cc paging contract): forced 0");
+        g_Rb.SyncReadFill = 0;
+    }
 
     /* ===== [V10.6/B-6] 驱动签名态（注册表缓存；CLI signature / 安装器写入）=====
      * TestSigned 缺省 1（测试签名/未知）= 保守：前端取不到签名态时按测试签名处理，

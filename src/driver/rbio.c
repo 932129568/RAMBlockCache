@@ -461,11 +461,12 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      *    IopCompleteRequest -> KeSetEvent+0xad (DISPATCH_LEVEL) -> 0xA。
      * 由此 CachePagingIo=2 语义收敛为：仅缓存非分页用户态普通 I/O（如 ReadFile），
      * 绝不对任何分页 IRP 返回 STATUS_PENDING。 */
-    if (g_Rb.SyncReadFill == 2 && sp->MajorFunction == IRP_MJ_READ) {
-        /* [332] SyncReadFill=2 同步读分发：读 IRP 绝不返回 STATUS_PENDING，
-         * 允许 IRP_PAGING_IO / IRP_SYNCHRONOUS_PAGING_IO 进入下方同步命中与完成例程回填。 */
-    } else if ((sp->MajorFunction == IRP_MJ_READ && (irp->Flags & IRP_SYNCHRONOUS_PAGING_IO)) ||
-               ((irp->Flags & IRP_PAGING_IO) && g_Rb.Config.CachePagingIo != 1)) {
+    /* [335 / 334 §5 硬边界根治] 分页 IRP（IRP_PAGING_IO / 同步分页读 0x40）
+     * 为 Cc/Mm 私有生命周期契约（实测 7 次碰撞，含 SyncReadFill=2 同步下发仍于
+     * CcMapAndRead -> KiDeliverApc -> KeSetEvent+0x1af 触发 0xA）。
+     * 无论 SyncReadFill 或 CachePagingIo 取何值，所有分页 IRP 一律无条件同步透传。 */
+    if ((sp->MajorFunction == IRP_MJ_READ && (irp->Flags & IRP_SYNCHRONOUS_PAGING_IO)) ||
+        (irp->Flags & IRP_PAGING_IO)) {
         RbNoteBypass(ext, RB_BYPASS_PAGING);
         return RbDispatchPassthrough(ext, dev, irp);
     }
@@ -538,9 +539,7 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      * （4K 随机读的主要成本）。任一 miss → 回退 worker 路径。
      * 特征钩子/遥测与 worker 路径对齐（准入语义不绕过）。 */
     if (sp->MajorFunction == IRP_MJ_READ &&
-        ((g_Rb.SyncReadFill >= 1 || !(irp->Flags & IRP_PAGING_IO))
-             ? (KeGetCurrentIrql() <= APC_LEVEL)
-             : (KeGetCurrentIrql() == PASSIVE_LEVEL)) &&
+        KeGetCurrentIrql() <= APC_LEVEL &&
         len <= (1u << 20)) {
         PVOID tgt;
         LARGE_INTEGER lat0;

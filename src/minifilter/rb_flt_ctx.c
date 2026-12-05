@@ -1,7 +1,50 @@
 /*
- * RAMBlockCache V12 FltMgr Minifilter — 一致性状态机（mmap / Oplock / VDL / 元数据变更窗）
+ * RAMBlockCache V12.1 FltMgr Minifilter — 一致性状态机 + 原生路径/扩展名过滤
  */
 #include "rb_flt_common.h"
+
+static BOOLEAN RbFltHasSubstrCI(const UNICODE_STRING *hay, PCWSTR needle)
+{
+    UNICODE_STRING nd;
+    ULONG i, nChars;
+    if (!hay || !hay->Buffer || !needle) return FALSE;
+    RtlInitUnicodeString(&nd, needle);
+    if (nd.Length == 0 || hay->Length < nd.Length) return FALSE;
+    nChars = (hay->Length - nd.Length) / sizeof(WCHAR);
+    for (i = 0; i <= nChars; i++) {
+        UNICODE_STRING slice;
+        slice.Buffer        = hay->Buffer + i;
+        slice.Length        = nd.Length;
+        slice.MaximumLength = nd.Length;
+        if (RtlEqualUnicodeString(&slice, &nd, TRUE)) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN RbFltCheckDataNameBypass(PFLT_CALLBACK_DATA Data)
+{
+    PFLT_FILE_NAME_INFORMATION ni = NULL;
+    BOOLEAN bypass = FALSE;
+    if (!NT_SUCCESS(FltGetFileNameInformation(
+            Data,
+            FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
+            &ni)) || !ni) {
+        return FALSE;
+    }
+    if (RbFltHasSubstrCI(&ni->Name, L"\\System Volume Information\\") ||
+        RbFltHasSubstrCI(&ni->Name, L"\\$Recycle.Bin\\") ||
+        RbFltHasSubstrCI(&ni->Name, L"\\$Extend\\") ||
+        RbFltHasSubstrCI(&ni->Name, L".tmp") ||
+        RbFltHasSubstrCI(&ni->Name, L"pagefile.sys") ||
+        RbFltHasSubstrCI(&ni->Name, L"hiberfil.sys") ||
+        (g_RbFlt.ExcludePrefix[0] != L'\0' && RbFltHasSubstrCI(&ni->Name, g_RbFlt.ExcludePrefix))) {
+        bypass = TRUE;
+    }
+    FltReleaseFileNameInformation(ni);
+    return bypass;
+}
 
 VOID NTAPI RbFltInstanceCtxCleanup(PFLT_CONTEXT Context, FLT_CONTEXT_TYPE ContextType)
 {
@@ -161,7 +204,8 @@ FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostCreate(
 
     createOpts = Data->Iopb->Parameters.Create.Options & 0x00FFFFFFu;
     if (FlagOn(createOpts, FILE_DELETE_ON_CLOSE | FILE_OPEN_FOR_BACKUP_INTENT) ||
-        IoIsFileOriginRemote(FltObjects->FileObject)) {
+        IoIsFileOriginRemote(FltObjects->FileObject) ||
+        RbFltCheckDataNameBypass(Data)) {
         RbFltTransitionBypass(sctx, RB_FLT_STREAM_BYPASS_CONCURRENT);
         FltReleaseContext(sctx);
         return FLT_POSTOP_FINISHED_PROCESSING;
@@ -256,7 +300,7 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreSetInfo(
         if (g_RbFlt.L2Enabled) {
             RbFltL2DropFile(sctx->VolumeId, sctx->FileId);
         }
-        *CompletionContext = sctx;   /* 移交引用至 PostSetInfo */
+        *CompletionContext = sctx;
         return FLT_PREOP_SUCCESS_WITH_CALLBACK;
     }
     return FLT_PREOP_SUCCESS_NO_CALLBACK;

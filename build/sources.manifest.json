@@ -506,6 +506,93 @@
         "src/webview_host.cpp",
         "src/driver_bridge_client.cpp"
       ]
+    },
+    "minifilter": {
+      "kind": "wdm-driver",
+      "description": "RAMBlockCacheFlt.sys - V12 FltMgr Minifilter (FSFilter Activity Monitor)",
+      "workDir": "src/minifilter",
+      "outDir": "src/minifilter/x64/Release",
+      "output": "RAMBlockCacheFlt.sys",
+      "compile": {
+        "language": "c",
+        "standard": "/std:c11",
+        "objectiveC": false,
+        "flags": [
+          "/nologo",
+          "/c",
+          "/O2",
+          "/Oi",
+          "/Gy",
+          "/Zi",
+          "/Brepro",
+          "/MT",
+          "/utf-8",
+          "/W3",
+          "/kernel"
+        ],
+        "defines": [
+          "_AMD64_",
+          "_WIN64",
+          "RB_KERNEL_BUILD"
+        ],
+        "includes": [
+          "src/core",
+          "src/common"
+        ],
+        "disabledWarnings": [
+          "4996",
+          "4204",
+          "4214",
+          "4100",
+          "4127",
+          "4244",
+          "4267",
+          "4819",
+          "4189",
+          "4101"
+        ]
+      },
+      "sources": [
+        "rb_flt_main.c",
+        "rb_flt_io.c",
+        "rb_flt_ctx.c",
+        "rb_flt_port.c",
+        "rb_flt_l2.c",
+        "rb_flt_pref.c",
+        "../core/cache.c",
+        "../core/cache_stats.c",
+        "../core/cache_read.c",
+        "../core/cache_write.c",
+        "../core/cache_flush.c",
+        "../core/cache_evict.c",
+        "../core/read_plan.c"
+      ],
+      "link": {
+        "flags": [
+          "/nologo",
+          "/DRIVER",
+          "/NODEFAULTLIB",
+          "/MANIFEST:NO",
+          "/SUBSYSTEM:NATIVE",
+          "/ENTRY:GsDriverEntry",
+          "/MACHINE:X64",
+          "/DEBUG",
+          "/Brepro",
+          "/RELEASE",
+          "/OPT:REF",
+          "/OPT:ICF"
+        ],
+        "libs": [
+          "fltmgr.lib",
+          "ntoskrnl.lib",
+          "hal.lib",
+          "BufferOverflowK.lib",
+          "wdmsec.lib"
+        ],
+        "libDir": ".nuget/packages/microsoft.windows.wdk.x64/10.0.26100.6584/c/Lib/10.0.26100.0/km/x64"
+      },
+      "vcxproj": "src/minifilter/RAMBlockCacheFlt.vcxproj",
+      "unsignedByDefault": true
     }
   },
   "tests": {

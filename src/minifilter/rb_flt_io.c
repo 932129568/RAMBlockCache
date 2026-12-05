@@ -1,13 +1,5 @@
 /*
- * RAMBlockCache V12 FltMgr Minifilter — 数据路径（PreRead/PostRead/PreWrite/PreFlush）
- *
- * 关键契约：
- *   - FLTFL_CALLBACK_DATA_PAGING_IO 一律 FLT_PREOP_SUCCESS_NO_CALLBACK 透传；
- *   - FastIo 一律 FLT_PREOP_DISALLOW_FASTIO 转为 IRP 路径；
- *   - 读命中在 PreRead 就地完成（L1 自旋命中 或 PASSIVE 级 L2 命中）；
- *   - 读未命中在 PostRead 拷入非分页临时缓冲后由 FltQueueGenericWorkItem 异步回填（含 L2 晋升）；
- *   - Write-Back 对超出 KnownFileSize (VDL/EOF) 的扩展写透传交由 NTFS 安全推进 VDL；
- *   - 写回/直写通过 FltWriteFile 下发并同步丢弃 L2 旧条目，彻底免疫重入与陈旧读。
+ * RAMBlockCache V12.2 FltMgr Minifilter — 极致数据路径（64KB FastIo 零 IRP + 64B per-CPU + 低内存避让）
  */
 #include "rb_flt_common.h"
 
@@ -33,6 +25,7 @@ static VOID NTAPI RbFltFillWorker(
     UNREFERENCED_PARAMETER(FltObject);
 
     if (InterlockedCompareExchange(&g_RbFlt.Unloading, 0, 0) == 0 &&
+        InterlockedCompareExchange(&g_RbFlt.LowMemActive, 0, 0) == 0 &&
         sctx &&
         InterlockedCompareExchange(&sctx->State, 0, 0) == RB_FLT_STREAM_ACTIVE_CACHED &&
         !sctx->PermanentBypass &&
@@ -40,9 +33,13 @@ static VOID NTAPI RbFltFillWorker(
         !rb_stream_view_mutating(sctx->Stream)) {
         rb_read_commit_gen(sctx->Stream, (rb_u64)fctx->Offset,
                            fctx->TmpBuf, (size_t)fctx->Len, fctx->Gen);
-        if (g_RbFlt.L2Enabled && fctx->Len == RB_FLT_L2_BLOCK_SIZE) {
-            RbFltL2Promote(sctx->VolumeId, sctx->FileId,
-                           (ULONG64)fctx->Offset, fctx->TmpBuf, fctx->Len);
+        if (g_RbFlt.L2Enabled && fctx->Len >= RB_FLT_L2_BLOCK_SIZE) {
+            ULONG off2;
+            for (off2 = 0; off2 + RB_FLT_L2_BLOCK_SIZE <= fctx->Len; off2 += RB_FLT_L2_BLOCK_SIZE) {
+                RbFltL2Promote(sctx->VolumeId, sctx->FileId,
+                               (ULONG64)fctx->Offset + off2,
+                               (const UCHAR *)fctx->TmpBuf + off2, RB_FLT_L2_BLOCK_SIZE);
+            }
         }
     }
 
@@ -121,13 +118,9 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
         !g_RbFlt.ReadEnabledDefault) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-    /* 硬边界：所有分页 I/O 绝不拦截，完全交还 Cc/Mm */
     if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO) ||
         FlagOn(Data->Flags, FLTFL_CALLBACK_DATA_PAGING_IO)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-    if (FLT_IS_FASTIO_OPERATION(Data)) {
-        return FLT_PREOP_DISALLOW_FASTIO;
     }
     if (KeGetCurrentIrql() > APC_LEVEL) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
@@ -136,12 +129,12 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
     len = Data->Iopb->Parameters.Read.Length;
     off = Data->Iopb->Parameters.Read.ByteOffset.QuadPart;
     if (len == 0 || len > RB_FLT_FILL_MAX_LEN || off < 0) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        return FLT_IS_FASTIO_OPERATION(Data) ? FLT_PREOP_DISALLOW_FASTIO : FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
     if (!NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
                                         (PFLT_CONTEXT *)&sctx)) || !sctx) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        return FLT_IS_FASTIO_OPERATION(Data) ? FLT_PREOP_DISALLOW_FASTIO : FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
     if (sctx->PermanentBypass ||
@@ -149,13 +142,49 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
         !sctx->Stream ||
         rb_stream_view_mutating(sctx->Stream)) {
         FltReleaseContext(sctx);
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        return FLT_IS_FASTIO_OPERATION(Data) ? FLT_PREOP_DISALLOW_FASTIO : FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    /* [V12.2 OPT] FastIo <= 64KB 零 IRP 极速命中：从 64KB Lookaside 池暂存并 __try 写回 */
+    if (FLT_IS_FASTIO_OPERATION(Data)) {
+        if (len <= RB_FLT_FASTIO_MAX_LEN &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL &&
+            Data->Iopb->Parameters.Read.ReadBuffer != NULL) {
+            PVOID stage = ExAllocateFromNPagedLookasideList(&g_RbFlt.FastIoBufLa);
+            if (stage) {
+                if (rb_read_try_cache(sctx->Stream, (rb_u64)off, stage, (size_t)len)) {
+                    BOOLEAN copied = FALSE;
+                    __try {
+                        if (Data->RequestorMode != KernelMode) {
+                            ProbeForWrite(Data->Iopb->Parameters.Read.ReadBuffer, len, 1);
+                        }
+                        RtlCopyMemory(Data->Iopb->Parameters.Read.ReadBuffer, stage, len);
+                        copied = TRUE;
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        copied = FALSE;
+                    }
+                    if (copied) {
+                        ExFreeToNPagedLookasideList(&g_RbFlt.FastIoBufLa, stage);
+                        g_RbFlt.CpuSlots[RbFltCpuIdx()].FastIoHits++;
+                        Data->IoStatus.Status = STATUS_SUCCESS;
+                        Data->IoStatus.Information = len;
+                        RbFltMaybePrefetch(sctx, off, len);
+                        FltReleaseContext(sctx);
+                        return FLT_PREOP_COMPLETE;
+                    }
+                }
+                ExFreeToNPagedLookasideList(&g_RbFlt.FastIoBufLa, stage);
+            }
+        }
+        FltReleaseContext(sctx);
+        return FLT_PREOP_DISALLOW_FASTIO;
     }
 
     tgt = RbFltMapBuffer(Data);
     if (tgt && rb_read_try_cache(sctx->Stream, (rb_u64)off, tgt, (size_t)len)) {
         Data->IoStatus.Status = STATUS_SUCCESS;
         Data->IoStatus.Information = len;
+        RbFltMaybePrefetch(sctx, off, len);
         FltReleaseContext(sctx);
         return FLT_PREOP_COMPLETE;
     }
@@ -164,8 +193,16 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
         RbFltL2Lookup(sctx->VolumeId, sctx->FileId, (ULONG64)off, tgt, len)) {
         Data->IoStatus.Status = STATUS_SUCCESS;
         Data->IoStatus.Information = len;
+        RbFltMaybePrefetch(sctx, off, len);
         FltReleaseContext(sctx);
         return FLT_PREOP_COMPLETE;
+    }
+
+    RbFltMaybePrefetch(sctx, off, len);
+
+    if (InterlockedCompareExchange(&g_RbFlt.LowMemActive, 0, 0) != 0) {
+        FltReleaseContext(sctx);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
     if (InterlockedAdd(&g_RbFlt.FillInFlightBytes, (LONG)len) > (LONG)RB_FLT_FILL_POOL_CAP) {
@@ -183,7 +220,7 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
 
     fctx->WorkItem  = NULL;
     fctx->Instance  = FltObjects->Instance;
-    fctx->StreamCtx = sctx;   /* 移交 sctx 引用给 PostRead */
+    fctx->StreamCtx = sctx;
     fctx->Gen       = rb_stream_view_gen(sctx->Stream);
     fctx->Offset    = off;
     fctx->Len       = len;
@@ -208,6 +245,7 @@ FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostRead(
 
     if (!FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING) &&
         InterlockedCompareExchange(&g_RbFlt.Unloading, 0, 0) == 0 &&
+        InterlockedCompareExchange(&g_RbFlt.LowMemActive, 0, 0) == 0 &&
         NT_SUCCESS(Data->IoStatus.Status) &&
         Data->IoStatus.Information == (ULONG_PTR)fctx->Len &&
         sctx &&
@@ -294,12 +332,10 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreWrite(
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    /* 写入即丢弃该文件在 L2 的旧条目，防止回退读到写前陈旧数据 */
     if (g_RbFlt.L2Enabled && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         RbFltL2DropFile(sctx->VolumeId, sctx->FileId);
     }
 
-    /* VDL/EOF 保护：若写超出 KnownFileSize，必须透传交由 NTFS 推进 EOF/VDL */
     extendingWrite = (off + (LONGLONG)len > sctx->KnownFileSize);
     if (extendingWrite) {
         InterlockedIncrement64(&g_RbFlt.VdlPassthroughs);
@@ -316,7 +352,8 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreWrite(
     }
 
     tgt = RbFltMapBuffer(Data);
-    if (ictx->WriteBack && tgt && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+    if (ictx->WriteBack && tgt && KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        InterlockedCompareExchange(&g_RbFlt.LowMemActive, 0, 0) == 0) {
         rb_write_pre pre;
         rb_direct_range direct[32];
         ULONG dcnt = 0;
@@ -333,7 +370,6 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreWrite(
         }
     }
 
-    /* 直写或未能全吸收：先刷脏并失效区间，确保磁盘与缓存零撕裂 */
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
         if (rb_stream_has_dirty_range(sctx->Stream, (rb_u64)off, (size_t)len)) {
             rb_stream_flush(sctx->Stream, 1);
@@ -360,7 +396,6 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreFlush(
         if (sctx->Stream && rb_stream_has_dirty_range(sctx->Stream, 0, (size_t)-1)) {
             rb_stream_flush(sctx->Stream, 1);
             if (rb_stream_has_dirty_range(sctx->Stream, 0, (size_t)-1)) {
-                /* I48 fail-closed：刷脏未收敛绝不静默下发误导上层 */
                 FltReleaseContext(sctx);
                 Data->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
                 Data->IoStatus.Information = 0;

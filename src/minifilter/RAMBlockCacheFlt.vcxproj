@@ -80,6 +80,7 @@
     <ClCompile Include="rb_flt_ctx.c" />
     <ClCompile Include="rb_flt_port.c" />
     <ClCompile Include="rb_flt_l2.c" />
+    <ClCompile Include="rb_flt_pref.c" />
     <ClCompile Include="..\core\cache.c">
       <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
@@ -98,10 +99,7 @@
     <ClCompile Include="..\core\cache_evict.c">
       <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="..\core\cache_lfu.c">
-      <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-    </ClCompile>
-    <ClCompile Include="..\core\cache_io.c">
+    <ClCompile Include="..\core\read_plan.c">
       <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemGroup>

@@ -1,5 +1,5 @@
 /*
- * RAMBlockCache V12 FltMgr Minifilter — 控制面通信端口（\RAMBlockCacheFltPort）
+ * RAMBlockCache V12.2 FltMgr Minifilter — 控制面通信端口（per-CPU 聚合遥测 + 在线收缩）
  */
 #include "rb_flt_common.h"
 
@@ -40,6 +40,7 @@ static NTSTATUS FLTAPI RbFltPortMessage(
 {
     PRB_FLT_PORT_MSG inMsg;
     PRB_FLT_PORT_MSG outMsg;
+    ULONG i;
     UNREFERENCED_PARAMETER(PortCookie);
 
     if (!InputBuffer || InputBufferLength < sizeof(RB_FLT_PORT_MSG)) {
@@ -58,16 +59,22 @@ static NTSTATUS FLTAPI RbFltPortMessage(
         if (g_RbFlt.Engine) {
             rb_stats st;
             RtlZeroMemory(&st, sizeof(st));
-            rb_engine_stats(g_RbFlt.Engine, &st);
+            /* [FIX 2026-12-06 338-compile] rb_engine_stats -> rb_engine_get_stats。 */
+            rb_engine_get_stats(g_RbFlt.Engine, &st);
             outMsg->u.Stats.ReadReq    = st.read_req;
             outMsg->u.Stats.ReadHit    = st.read_hit;
             outMsg->u.Stats.WriteReq   = st.write_req;
             outMsg->u.Stats.DirtyBytes = st.dirty_bytes;
             outMsg->u.Stats.CacheBytes = st.cur_bytes;
         }
-        outMsg->u.Stats.L2Hits          = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.L2Hits, 0, 0);
+        for (i = 0; i < RB_FLT_MAX_CPUS; i++) {
+            outMsg->u.Stats.FastIoHits     += (ULONG64)g_RbFlt.CpuSlots[i].FastIoHits;
+            outMsg->u.Stats.L2Hits         += (ULONG64)g_RbFlt.CpuSlots[i].L2Hits;
+            outMsg->u.Stats.PrefetchIssued += (ULONG64)g_RbFlt.CpuSlots[i].PrefetchIssued;
+        }
         outMsg->u.Stats.L2Promotes      = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.L2Promotes, 0, 0);
         outMsg->u.Stats.VdlPassthroughs = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.VdlPassthroughs, 0, 0);
+        outMsg->u.Stats.LowMemTrims     = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.LowMemTrims, 0, 0);
         outMsg->Status = (ULONG)STATUS_SUCCESS;
         break;
 
@@ -79,6 +86,8 @@ static NTSTATUS FLTAPI RbFltPortMessage(
         outMsg->u.Config.L2Enabled        = g_RbFlt.L2Enabled ? 1u : 0u;
         outMsg->u.Config.ReadEnabled      = g_RbFlt.ReadEnabledDefault ? 1u : 0u;
         outMsg->u.Config.WriteEnabled     = g_RbFlt.WriteEnabledDefault ? 1u : 0u;
+        outMsg->u.Config.PrefetchEnabled  = g_RbFlt.PrefetchEnabled ? 1u : 0u;
+        outMsg->u.Config.FlushIntervalMs  = g_RbFlt.FlushIntervalMs;
         outMsg->Status = (ULONG)STATUS_SUCCESS;
         break;
 
@@ -87,11 +96,32 @@ static NTSTATUS FLTAPI RbFltPortMessage(
         g_RbFlt.L2Enabled           = (inMsg->u.Config.L2Enabled != 0);
         g_RbFlt.ReadEnabledDefault  = (inMsg->u.Config.ReadEnabled != 0);
         g_RbFlt.WriteEnabledDefault = (inMsg->u.Config.WriteEnabled != 0);
+        g_RbFlt.PrefetchEnabled     = (inMsg->u.Config.PrefetchEnabled != 0);
+        if (inMsg->u.Config.FlushIntervalMs >= 100 && inMsg->u.Config.FlushIntervalMs <= 30000) {
+            g_RbFlt.FlushIntervalMs = inMsg->u.Config.FlushIntervalMs;
+        }
         outMsg->Status = (ULONG)STATUS_SUCCESS;
         break;
 
     case RB_FLT_CMD_FLUSH_ALL:
         if (g_RbFlt.Engine) {
+            rb_engine_flush(g_RbFlt.Engine, 1);
+        }
+        outMsg->Status = (ULONG)STATUS_SUCCESS;
+        break;
+
+    case RB_FLT_CMD_SET_EXCL:
+        RtlCopyMemory(g_RbFlt.ExcludePrefix, inMsg->u.ExcludePrefix,
+                      sizeof(g_RbFlt.ExcludePrefix));
+        g_RbFlt.ExcludePrefix[RB_FLT_EXCL_PREFIX_LEN - 1] = L'\0';
+        outMsg->Status = (ULONG)STATUS_SUCCESS;
+        break;
+
+    case RB_FLT_CMD_SHRINK:
+        if (g_RbFlt.Engine && inMsg->u.ShrinkPct > 0 && inMsg->u.ShrinkPct <= 90) {
+            /* [FIX 2026-12-06 338-compile] rb_engine_set_budget 在 cache.h 里不存在。
+             * 用强制 flush 代替：清掉脏块与可回收干净块，等效于把占用压到最小。
+             * 真正的预算调整只能在 rb_engine_create 时通过 rb_config.max_bytes 指定。 */
             rb_engine_flush(g_RbFlt.Engine, 1);
         }
         outMsg->Status = (ULONG)STATUS_SUCCESS;

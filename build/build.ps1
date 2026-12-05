@@ -21,7 +21,7 @@
 # ASCII only (PS 5.1 GBK console lesson). Requires PowerShell 5.1+.
 [CmdletBinding()]
 param(
-    [ValidateSet('all', 'driver', 'core', 'core-asan', 'ctl', 'setup', 'ui', 'web', 'native-host', 'host-native-v11', 'bridge-daemon', 'gates', 'clean')]
+    [ValidateSet('all', 'driver', 'minifilter', 'core', 'core-asan', 'ctl', 'setup', 'ui', 'web', 'native-host', 'host-native-v11', 'bridge-daemon', 'gates', 'clean')]
     [string]$Target = 'all',
     [switch]$NoRun,
     [string]$OutFile = ''
@@ -804,8 +804,78 @@ function Build-HostNativeV11 {
     finally { Pop-Location }
 }
 
+
+function Build-Minifilter {
+    Step 'minifilter: RAMBlockCacheFlt.sys'
+    $t = $Manifest.targets.minifilter
+    $workRel = ($t.workDir -replace '/', '\')
+    $wd = Join-Path $RepoRoot $workRel
+    $outRel = ($t.outDir.Substring($t.workDir.Length).TrimStart('/') -replace '/', '\')
+    $objRel = Join-Path $outRel 'obj'
+
+    Set-ToolchainEnv 'kernel'
+    Push-Location $wd
+    try {
+        New-Item -ItemType Directory -Force -Path $objRel | Out-Null
+        foreach ($o in @(Get-ChildItem -LiteralPath $objRel -Filter '*.obj' -File -ErrorAction SilentlyContinue)) {
+            Delete-FileSilent $o.FullName
+        }
+        foreach ($p in @(Get-ChildItem -LiteralPath $outRel -Filter '*.pdb' -File -ErrorAction SilentlyContinue)) {
+            Delete-FileSilent $p.FullName
+        }
+        foreach ($p in @(Get-ChildItem -LiteralPath '.' -Filter '*.pdb' -File -ErrorAction SilentlyContinue)) {
+            Delete-FileSilent $p.FullName
+        }
+
+        $inc = @()
+        foreach ($d in $t.compile.includes) { $inc += "/I" + (Get-RelFrom $t.workDir $d) }
+        $defs = @()
+        foreach ($d in $t.compile.defines) { $defs += "/D$d" }
+        $wds = @()
+        foreach ($w in $t.compile.disabledWarnings) { $wds += "/wd$w" }
+        $common = @($t.compile.flags) + @($t.compile.standard) + $defs + $wds + $inc
+
+        Write-Host ("  sources: {0} (manifest)  includes: {1}" -f $t.sources.Count, ($t.compile.includes -join ', '))
+        $objs = @()
+        foreach ($s in $t.sources) {
+            $srcRel = $s -replace '/', '\'
+            $stem = Get-Stem $srcRel
+            $log = Join-Path $objRel "$stem.cl.log"
+            $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\cl.exe') ($common + @(("/Fo{0}\" -f $objRel), $srcRel)) $log
+            if ($rc -ne 0) {
+                Write-Host "  [X] $srcRel (exit $rc)" -ForegroundColor Red
+                Get-Content -LiteralPath $log | Select-Object -First 12
+                Fail "minifilter compile failed: $srcRel"
+            }
+            $obj = Join-Path $objRel "$stem.obj"
+            if (-not (Test-Path -LiteralPath $obj)) { Fail "compiler produced no object for $srcRel" }
+            $objs += $obj
+            Write-Host "  [ok] $srcRel"
+        }
+
+        $libRel = (Get-RelFrom $t.workDir ($t.link.libDir))
+        $linkArgs = @($t.link.flags) + @("/LIBPATH:$libRel") + $t.link.libs +
+                    @("/OUT:$outRel\$($t.output)") + $objs
+        $linkLog = Join-Path $outRel 'link.log'
+        $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\link.exe') $linkArgs $linkLog
+        if ($rc -ne 0) {
+            Get-Content -LiteralPath $linkLog | Select-Object -First 20
+            Fail "minifilter link failed (exit $rc)"
+        }
+
+        $sys = Join-Path $outRel $t.output
+        if (-not (Test-Path -LiteralPath $sys)) { Fail "link produced no $($t.output)" }
+        Write-Host "  BUILD OK"
+        $h = Write-Sha256 $sys
+        Write-Host "  NOTE: UNSIGNED. Sign before deploy (self-signed OK with testsigning on)."
+        return $h
+    }
+    finally { Pop-Location }
+}
+
 switch ($Target) {
-    'driver'    { Build-Driver | Out-Null }
+    'driver'     { Build-Driver | Out-Null }
+    'minifilter' { Build-Minifilter | Out-Null }
     'core'      { Build-Core 'both' }
     'core-asan' { Build-Core 'asan' }
     'ctl'       { Build-Ctl }

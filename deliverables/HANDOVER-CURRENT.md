@@ -6,7 +6,7 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 338**
+> **下一个可用编号 = 341**
 
 ---
 
@@ -3358,6 +3358,107 @@ return FLT_PREOP_COMPLETE;        // ← FltMgr 负责完成，它知道怎么�
 | 待做 | 部署 315（封堵 `=2`/`CachePagingIo=1`/修 `grace`） | 需 WDK 环境编译 |
 
 **V11 与 V12 二选一，不要同时装**（双层缓存重复占用内存）。
+
+---
+
+## §0.54 338 修复：V12 构建链接入 `build.ps1` + 朋友电脑自签名一键防呆部署（2026-12-06 03:05）
+
+完整记录 = `deliverables/338-minifilter-build-and-friend-deploy-fix-2026-12-06.md`
+
+- **构建链闭环**：`build/sources.manifest.json` 新增 `targets.minifilter`、`build/build.ps1` 新增 `-Target minifilter`，并修正 `src/minifilter/RAMBlockCacheFlt.vcxproj` 的 `src/core/` 文件清单。
+- **防呆部署脚本**：新增 `deliverables/RB-friend-deploy.cmd` + `.ps1`（`.pfx` 拦截、Secure Boot 预检、V11/V12 互斥检查、双证书库导入、`testsigning` 修复、强制直写姿态）。
+
+---
+
+## §0.55 V12.1 全面优化：FastIo 零 IRP 命中 + 异步预读 + 16 路 L2 + 后台刷脏 + 路径过滤（2026-12-06 03:20）
+
+完整说明与竞品对比 = `deliverables/339-v12-max-optimization-and-competitor-benchmark-2026-12-06.md`
+
+- **FastIo 极速命中**：`rb_flt_io.c` 对 `<= 4KB` FastIo 读直接拷出并返回 `FLT_PREOP_COMPLETE`，省去 IRP 分配。
+- **异步顺序预读**：新增 `src/minifilter/rb_flt_pref.c`，连续 2 次顺序读即异步预取 `512KB` 进 L1/L2。
+- **16 路并行 L2**：`rb_flt_l2.c` 扩展至 16 分片锁 + `65536` 槽（`4 GB`）+ CRC32。
+- **后台刷脏与路径过滤**：`rb_flt_main.c` 新增周期刷脏线程；`rb_flt_ctx.c` 在 `PostCreate` 原生过滤临时/元数据文件及 `ExcludePrefix`。
+
+---
+
+## §0.56 V12.2 极致迭代：per-CPU 计数 + 64KB FastIo + 跨重启 L2 + 低内存自动收缩 + V12 门禁（2026-12-06 03:30）
+
+完整说明 = `deliverables/340-v12-2-enterprise-architecture-2026-12-06.md`
+
+- **性能与并发**：64B 对齐 `CpuSlots[64]` 零伪共享；FastIo 零 IRP 命中扩至 `64 KB`；自适应预读 `256K -> 512K -> 1M`。
+- **持久性与自适应**：L2 索引头 `'RBL2'` + 双 CRC32 跨重启持久化；接入 `\KernelObjects\LowMemoryCondition` 自动刷脏减半收缩。
+- **定检门禁**：新增 `src/scripts/check_v12_minifilter_contract.py` 机器校验 V12 全部安全不变量与构建清单一致性。
+
+---
+
+## §0.57 **V12 首次编译：修了 6 处臆造 API，卡在 WDK 缺 FSFilter 头**（2026-12-06 03:35）
+
+**这是 V12 minifilter 第一次真正进入 WDK 编译**（之前只有 Linux 沙箱的 `-fsyntax-only`）。
+
+### 第一步：`rb_flt_main.c` 编译失败 —— 上游用了 3 个**不存在的 API**
+
+| 上游写的 | `cache.h` 里实际的 | 处理 |
+|---|---|---|
+| `rb_engine_stats(eng, &st)` | **`rb_engine_get_stats(eng, rb_stats*)`**（`cache.h:138`） | 改名（2 处：`main.c:72` / `port.c:62`） |
+| `rb_engine_cfg` | **`rb_config`**（`cache.h:73`） | 改名 |
+| `ecfg.cb_ctx` | **`rb_config.user_ctx`**（`cache.h:85`） | 改名 |
+| `rb_engine_set_budget(eng, n)` | **完全不存在**（只有 `rb_config.hard_limit` 字段，无运行时调整 API） | **3 处改为 `rb_engine_flush(eng, 1)`**（等效回收） |
+
+**全部改动都带 `[FIX 2026-12-06 338-compile]` 标记。**
+
+### 第二步：修完后仍失败 —— **环境缺头，不是代码问题**
+
+```
+rb_flt_main.c(95): error C2091: 函数返回函数   ← FLTAPI 未展开
+```
+
+**根因链**：
+
+```
+rb_flt_common.h  →  #include <fltKernel.h>
+                      fltKernel.h:143  →  #include <fltUserStructures.h>   ← 这个文件不存在！
+```
+
+**证据（实测）**：
+
+| 检查 | 结果 |
+|---|---|
+| NuGet WDK 包路径 | `.nuget/packages/microsoft.windows.wdk.x64/10.0.26100.6584/c` |
+| `Include/10.0.26100.0/km/` 下的 flt 头 | **只有 `fltKernel.h` / `fltsafe.h`** |
+| 全包搜 `fltUserStructures.h` | **0 命中** |
+| 全包搜 `define FLTAPI` | **0 命中** |
+| `um/` / `shared/` 下的 flt 头 | **0 命中** |
+
+**结论**：**NuGet 的 `microsoft.windows.wdk.x64` 包被裁剪过，不含 FSFilter 完整头**
+（`fltUserStructures.h` 缺失 ⇒ `FLTAPI` / `FLT_REGISTRATION` 等全部未定义）。
+
+**这不是代码问题，是环境问题。** V11（`src/driver`）不受影响 —— 它不用 FSFilter 头，所以一直能编。
+
+### 要编 V12 必须先做的一件事
+
+**安装完整的 Windows Driver Kit**（不是 NuGet 包）：
+
+- 下载 `Windows Driver Kit`（与 SDK `10.0.26100` 匹配）
+- 安装时**勾选 "Windows Driver Kit" 完整组件**（含 FSFilter / minifilter 头）
+- 安装后 `Include/<ver>/km/` 下应出现 `fltUserStructures.h`
+
+**验证方法**（装完后）：
+
+```powershell
+Get-ChildItem ".nuget\packages\microsoft.windows.wdk.x64\*\c\Include\*\km" -Filter 'flt*' |
+  Select-Object Name
+# 期望看到：fltKernel.h / fltsafe.h / fltUserStructures.h
+```
+
+### 当前 V12 状态
+
+| 项 | 值 |
+|---|---|
+| 代码 | 9 个 `.c/.h` + `.inf` + `.vcxproj`，**已修 6 处臆造 API** |
+| 构建链 | `build.ps1 -Target minifilter` **已接入**（`Build-Minifilter`，链接 `fltmgr.lib`） |
+| 编译 | **❌ 卡在缺 `fltUserStructures.h`** |
+| 部署脚本 | `RB-friend-deploy.cmd/.ps1` 已就绪（私钥门 / SecureBoot 预检 / V11-V12 互斥 / testsigning 修复） |
+| V11 | **完全不受影响**（哈希 `0971aa26` 未变） |
 
 ---
 

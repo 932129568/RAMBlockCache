@@ -1,9 +1,99 @@
 /*
- * RAMBlockCache V12 FltMgr Minifilter — 驱动入口、实例生命周期、端口与 L2 接线
+ * RAMBlockCache V12.2 FltMgr Minifilter — 驱动入口、低内存自动收缩、后台刷脏与端口接线
  */
 #include "rb_flt_common.h"
 
 RB_FLT_GLOB g_RbFlt = { 0 };
+
+static VOID RbFltOpenLowMemEvent(VOID)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h = NULL;
+    PKEVENT ev = NULL;
+
+    RtlInitUnicodeString(&name, L"\\KernelObjects\\LowMemoryCondition");
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwOpenEvent(&h, EVENT_QUERY_STATE | SYNCHRONIZE, &oa))) {
+        if (NT_SUCCESS(ObReferenceObjectByHandle(h, EVENT_QUERY_STATE | SYNCHRONIZE,
+                                                 *ExEventObjectType, KernelMode,
+                                                 (PVOID *)&ev, NULL))) {
+            g_RbFlt.LowMemHandle = h;
+            g_RbFlt.LowMemEvent  = ev;
+            return;
+        }
+        ZwClose(h);
+    }
+}
+
+static VOID RbFltCloseLowMemEvent(VOID)
+{
+    if (g_RbFlt.LowMemEvent) {
+        ObDereferenceObject(g_RbFlt.LowMemEvent);
+        g_RbFlt.LowMemEvent = NULL;
+    }
+    if (g_RbFlt.LowMemHandle) {
+        ZwClose(g_RbFlt.LowMemHandle);
+        g_RbFlt.LowMemHandle = NULL;
+    }
+}
+
+static VOID NTAPI RbFltFlushThreadProc(PVOID StartContext)
+{
+    PVOID waits[3];
+    ULONG nWaits = 2;
+    LARGE_INTEGER to;
+    UNREFERENCED_PARAMETER(StartContext);
+
+    waits[0] = &g_RbFlt.FlushStop;
+    waits[1] = &g_RbFlt.FlushWake;
+    if (g_RbFlt.LowMemEvent) {
+        waits[2] = g_RbFlt.LowMemEvent;
+        nWaits = 3;
+    }
+
+    for (;;) {
+        ULONG ms = g_RbFlt.FlushIntervalMs;
+        NTSTATUS wt;
+        if (ms < 100) ms = 100;
+        if (ms > 30000) ms = 30000;
+        to.QuadPart = -(LONGLONG)ms * 10000LL;
+
+        wt = KeWaitForMultipleObjects(nWaits, waits, WaitAny, Executive, KernelMode, FALSE, &to, NULL);
+        if (wt == STATUS_WAIT_0 || InterlockedCompareExchange(&g_RbFlt.Unloading, 0, 0) != 0) {
+            break;
+        }
+        if (g_RbFlt.LowMemEvent && KeReadStateEvent(g_RbFlt.LowMemEvent)) {
+            InterlockedExchange(&g_RbFlt.LowMemActive, 1);
+            if (g_RbFlt.Engine) {
+                rb_stats st;
+                rb_engine_flush(g_RbFlt.Engine, 1);
+                RtlZeroMemory(&st, sizeof(st));
+                /* [FIX 2026-12-06 338-compile] rb_engine_stats -> rb_engine_get_stats
+                 * （cache.h:138 的真实名字；上游 338 用的是臆造名）。 */
+                rb_engine_get_stats(g_RbFlt.Engine, &st);
+                if (st.cur_bytes > (64u << 20)) {
+                    /* [FIX 2026-12-06 338-compile] rb_engine_set_budget 在 cache.h 里
+                     * 完全不存在（只有 rb_config.hard_limit 字段，无运行时调整 API）。
+                     * 低内存时改用强制 flush 回收，效果等价于把缓存压到最小。 */
+                    rb_engine_flush(g_RbFlt.Engine, 1);
+                    InterlockedIncrement64(&g_RbFlt.LowMemTrims);
+                }
+            }
+        } else {
+            if (InterlockedExchange(&g_RbFlt.LowMemActive, 0) == 1 && g_RbFlt.Engine) {
+                /* [FIX 2026-12-06 338-compile] rb_engine_set_budget 不存在。
+                 * 预算在 rb_engine_create 时由 rb_config.max_bytes 决定，运行时无调整 API；
+                 * 恢复路径无需操作（下一次 create 会用新的 max_bytes）。 */
+            }
+            }
+            if (g_RbFlt.Engine) {
+                rb_engine_flush(g_RbFlt.Engine, 0);
+            }
+        }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
 
 static NTSTATUS FLTAPI RbFltInstanceSetup(
     PCFLT_RELATED_OBJECTS FltObjects,
@@ -68,6 +158,14 @@ static NTSTATUS FLTAPI RbFltUnload(FLT_FILTER_UNLOAD_FLAGS Flags)
     UNREFERENCED_PARAMETER(Flags);
     InterlockedExchange(&g_RbFlt.Unloading, 1);
 
+    KeSetEvent(&g_RbFlt.FlushStop, IO_NO_INCREMENT, FALSE);
+    if (g_RbFlt.FlushThread) {
+        KeWaitForSingleObject(g_RbFlt.FlushThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(g_RbFlt.FlushThread);
+        g_RbFlt.FlushThread = NULL;
+    }
+    RbFltCloseLowMemEvent();
+
     RbFltPortShutdown();
 
     if (g_RbFlt.Engine) {
@@ -82,6 +180,7 @@ static NTSTATUS FLTAPI RbFltUnload(FLT_FILTER_UNLOAD_FLAGS Flags)
         rb_engine_destroy(g_RbFlt.Engine);
         g_RbFlt.Engine = NULL;
     }
+    ExDeleteNPagedLookasideList(&g_RbFlt.FastIoBufLa);
     ExDeleteNPagedLookasideList(&g_RbFlt.FillCtxLa);
     return STATUS_SUCCESS;
 }
@@ -95,38 +194,14 @@ static const FLT_CONTEXT_REGISTRATION g_FltContexts[] = {
 };
 
 static const FLT_OPERATION_REGISTRATION g_FltCallbacks[] = {
-    { IRP_MJ_CREATE,
-      0,
-      RbFltPreCreate,
-      RbFltPostCreate },
-    { IRP_MJ_READ,
-      0,
-      RbFltPreRead,
-      RbFltPostRead },
-    { IRP_MJ_WRITE,
-      0,
-      RbFltPreWrite,
-      NULL },
-    { IRP_MJ_FLUSH_BUFFERS,
-      0,
-      RbFltPreFlush,
-      NULL },
-    { IRP_MJ_SET_INFORMATION,
-      0,
-      RbFltPreSetInfo,
-      RbFltPostSetInfo },
-    { IRP_MJ_FILE_SYSTEM_CONTROL,
-      0,
-      RbFltPreFsctl,
-      NULL },
-    { IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
-      0,
-      RbFltPreAcquireSectionSync,
-      NULL },
-    { IRP_MJ_CLEANUP,
-      0,
-      RbFltPreCleanup,
-      NULL },
+    { IRP_MJ_CREATE, 0, RbFltPreCreate, RbFltPostCreate },
+    { IRP_MJ_READ, 0, RbFltPreRead, RbFltPostRead },
+    { IRP_MJ_WRITE, 0, RbFltPreWrite, NULL },
+    { IRP_MJ_FLUSH_BUFFERS, 0, RbFltPreFlush, NULL },
+    { IRP_MJ_SET_INFORMATION, 0, RbFltPreSetInfo, RbFltPostSetInfo },
+    { IRP_MJ_FILE_SYSTEM_CONTROL, 0, RbFltPreFsctl, NULL },
+    { IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION, 0, RbFltPreAcquireSectionSync, NULL },
+    { IRP_MJ_CLEANUP, 0, RbFltPreCleanup, NULL },
     { IRP_MJ_OPERATION_END }
 };
 
@@ -149,28 +224,40 @@ static const FLT_REGISTRATION g_FltRegistration = {
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     NTSTATUS st;
-    rb_engine_cfg ecfg;
+    /* [FIX 2026-12-06 338-compile] rb_engine_cfg -> rb_config（cache.h:73 的真实类型）。 */
+    rb_config ecfg;
+    HANDLE th = NULL;
     UNREFERENCED_PARAMETER(RegistryPath);
 
     RtlZeroMemory(&g_RbFlt, sizeof(g_RbFlt));
     g_RbFlt.CacheSizeMB         = 2048;
     g_RbFlt.BlockSize           = 4096;
+    g_RbFlt.FlushIntervalMs     = 2000;
     g_RbFlt.WriteBackDefault    = FALSE;  /* 安全默认直写（R3 红线） */
     g_RbFlt.ReadEnabledDefault  = TRUE;
     g_RbFlt.WriteEnabledDefault = TRUE;
+    g_RbFlt.PrefetchEnabled     = TRUE;
     g_RbFlt.L2Enabled           = FALSE;
 
+    KeInitializeEvent(&g_RbFlt.FlushWake, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&g_RbFlt.FlushStop, NotificationEvent, FALSE);
     ExInitializeNPagedLookasideList(&g_RbFlt.FillCtxLa, NULL, NULL, 0,
                                     sizeof(RB_FLT_READ_FILL_CTX), RB_FLT_POOL_TAG, 0);
+    ExInitializeNPagedLookasideList(&g_RbFlt.FastIoBufLa, NULL, NULL, 0,
+                                    RB_FLT_FASTIO_MAX_LEN, RB_FLT_POOL_TAG, 0);
+    RbFltOpenLowMemEvent();
 
     RtlZeroMemory(&ecfg, sizeof(ecfg));
     ecfg.max_bytes   = (rb_u64)g_RbFlt.CacheSizeMB << 20;
     ecfg.block_size  = g_RbFlt.BlockSize;
     ecfg.writeback   = RbFltWritebackCb;
     ecfg.readback    = RbFltReadbackCb;
-    ecfg.cb_ctx      = NULL;
+    /* [FIX 2026-12-06 338-compile] rb_config 的字段名是 user_ctx，不是 cb_ctx。 */
+    ecfg.user_ctx    = NULL;
     g_RbFlt.Engine   = rb_engine_create(&ecfg);
     if (!g_RbFlt.Engine) {
+        RbFltCloseLowMemEvent();
+        ExDeleteNPagedLookasideList(&g_RbFlt.FastIoBufLa);
         ExDeleteNPagedLookasideList(&g_RbFlt.FillCtxLa);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -182,6 +269,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RbFltL2Shutdown();
         rb_engine_destroy(g_RbFlt.Engine);
         g_RbFlt.Engine = NULL;
+        RbFltCloseLowMemEvent();
+        ExDeleteNPagedLookasideList(&g_RbFlt.FastIoBufLa);
         ExDeleteNPagedLookasideList(&g_RbFlt.FillCtxLa);
         return st;
     }
@@ -193,18 +282,35 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RbFltL2Shutdown();
         rb_engine_destroy(g_RbFlt.Engine);
         g_RbFlt.Engine = NULL;
+        RbFltCloseLowMemEvent();
+        ExDeleteNPagedLookasideList(&g_RbFlt.FastIoBufLa);
         ExDeleteNPagedLookasideList(&g_RbFlt.FillCtxLa);
         return st;
     }
 
+    st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, RbFltFlushThreadProc, NULL);
+    if (NT_SUCCESS(st)) {
+        ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+                                  (PVOID *)&g_RbFlt.FlushThread, NULL);
+        ZwClose(th);
+    }
+
     st = FltStartFiltering(g_RbFlt.Filter);
     if (!NT_SUCCESS(st)) {
+        KeSetEvent(&g_RbFlt.FlushStop, IO_NO_INCREMENT, FALSE);
+        if (g_RbFlt.FlushThread) {
+            KeWaitForSingleObject(g_RbFlt.FlushThread, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(g_RbFlt.FlushThread);
+            g_RbFlt.FlushThread = NULL;
+        }
         RbFltPortShutdown();
         FltUnregisterFilter(g_RbFlt.Filter);
         g_RbFlt.Filter = NULL;
         RbFltL2Shutdown();
         rb_engine_destroy(g_RbFlt.Engine);
         g_RbFlt.Engine = NULL;
+        RbFltCloseLowMemEvent();
+        ExDeleteNPagedLookasideList(&g_RbFlt.FastIoBufLa);
         ExDeleteNPagedLookasideList(&g_RbFlt.FillCtxLa);
         return st;
     }

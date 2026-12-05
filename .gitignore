@@ -161,6 +161,9 @@ deliverables/*
 !deliverables/RB-recover-cache.cmd
 !deliverables/RB-swap-daemon.cmd
 !deliverables/RB-collect-dump.cmd
+!deliverables/RB-collect-memdump.cmd
+!deliverables/RB-set-syncfill.cmd
+!deliverables/RB-test-nobuf-read.ps1
 !deliverables/RB-deploy-306.cmd
 !deliverables/RB-restore-paging.cmd
 !deliverables/HANDOVER-CURRENT.md

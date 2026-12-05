@@ -150,7 +150,7 @@ grep -rn "KSPIN_LOCK|KeAcquireSpinLock|ExAcquireSpinLock" src/core/*.c src/core/
 1. **`CachePagingIo` 保持 0** —— 当前已是（熔断复位）。
 2. **不要在缺符号的情况下再开 `=2`** —— 每次蓝屏只换来同样的无符号 dump。
 3. **熔断仍在工作**（`uncleanRuntime` 已两次复位成功），这是目前唯一可靠的安全网。
-4. `ResumeLetters` 仍会被清空（`ResumeLetters=''`，第三次确认），P1-6 的 310 加固**没有阻止它**。
+4. `ResumeLetters` 仍会被清空（`ResumeLetters=''`，第三次确认），P1-6 的 310 加固**没有阻止它**（详见 §7）。
 
 ---
 
@@ -164,3 +164,109 @@ grep -rn "KSPIN_LOCK|KeAcquireSpinLock|ExAcquireSpinLock" src/core/*.c src/core/
 
 **第 2 次的归因被第 3 次证伪。** 这提醒：单点归因 + 立刻修，容易修错对象。
 **下一次必须先拿栈，再改代码。**
+
+---
+
+## §7 `ResumeLetters` 第三次被清空：310 的 P1-6 加固**没有覆盖真正的路径**
+
+### 7.1 事实（三次观测）
+
+| 时刻 | `Parameters\ResumeLetters` |
+|---|---|
+| 17:26（手动 attach D 后） | `EFND` |
+| 19:24（第二次 0x133 之后） | **`''`** |
+| 21:2x（第三次 0x133 之后） | **`''`** |
+
+**每次崩溃后必空** —— 这不是偶发。
+
+### 7.2 310 改了什么
+
+`rbattach.c:596-620`（`RbResumeTrack` 的读段）：
+
+```c
+st = ZwOpenKey(&h, KEY_QUERY_VALUE, &oa);
+if (!NT_SUCCESS(st)) {
+    if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
+        RbLog(2, ..., L"resume list update aborted: ZwOpenKey failed (preserving existing)");
+        return;                                  // ← 非 NAME_NOT_FOUND 才中止
+    }
+} else {
+    st = ZwQueryValueKey(...);
+    if (NT_SUCCESS(st)) { ...读值... }
+    else if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
+        ZwClose(h);
+        RbLog(2, ..., L"resume list update aborted: ZwQueryValueKey failed (preserving existing)");
+        return;                                  // ← 同上
+    }
+}
+```
+
+**它防的是**：「注册表读取发生**瞬态错误**时，不要用空列表覆写既有值」。
+
+### 7.3 为什么没拦住（看全驱动只有一处写入）
+
+`grep ResumeLetters` 显示**全驱动唯一写入点**是 `rbattach.c:639 / :641`，都在 `RbResumeTrack` 里：
+
+```c
+/* 重建：保留其它字母，按需加入/移除目标字母 */
+for (i = 0; i < n; i++) {
+    if (cur[i] == up) continue;
+    if (j < 30) out[j++] = cur[i];
+}
+if (add && j < 31) out[j++] = up;
+out[j] = 0;
+
+if (j == 0) {
+    /* 列表空：写空串（保留值存在，避免读回错误） */
+    st = RbRegSetValue(&key, L"ResumeLetters", REG_SZ, out, sizeof(WCHAR));   // ← :639 写空
+} else {
+    st = RbRegSetValue(&key, L"ResumeLetters", REG_SZ, out, (j + 1) * sizeof(WCHAR));  // ← :641
+}
+```
+
+**关键**：`add == FALSE`（detach）且列表里只剩目标字母时，`j == 0` ⇒ **合法地写空串**。
+
+**310 的修复只覆盖「读失败时中止」，完全没有覆盖「detach 时清空」这条合法路径。**
+
+### 7.4 崩溃后变空的两种可能（并列，未验证）
+
+| # | 路径 | 是否被 310 拦 |
+|---|---|---|
+| A | 崩溃→重启时 PnP remove 卷 ⇒ `RbVolumeRemove` → detach 各卷 → `RbResumeTrack(FALSE)` → 逐个清空 | ❌ **不拦**（这是设计上的合法路径） |
+| B | 崩溃本身导致注册表 hive 未落盘 ⇒ 值丢失 ⇒ 重启读到 `NAME_NOT_FOUND` ⇒ `cur` 空 ⇒ 写空 | ❌ **不拦**（`NAME_NOT_FOUND` 在 310 里是"允许继续"的分支） |
+
+**两条路径都绕过 310 的加固**：一条是合法清空，一条是读 `NAME_NOT_FOUND`（310 明确允许继续）。
+
+### 7.5 为什么 17:26 那次没空
+
+17:15 重启后 `ResumeLetters='EFND'` 是**正常关机重启**（`LastCleanShutdown=1`？实际读的是 0）。
+正常重启时 PnP 的 remove 顺序与崩溃重启不同，或 hive 已落盘 ⇒ 值保住。
+
+**这一点也没有直接证据**，只是与"崩溃必空、正常重启保留"的观察一致。
+
+### 7.6 结论与修法建议
+
+**结论：310 的 P1-6 没有修到根。** 它防的是"瞬态读错误"，而实际清空走的是
+「detach 合法写空」或「hive 丢失后读 NAME_NOT_FOUND」。
+
+**修法（按代价）**：
+
+1. **`RbResumeTrack` 入口加日志**：记录 `letter` / `add` / 当前列表 / 调用者（attach / detach / remove）。
+   崩溃前后读日志即可确定走的是 A 还是 B。
+2. **若是 A（detach 清空）**：崩溃/关机路径上的 detach **不应写空**——加"关机/崩溃中"标志，
+   或只在 `add=FALSE && j==0 && !ShuttingDown` 时才写空。
+3. **若是 B（hive 丢失）**：`RbRegSetValue` 后补 `ZwFlushKey`，让值在崩溃前真正落盘。
+4. **兜底**：`RbLoadResumeLetters` 读到空时，**不要**因此停掉自动挂载——
+   改为"空列表 ⇒ 按 `AutoAttach` 语义扫描全部数据卷"，避免"一次崩溃 = 永久不自动挂载"。
+
+**第 4 条是产品层面的止损**：即使值丢了，也不该让用户每次崩溃后都要手动挂载。
+
+---
+
+## §8 本节给"下一次实验"的硬约束
+
+1. **`CachePagingIo` 保持 0**，直到拿到 0x133 的符号栈。
+2. **`ResumeLetters` 的漂移不影响读缓存验证** —— 需要时用 `AutoAttach=1` 手动触发一轮挂载即可。
+3. **不要在缺 ntoskrnl 符号时重复 `=2`** —— 得到的 dump 一样不可解析。
+4. 任何"修了某处"的结论，**必须能被下一次事故证伪**才算合格；
+   322 → 310 这一轮就是被证伪的例子。

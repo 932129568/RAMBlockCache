@@ -2304,7 +2304,13 @@ FAULTING_MODULE: nt / MODULE_NAME: nt_wrong_symbols（无 ntoskrnl 符号，栈�
 - **`CachePagingIo` 保持 0**（当前已是，熔断复位）。
 - **缺符号时不再开 `=2`** —— 每次只换来同样的无符号 dump。
 - 熔断仍在工作（`uncleanRuntime` 已两次复位成功）。
-- `ResumeLetters` 第三次被清空，310 的 P1-6 加固**未阻止**。
+- **`ResumeLetters` 第三次被清空 ⇒ 310 的 P1-6 加固无效**（324 §7 详解）：
+  全驱动唯一写入点是 `rbattach.c:639/:641`（`RbResumeTrack`）。
+  310 只拦「读错误时中止」，**没拦两条真正路径**：
+  ① `add=FALSE`（detach）且列表只剩该字母 ⇒ `j==0` ⇒ **合法写空**；
+  ② 崩溃导致 hive 丢失 ⇒ 读到 `NAME_NOT_FOUND` ⇒ 310 明确允许继续 ⇒ 写空。
+  修法：`RbResumeTrack` 加日志定位 / detach 在关机崩溃路径不写空 / `RbRegSetValue` 后
+  `ZwFlushKey` / **空列表时回退 `AutoAttach` 扫描**（产品层止损，避免"一次崩溃=永久不自动挂载"）。
 
 ### 三次蓝屏演进（教训）
 

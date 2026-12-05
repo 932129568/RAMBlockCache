@@ -6,22 +6,24 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 322**
+> **下一个可用编号 = 323**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 18:05 → 见 §0.38**：**309 闭环了 320 的三条**：
-> ① APC 级 readahead **放行但下推 PASSIVE worker**（`rbio.c:458`，既恢复预读又不冒 0xA）；
-> ② **运行期崩溃熔断**（`rbdriver.c:441` `uncleanRuntime`：到过用户态+未干净关机 ⇒ 自动复位 0）
-> —— 这是我标"最高"的 R1；③ `RbForwardPendingIrp` 保护 `SL_PENDING_RETURNED`（R4）。
-> 驱动 **205,824 B / `065d781b`**（未签名）。**下一步：部署 309 + 重启 + 按 320 §5 四条判据验。**
+> **最新状态 = 2026-12-05 19:30 → 见 §0.39**：**第二次蓝屏** —— `CachePagingIo=2` 下读 160 MB
+> ⇒ **`0x133 DPC_WATCHDOG_VIOLATION`**。根因：309 放行 APC 读后，`RbSubmitIo` 在 **APC 级**
+> 用 `KeAcquireSpinLock` 投递，自旋等 PASSIVE worker ⇒ ≥2 s ⇒ watchdog。
+> **熔断生效**（`CachePagingIo` 已复位 0，`uncleanRuntime` 真实救回机器）；
+> `ResumeLetters` 又变空（P1-6 未闭环）。
+> ⇒ **`CachePagingIo` 必须保持 0**，直到 `RbSubmitIo` 有 APC 安全版本。
+> 分析 = `deliverables/322-dpc-watchdog-0x133-2026-12-05.md`。
 >
-> **（2026-12-05 17:50 → §0.37）** 320：IRQL 边界 + 307 风险 6 条（含初版错误谓词修正）。
-> **（2026-12-05 17:45 → §0.36）** 307：`CachePagingIo=2` 成默认 + 内核熔断 + ResumeLetters 修复。
+> **（2026-12-05 18:05 → §0.38）** 309：APC 预读放行 + 运行期熔断 + PendingIrp（**APC 放行已证不可用**）。
+> **（2026-12-05 17:50 → §0.37）** 320：IRQL 边界 + 307 风险 6 条。
+> **（2026-12-05 17:45 → §0.36）** 307：`CachePagingIo=2` 成默认 + 内核熔断。
 > **（2026-12-05 17:30 → §0.35）** 318：18 项全问题 + 一次性解决 8 步。
-> **（2026-12-05 16:50 → §0.34）** 306：`ERESOURCE` 补临界区（真根因）+ 第三档。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -2131,6 +2133,76 @@ if ((fails >= 1 || uncleanRuntime) && !grace && 注册表值 != 0) {
 `CachePagingIo=2` / `ReadReq` 增长 / `ChunkCount>0` / 二次读 `ReadHit>0`。
 
 **风险比 307 更低**：运行期崩溃现在也有熔断兜底。
+
+---
+
+## §0.39 **第二次蓝屏**：`0x133 DPC_WATCHDOG_VIOLATION`（2026-12-05 19:22）
+
+完整分析 = `deliverables/322-dpc-watchdog-0x133-2026-12-05.md`
+
+### 事故
+
+19:22 测试者 `SET_CONFIG` 把 `CachePagingIo` 0→2（回读确认仅此字段变化），
+随即读 160 MB 冷区 ⇒ **`DPC_WATCHDOG_VIOLATION (0x133)`**。
+dump `120526-38421-01.dmp` 10,600,900 B / 19:22:03。
+之后系统进启动修复（截图「15% 完成」），修复途中同一故障再现。
+
+### 根因：APC 级 `RbSubmitIo` 自旋锁
+
+```
+Cc 在 APC 级发预读 IRP（CcScheduleReadAhead）
+ → 309 放行 APC 读（rbio.c:458）⇒ 分发例程在 APC 级接住
+  → RbSubmitIo(ctx)（rbio.c:470）
+   → KeAcquireSpinLock(&w->Lock)（rbio_worker.c:1246 起）
+    → 锁持有者是 PASSIVE 级 worker；若其被抢占
+     → APC 级在 DISPATCH 自旋 ≥ 2 s ⇒ DPC watchdog ⇒ 0x133
+```
+
+**高 IRQL 自旋等低 IRQL 持锁者** —— 自旋锁设计前提是持锁者同 IRQL 且很快释放，
+一旦持锁者在 PASSIVE 被抢占，自旋方无让出手段，只能等 watchdog。
+
+**`=0` 时不崩**：APC 读直接 `RbDispatchPassthrough`，不进 `RbSubmitIo`，没有这把锁。
+
+### 熔断：**生效了**（唯一正面收获）
+
+| 项 | 值 |
+|---|---|
+| `CachePagingIo` | **0**（被自动复位） |
+| `LastCleanShutdown` | 0（未干净关机） |
+| `LastCleanWithheld` | 0 |
+| `BootReachedUser` / `LastBootHealthy` | 1 / 1 |
+
+`rbdriver.c:441` 的 `uncleanRuntime` 判据按设计工作 ⇒ **307 引入的运行期熔断真实救回了这台机器**。
+没有它，重启后仍是 2 ⇒ 启动期再次 APC 预读 ⇒ 真无限循环。
+
+### `ResumeLetters` 又变空（P1-6 未闭环）
+
+19:15 是 `EFND`，崩溃后变 `''`。309 的 `RbLoadResumeLetters` 修复**没有阻止这次清空**。
+可能路径：崩溃时 `ShutdownPersist` 写空（`ShutdownPersistWhy=255` 异常值）/ `RbResumeTrack` 清空。
+
+### 结论
+
+| 项 | 判定 |
+|---|---|
+| 309 的 APC 预读放行 | ❌ **不可用**（APC 级自旋锁 → 0x133） |
+| 307 的运行期熔断 | ✅ **有效**（真实事故验证） |
+| 309 的 PendingIrp | 未验证 |
+| 309 的 ResumeLetters | ❌ 未生效 |
+| 读缓存 | ❌ 仍不可用 |
+
+### 硬约束（写进 322 §8）
+
+1. **`CachePagingIo` 保持 0**，直到 `RbSubmitIo` 有 APC 安全版本。
+2. 修法三选一：无锁队列投递（`InterlockedPushEntrySList`）/ APC 级先降 IRQL / APC 读继续透传（等于回退）。
+3. 每次改 `CachePagingIo` 前确认熔断在位 + `RB-restore-paging.cmd` 可用 + **只改这一个字段**。
+4. **不要在启动修复（WinRE）阶段继续实验**。
+
+### 证据缺口（R7）
+
+**未拿到 0x133 调用栈** —— dump 在 `C:\Windows\Minidump`，普通权限读不了。
+本次分析基于**代码路径 + 错误码语义 + 时间线**，不是栈证据。
+补齐：跑 `deliverables\RB-collect-dump.cmd` 复制 `120526-38421-01.dmp`，
+解析 `BugCheckCode / P1 / P2 / P3` 可算出**实际自旋时长**。
 
 ---
 

@@ -6,18 +6,19 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 314**
+> **下一个可用编号 = 315**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 14:05 → 见 §0.29**：BootGuard disarm 缺陷**已修且真机验证通过**
-> （重启后 `UpperFilters` 保留 / `BootFailCount=0` / 票齐 / `seq==ack`）。但缓存仍未工作：
-> **引擎未初始化 `EngineBlockSize=0`**，因安装器重置后 `Parameters` 只剩 4 个基线值。
-> 分发包已重打（28,387,856 B / `28383ce8…`），安装说明加了「五、安装后的首次配置（必做）」。
-> **本机仍需在界面里设缓存大小 + 勾加速卷。**
+> **最新状态 = 2026-12-05 14:20 → 见 §0.30**：全功能测试用户态全通，但**读缓存零参与**
+> （`ReadReq`/`ReadHit`/`ChunkCount` 在 200 MB 冷读+重读中全程不增长），测到的 **13.18×
+> 全部来自 Windows 页缓存** ⇒ **当前版本不具备读加速能力**。
+> 问题报告 = `deliverables/314-read-cache-bypass-2026-12-05.md`。
+> 下一步：导出 `RB_BYPASS_*` 原因码 + 透传读计数，一次部署定论。
 >
+> **（2026-12-05 14:05 → §0.29）** BootGuard disarm 缺陷已修且真机验证通过（六项判据）。
 > **（2026-12-05 13:30 → §0.28）** 覆盖包回退事故 + `tools/overwrite_pkg_diff.py` + `AGENTS §8`。
 > **（2026-12-05 12:35 → §0.27）** 签名部署 + setup 离线包。
 > **（2026-12-05 12:30 → §0.26）** 11.0.302 覆盖。**包名 302，版本号仍 11.0.300**。
@@ -1602,6 +1603,70 @@ EffectiveCacheMB = 0 / ChunkCount = 0 / ReadReq = WriteReq = 0
    `boot_guard.ps1:68` 写服务键根 `$svc\FilterArmed`，驱动读 `Parameters\`。
 5. **L-2 已确认**：`/api/health` `version` 硬编码 `11.0.0` → 应改 `env!("CARGO_PKG_VERSION")`。
 6. **J-1 仍未定**（312 遗留）：`rbio.c` 命中路径不喂 `RbPrefStream`。
+
+---
+
+## §0.30 全功能测试 + 速度测试：**读缓存零参与**（2026-12-05 14:20）
+
+完整问题报告 = `deliverables/314-read-cache-bypass-2026-12-05.md`
+
+### 结论（一句话）
+
+用户态功能全通；但 **RAMBlockCache 的读缓存对实际 IO 零参与**，
+测到的 13.18× 加速**全部来自 Windows 页缓存**，与本产品无关。
+⇒ 当前版本**不具备读加速能力**，不能作为加速器交付。
+
+### 速度测试（200 MB @ `D:\下载\…RealVisXL_V4.0.safetensors` 偏移 1000 MB）
+
+| 轮次 | 耗时 | 吞吐 | 驱动统计增量 |
+|---|---|---|---|
+| 冷读 | 0.419 s | 477 MB/s | `dReadReq=0 dReadBytes=0 dReadHit=0 dChunk=0` |
+| 重读同段 | 0.032 s | **6,288 MB/s** | **全部 0** |
+
+4 KB × 4,000 次冷读两遍同样 `ReadReq=0` ⇒ 不是「大读直通」，是小读也不进缓存。
+
+### 反证：读路径曾经工作
+
+| 时点 | 统计 |
+|---|---|
+| 13:06 安装后首次健康检查 | `ReadReq=3 / ReadHit=2 / ReadHitBytes=16384` |
+| 14:16 本次重启后静态 | `ReadReq=1 / ChunkCount=1` |
+
+⇒ 读路径**通**，只是业务 IO 进不去 ⇒ 某条准入闸把绝大多数读拦掉。
+
+### 已排除（6 项，均有代码或实测依据）
+
+`CacheSizeMB=8192`+`EngineBlockSize=4096`（引擎已建）/ `ReadCacheEnabled=1` /
+`MaxCacheIoKB` 默认 65536 KB=64 MB（`rb_common.h:68`，IRP 4 MB 远小于门值）/
+D `Attached=1 Bound=1`（PnP 挂载，`ResumeLetters=D`+巡检）/
+服务 Running+`mode=kernel-active` / 上一轮「手动 attach 不建 Stream」已绕开。
+
+### 三个候选根因（需内核证据）
+
+- **C-1** `rbio.c:425-433` 旁路条件之一为真。`ext->Stream` / `ext->GeometryValid`
+  **无法从用户态读取**；`rbattach.c:911` 记录过「首次几何实测跑在卷 ready 之前 ⇒ FALSE」。
+  注意 `GeometryRebuildCount=0` **不能**据此判 GeometryValid 为假（首次实测不计数）。
+- **C-2** `RbFeatAdmit()` 进程准入（`rbio.c:478` 有 System 进程重判的病史）。
+- **C-3** 读 IRP 未到达过滤设备（`InstanceCount=8` 是驱动内部状态，≠ Filter DO 在栈上）。
+
+### P1：`SET_CONFIG` 对缺失字段不保留现值
+
+只传 5 字段（`Enabled/WriteBack/CacheSizeMB/BlockSize/TinyLFU`）后，
+`ReadCacheEnabled` 与 `WriteCacheEnabled` **被重置为 0**，`rbio.c:437` 立即让读全透传。
+前端传完整 `RbConfig` 故 UI 不踩；**脚本/第三方必踩**。
+建议驱动对缺失字段保留现值，或协议层把两字段设为必填在缺失时报错。
+
+### 下一步（推荐 A+D 合并一次部署）
+
+把 `RbNoteBypass` 的 `RB_BYPASS_*` 原因码导出（`/rb/logs` 或 `GET_STATS` 保留字段），
+同时给 `RbDispatchPassthrough` 的 `IRP_MJ_READ` 加一次性对照计数 →
+重编 → 重签 → 部署 → 重启一次，即可一次性回答「读走到哪一步」。
+
+### 未验证（R7）
+
+- 测速**未绕过 OS 页缓存**（无 `FILE_FLAG_NO_BUFFERING`，需管理员+512 对齐）
+  ⇒ **6,288 MB/s 与 13.18× 不得作为产品性能数字**。
+- 未测 `WriteBack=1`（R9 杀软在场不开回写）、未测 L2/预取/热区/4K 随机（依赖读路径先通）。
 
 ---
 

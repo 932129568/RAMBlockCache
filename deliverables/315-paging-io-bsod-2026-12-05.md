@@ -1,4 +1,4 @@
-# 315 — 事故分析：开启分页 IO 缓存导致 0xA 蓝屏（只分析，未修复）
+# 315 — 事故分析 + 剩余问题总清单（分页 IO 蓝屏 / 全部未闭环项）
 
 - **日期**：2026-12-05 15:24–15:28（GMT+8）
 - **机器**：Hasee 笔记本 / Windows 11 专业版 Build 26300 / x64 / 20 逻辑核心 / 65,239 MB
@@ -18,6 +18,10 @@ dump 解析：**IRQL=2（DISPATCH_LEVEL）执行读操作，目标地址 `0xFFFF
 
 ⇒ 与 `rbio.c:446` 注释所述「最敏感的分页流」完全吻合：**`CachePagingIo=1` 是一条会崩系统的路径**。
 **本次仅分析，未做任何代码修复。**
+
+> **本文件同时是全仓库当前已知缺陷的单一入口**：§1–§9 是蓝屏事故的完整分析，
+> **§10 是剩余问题总清单**（P0/P1/P2 分级，带位置与证据），**§11 风险登记**，
+> §12 建议收口顺序。查"现在还有什么问题"只需读这一份。
 
 ---
 
@@ -201,3 +205,71 @@ if (!g_Rb.Config.CachePagingIo && (irp->Flags & IRP_PAGING_IO)) {
    换来的信息是"这条路确实不能走"。
 4. **`CachePagingIo` 与读缓存是同一个开关的两面**：关着 → 读缓存不存在；开着 → 系统崩。
    **在修掉 paged-at-DISPATCH 之前，读缓存这条路在架构上就是断的。**
+
+---
+
+## §10 剩余问题总清单（截至 2026-12-05 15:46，全部未闭环）
+
+> 本报告原只覆盖「分页 IO 蓝屏」一件事。按用户要求，把本轮工作中发现的**其余问题**一并登记于此，
+> 使这一份文件即可作为「当前全部已知缺陷」的单一入口。
+> 每条都给出：优先级 / 位置 / 证据来源 / 当前状态。**不含猜测。**
+
+### 10.1 P0 — 阻塞客户机可用
+
+| # | 问题 | 位置 | 证据 | 状态 |
+|---|---|---|---|---|
+| P0-1 | **已修但未在客户机复验**：`Copy-Item -LiteralPath "src\*"` 不支持通配符 ⇒ 零文件复制 ⇒ 读到旧完整 INF ⇒ `pnputil 无效` ⇒ `Installation failed` | `setup/Install-RAMBlockCache.ps1:389` | 客户机日志 14:22:38；对照实验 `-LiteralPath copied=False / -Path copied=True` | 代码已修（`a32e062`），**客户机尚未复装验证** |
+| P0-2 | **驱动签名策略**：`TestSigned=1`，签名者是自定义根 `CN=RAMBoostFS Root`（非 WHQL）。Windows 11 家庭版 + Secure Boot 开启时会拒绝加载测试签名内核驱动 | 部署链 / 客户机 BIOS | 客户机 `Detected OS: Windows 11 家庭中文版 Build 26300`；`Parameters\TestSigned=1` | **未验证**。需在客户机跑 `bcdedit /enum` 看 `testsigning`、`Confirm-SecureBootUEFI` 看 Secure Boot |
+
+### 10.2 P1 — 阻塞核心功能 / 影响正确性
+
+| # | 问题 | 位置 | 证据 | 状态 |
+|---|---|---|---|---|
+| P1-1 | **读缓存架构性断裂**：`CachePagingIo=0` ⇒ 普通文件读全是分页 IO ⇒ 全透传 ⇒ 读缓存不存在；`=1` ⇒ 必崩 0xA | `rbio.c:451` | §2–§7 本报告 | **未修** |
+| P1-2 | **paged-at-DISPATCH / 指针 32 位截断**（H1/H2，并列未排他） | `rbattach.c:65`（唯一 PAGED 字符串分配）、`rbdriver.c:126/140` | §4/§5 本报告；`P1` 低 32 位全 0 | **未定位到函数/行** |
+| P1-3 | **`Parameters` 在安装后被重置为 4 个基线值**，原 50+ 配置全消失 ⇒ 引擎无法初始化、卷配置丢失。**责任方未定位** | `Install-RAMBlockCache.ps1:299 Initialize-BootGuardSafeBaseline` | 13:06 安装后 `Parameters` 仅剩 `BootFailCount/BootGuardVersion/HasConfiguredVolumes/DirtySnapshotMB`；**安装器代码零 `Remove-ItemProperty`、驱动无 `ZwDeleteKey`、日志无卸载步骤** | **原因未定位**（三处都不认） |
+| P1-4 | **安装器不写默认缓存大小** ⇒ 装完 `EngineBlockSize=0`（引擎 NULL）⇒ 装完不加速，用户易误判"装坏了" | `Install-RAMBlockCache.ps1`；`setup/安装说明.txt` §五 | `EngineBlockSize` 在 `SET_CONFIG(CacheSizeMB=8192)` 之前恒 0 | 已用**安装说明「五、首次配置」**缓解；**未根治**（安装器仍不写默认值） |
+| P1-5 | **本机计划任务仍是旧定义**：只有 `-AtStartup`，没有 5 分钟 watchdog ⇒ daemon 再挂仍无人拉起 | `RAMBlockCacheBridge` 任务 | 15:00 daemon 退出后 10+ 分钟无恢复 | 代码已改（`a32e062`），**本机未重注册**（要重装或手改任务） |
+
+### 10.3 P2 — 潜在缺陷 / 未验证改动
+
+| # | 问题 | 位置 | 证据 | 状态 |
+|---|---|---|---|---|
+| P2-1 | **`SET_CONFIG` 对缺失字段不保留现值**：只传 5 个字段时 `ReadCacheEnabled`/`WriteCacheEnabled` 被写成 0 ⇒ `rbio.c:437` 让读全透传。**本次事故的操作者** | 驱动 `DecodeConfig` 语义 | 实测：传 5 字段后回读两方向均为 0；传 23 字段后仅 `CachePagingIo` 变化 | **未修**。前端传完整 `RbConfig` 故 UI 不踩；**脚本/第三方必踩** |
+| P2-2 | **`FilterArmed` 路径分裂**：`deploy.ps1` 写 `Parameters\FilterArmed`，`boot_guard.ps1:68` 写**服务键根** `$svc\FilterArmed`，而驱动读 `Parameters\` ⇒ guard 的"清零"可能落在驱动不看的位置 | `boot_guard.ps1:68` vs `deploy.ps1` | 直接读源码 | **未修** |
+| P2-3 | **`AutoMemory=1` + `CacheSizeMB=0` 不触发引擎初始化**（默认组合装完即 `EngineBlockSize=0`） | 驱动配置逻辑 | 13:06 时 `AutoMemory=1/CacheSizeMB=0` 且 `EngineBlockSize=0`；显式设 8192 后立即变 4096 | **未修** |
+| P2-4 | **安装器驱动注册方式已换**：`pnputil` / `ramboostsetup.exe` / 回落 `sc create start= demand`。本仓 INF 是 metadata-only（1,268 B，仅 `[Version]`/`[Strings]`），故走 `ramboostsetup.exe`；离线包因此是 **DEMAND_START**，而 `deploy.ps1` 是 **BOOT_START** | `Install-RAMBlockCache.ps1`（303 包新增 +112 行） | 303 包 diff；INF 文件头注释 | **未真机验证**；且**两条安装路径不可混用**（会改写服务启动类型） |
+| P2-5 | **J-1（312 遗留）**：`rbio.c` 命中路径不喂 `RbPrefStream` | `rbio.c` | 312 报告 | **仍未定**（未判是缺陷还是设计） |
+| P2-6 | **`rbio_worker.c` 直读快路径准入**由 `len>=64KB && 全覆盖` 改为 `全覆盖 && len<=32MB`（302 引入）⇒ 几乎全部读都走直读、不触缓存。**是否与读缓存零参与叠加** | `rbio_worker.c:252` | 302 包 diff + 本报告 §10.2 P1-1 | **未评估**（当前 `CachePagingIo=0` 下读本就被更前置的 `:451` 拦掉，两者关系待定） |
+
+### 10.4 运行纪律类（非代码缺陷，但会咬人）
+
+| # | 事项 | 说明 |
+|---|---|---|
+| D-1 | **`D:\大模型\` 为红线目录** | 测速/读文件一律绕开；本次用了 `D:\下载\…` 与 `D:\模型文件\…`（只读） |
+| D-2 | **`CachePagingIo` 永不得默认开启** | 见 §11 风险登记 |
+| D-3 | **不要在 PS 7 会话里跑 `.cmd` 启动 5.1 子脚本** | `PSModulePath` 污染会让 `Get-FileHash` 等命令消失（已修，但仍是操作注意） |
+
+---
+
+## §11 风险登记（防止再次踩坑）
+
+| 风险 | 触发条件 | 后果 | 强制约束 |
+|---|---|---|---|
+| **R-BSOD-1** | 开启 `CachePagingIo=1` | 0xA 蓝屏，2 分钟内必现 | **任何版本默认必须为 0**；若要验证，必须在可回滚环境，且先备好 `CachePagingIo=0` 的回滚脚本 |
+| **R-BSOD-2** | 在 `DISPATCH_LEVEL` 触及 paged pool | 0xA | 新增任何缓存路径代码前，先回答：这段在哪个 IRQL 跑？访问的数据在哪个池？ |
+| **R-DATA-1** | 开启 `WriteBack=1` 且杀软在场 | I47 族（需「杀软 × Verifier」双条件） | 保持 `WriteBack=0`（R9） |
+| **R-INST-1** | 用 `deploy.ps1` 装完再跑离线包（或反之） | 服务启动类型被改写（BOOT_START ↔ DEMAND_START），行为不一致 | 两条路径**择一**，并在交接中标明当前是哪条 |
+| **R-INST-2** | 覆盖安装时不清理 `C:\Program Files\RAMBlockCache\driver\` | 旧完整 INF 残留 ⇒ `$isPnpInf` 误判 ⇒ `pnputil` 处理旧包失败 | 已加哈希校验 fail-closed；**客户机复装仍应先删该目录** |
+| **R-TEST-1** | 用「读两遍看吞吐比」证明缓存有效 | 把 OS 页缓存的功劳算成产品效果（本次 13.18× 即为假证据） | 判据只认**驱动统计**（`ReadReq`/`ReadHit`/`ChunkCount`）增长 |
+
+---
+
+## §12 建议的收口顺序（供下一轮参考，不是承诺）
+
+1. **客户机复验 P0-1**（删 `driver\` → 新包重装 → 日志出现 `isPnpInf=False`）。
+2. **确认 P0-2 签名策略**（`testsigning` / Secure Boot），否则装成功也加载不了。
+3. **分析 3 GB `MEMORY.DMP`** 补齐栈（需联网符号），把 P1-2 从"候选"变成"确定"。
+4. 修 P1-2 后，**只在可回滚环境**单点开启 `CachePagingIo=1` 复验。
+5. P1-3 / P1-4 / P2-3 一起处理（都是"装完不加速"的成因链）。
+6. P2-1（`SET_CONFIG` 保留现值）应最早修 —— 它会让任何脚本操作静默关掉功能，排查成本极高。

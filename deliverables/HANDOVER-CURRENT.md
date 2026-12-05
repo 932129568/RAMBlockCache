@@ -6,23 +6,23 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 329**
+> **下一个可用编号 = 330**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 23:25 → 见 §0.45**：**312 落地 327 §5.1 判据** ——
-> `rbio.c` +9 行：`sp->MajorFunction == IRP_MJ_READ && (irp->Flags & IRP_SYNCHRONOUS_PAGING_IO)`
-> ⇒ **同步分页读强制透传**（放在 `IRP_PAGING_IO` 门之前，已 read-back 核对位置）。
-> 另 daemon 加 `GET /rb/log` → `{"method":9}`（`RB_MSG_GET_LOG=9` 已核实）修 O-5。
-> 驱动 **207,360 B / `3F9266AA`**（未签名）；daemon 新编 355,328 B（**安装目录仍是 14:48 旧版，需 `RB-swap-daemon.cmd`**）。
-> **下一步：部署驱动 + 换 daemon + 重启 + 设 `=2` + 验三条。**
+> **最新状态 = 2026-12-05 23:35 → 见 §0.46**：**第六次崩溃，错误码变了：`0xA`（不再 0x133）** ——
+> `KeSetEvent+0xad` 在 DISPATCH 级访问坏 `IRP->UserEvent`（`Arg1=0xFFFFC98D00000000` 低 32 位全 0）。
+> **312 的 `0x40` 判据确实封住了 0x133**（错误码变化即证据），但漏了**不带 `0x40` 的 PASSIVE 分页读**：
+> 它们仍进缓存 → 异步完成时 `UserEvent` 已释放 → 0xA。
+> **修法**：`if (irp->Flags & IRP_PAGING_IO)` 分支**无条件透传** ⇒ `=2` 只加速用户态普通读。
+> 分析 = `deliverables/329-0xa-kesetevent-userevent-2026-12-05.md`。
 >
-> **（2026-12-05 23:10 → §0.44）** 第四次 0x133 定性：`IRP_PAGING_IO` 根本不在 Flags 里。
-> **（2026-12-05 22:45 → §0.43）** 311：方案 B（`=2` 严格仅 PASSIVE）—— 已被 327 证伪。
+> **（2026-12-05 23:25 → §0.45）** 312：`IRP_SYNCHRONOUS_PAGING_IO(0x40)` 判据 + `/rb/log`。
+> **（2026-12-05 23:10 → §0.44）** 第四次 0x133 定性：`IRP_PAGING_IO` 不在 Flags 里。
+> **（2026-12-05 22:45 → §0.43）** 311：方案 B（`=2` 严格仅 PASSIVE）。
 > **（2026-12-05 22:30 → §0.42）** 0x133 定性（325，含全问题汇总）。
-> **（2026-12-05 21:30 → §0.41）** 第三次 0x133（P1=1），当时未定位。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -2589,6 +2589,87 @@ if method == "GET" && path_only == "/rb/log" {
 
 327 §8 已写明下一个方向：**查「worker 为什么慢到 7.68 秒」**
 —— 那时同步读已被强制透传，剩下的只能是 PASSIVE 分支里 worker 路径的队列积压或串行处理。
+
+---
+
+## §0.46 第六次崩溃：`0xA` 于 `KeSetEvent+0xad`（`UserEvent` 生命周期错位）（2026-12-05 23:35）
+
+完整分析 = `deliverables/329-0xa-kesetevent-userevent-2026-12-05.md`
+
+### 事故
+
+23:29:30 **`0xA IRQL_NOT_LESS_OR_EQUAL`**（**不再是 0x133**），驱动 312，`CachePagingIo=2`，
+minidump `120526-33625-01.dmp` 4,610,476 B。
+
+### 参数与栈
+
+```
+Arg1 = 0xFFFFC98D00000000   ← 被访问地址（内核段 + 低 32 位全 0）
+Arg2 = 2                    ← IRQL = DISPATCH
+Arg4 = nt!KeSetEvent+0xad   ← 出错指令
+IMAGE_NAME: Ntfs.sys        ← 只是调用者，不是肇事者
+
+Ntfs+0xcd63 → CcCopyReadEx → CcMapAndCopyFromCache → CcFetchDataForRead
+ → MmWaitForCacheManagerPrefetch   ← 等预取
+ → KeLeaveGuardedRegion → KiCheckForKernelApcDelivery
+ → KiDeliverApc → IopCompleteRequest → KeSetEvent+0xad   ← 炸点
+ → KiPageFault → 0xA
+```
+
+### 反汇编（本次新增的取证手段）
+
+```
+nt!KeSetEvent:
+fffff806`a5075618  mov cr8, rcx    ← ★ 自己把 IRQL 抬到 DISPATCH(2)
+```
+
+**`Arg2=2` 不是调用方越权，是 `KeSetEvent` 内部抬的。**
+`Arg1` 低 32 位全 0 的形态**不是 `Event+offset` 能产生的** ⇒ 是 `Event` 内部指针字段被写坏（典型是等待链表 `Flink`）。
+`Event` 来自 `IopCompleteRequest` 的 **`IRP->UserEvent`**。
+
+### 根因：312 只堵了 `0x40`，漏了「不带 `0x40` 的 PASSIVE 分页读」
+
+312 的判据只认 `IRP_SYNCHRONOUS_PAGING_IO (0x40)`。
+但 `Cc` 的预取路径里还有**异步分页读**（不带 `0x40`）+ **PASSIVE IRQL** ⇒ 落到缓存路径 ⇒ 未命中 ⇒
+投递 worker ⇒ **异步完成时 `UserEvent` 已被释放** ⇒ `KeSetEvent` 读坏指针 ⇒ 0xA。
+
+**`=0` 不炸**：分页读全透传，IRP 在发起方还活着的上下文里同步完成。
+
+### 修法（329 §5.1）
+
+```c
+if (irp->Flags & IRP_PAGING_IO) {          /* 所有分页 IRP 无条件透传 */
+    RbNoteBypass(ext, RB_BYPASS_PAGING);
+    return RbDispatchPassthrough(ext, dev, irp);
+}
+```
+
+**新语义**：`=2` 只加速**用户态普通文件读**（`IRP_MJ_READ` + `IRP_SYNCHRONOUS_API` + 无 `IRP_PAGING_IO`）。
+
+| 场景 | 是否分页 IRP | 结果 |
+|---|---|---|
+| 用户 `ReadFile` | 否 | ✅ 进缓存 |
+| 数据库读页（非映射） | 否 | ✅ 进缓存 |
+| `mmap` 缺页读 | **是** | ❌ 透传 |
+| `Cc` 预取 / `CcCopyReadEx` | **是** | ❌ 透传 |
+
+### **0x133 真消失了**（312 的成效）
+
+六次崩溃里，前五次都是 `0xA`/`0x133` 交替；**这次错误码从 `0x133` 变成 `0xA`**，
+说明 327/312 的 `0x40` 判据**确实封住了 0x133 那条路径**。新暴露的是同一类错误的另一面。
+
+### 未验证的正面变化（连续第二次）
+
+**`ResumeLetters = 'EFN'`**（崩后仍是 `EFN`，`LastCleanShutdown=0`）。前三次都是崩后变空。
+
+### 下一步
+
+1. 改 `rbio.c`（§5.1，分页 IRP 无条件透传）
+2. 编译 → 签名 → 部署 → 重启
+3. 设 `=2` → 读**用户态普通文件**（`ReadFile`，**不要 mmap**）
+4. 判据：`ReadReq` 增长 / `ChunkCount>0` / 二次读 `ReadHit>0`，**且不崩**
+
+**若仍崩** ⇒ 连非分页用户读也不能异步 ⇒ 需要重新设计分发模型，不再是调开关。
 
 ---
 

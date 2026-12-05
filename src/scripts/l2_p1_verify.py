@@ -140,7 +140,8 @@ def collect_pwr(cutoff):
                     if cutoff and stamp < cutoff[:19]:
                         continue
                     hits.append((fn, line.strip()))
-        except OSError:
+        except OSError as exc:
+            print(f'[WARN] skipped unreadable log {path}: {exc}', file=sys.stderr)
             continue
     return hits
 
@@ -223,8 +224,8 @@ def main():
     try:
         cutoff_dt = (datetime.datetime.strptime(b["utc_prepare"], "%Y-%m-%dT%H:%M:%SZ")
                      - datetime.timedelta(seconds=120))
-    except (KeyError, ValueError):
-        pass
+    except (KeyError, ValueError) as exc:
+        print(f'[WARN] invalid utc_prepare timestamp: {exc}', file=sys.stderr)
     cutoff = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if cutoff_dt else None
     pwr = collect_pwr(cutoff)
     ev["pwr_lines"] = [l for _, l in pwr]

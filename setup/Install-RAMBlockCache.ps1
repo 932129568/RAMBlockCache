@@ -76,13 +76,22 @@ function Import-RootCertIfPresent {
         Write-Log "INFO" "No RAMBoostFS-Root.cer bundled; skipping certificate import."
         return
     }
-    Write-Log "INFO" "Importing root certificate into LocalMachine\Root & TrustedPublisher: $cer"
+    $certObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($cer)
+    $thumb = $certObj.Thumbprint
+    Write-Log "INFO" "Ensuring root certificate ($thumb) in LocalMachine\Root & TrustedPublisher: $cer"
     foreach ($store in @("Cert:\LocalMachine\Root", "Cert:\LocalMachine\TrustedPublisher")) {
+        if (Test-Path -LiteralPath (Join-Path $store $thumb)) {
+            Write-Log "INFO" "Certificate already present in $store."
+            continue
+        }
         try {
             Import-Certificate -FilePath $cer -CertStoreLocation $store | Out-Null
         } catch {
             $storeName = Split-Path -Leaf $store
             & certutil.exe -addstore -f $storeName "$cer" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to import certificate into $storeName (certutil exit $LASTEXITCODE)."
+            }
         }
     }
     Write-Log "OK" "RAMBoostFS-Root.cer imported into Trusted Root & Trusted Publisher."
@@ -104,6 +113,9 @@ function Verify-PackageManifest {
         if ($trim -match '^([0-9a-fA-F]{64})\s+(.+)$') {
             $expected = $Matches[1].ToLowerInvariant()
             $relPath  = $Matches[2].Trim()
+            if ($relPath.Contains("..") -or [System.IO.Path]::IsPathRooted($relPath)) {
+                throw "Unsafe manifest path rejected: $relPath"
+            }
             $fullPath = Join-Path $Root ($relPath -replace '/', '\')
             if (-not (Test-Path -LiteralPath $fullPath)) {
                 throw "Missing package file listed in SHA256SUMS.txt: $relPath"
@@ -167,15 +179,24 @@ function Ensure-WebView2Runtime {
         }
     }
 
-    $proc = Start-Process -FilePath $installerToRun -ArgumentList "/silent /install" -Wait -PassThru
-    if ($proc.ExitCode -ne 0 -and -not (Test-WebView2Installed)) {
-        throw "Failed to install Edge WebView2 Runtime (exit code: $($proc.ExitCode))."
+    try {
+        $proc = Start-Process -FilePath $installerToRun -ArgumentList "/silent /install" -Wait -PassThru
+        if ($proc.ExitCode -notin @(0, -2147219198) -and -not (Test-WebView2Installed)) {
+            throw "Failed to install Edge WebView2 Runtime (exit code: $($proc.ExitCode))."
+        }
+    } finally {
+        if ($installerToRun -and $installerToRun.StartsWith($env:TEMP, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -LiteralPath $installerToRun -Force -ErrorAction SilentlyContinue
+        }
     }
     Write-Log "OK" "Microsoft Edge WebView2 Runtime installed successfully."
 }
 
 function Ensure-VcRedistX64 {
-    if ([Environment]::Is64BitOperatingSystem -and (Test-Path -LiteralPath "$env:SystemRoot\System32\vcruntime140_1.dll")) {
+    if ([Environment]::Is64BitOperatingSystem -and
+        (Test-Path -LiteralPath "$env:SystemRoot\System32\vcruntime140.dll") -and
+        (Test-Path -LiteralPath "$env:SystemRoot\System32\vcruntime140_1.dll") -and
+        (Test-Path -LiteralPath "$env:SystemRoot\System32\msvcp140.dll")) {
         Write-Log "OK" "Visual C++ 2015-2022 Runtime (vcruntime140_1.dll) already present."
         return
     }
@@ -199,9 +220,15 @@ function Ensure-VcRedistX64 {
             throw "VC++ Redistributable is missing and offline redist\vc_redist.x64.exe was not bundled (online download failed: $($_.Exception.Message))."
         }
     }
-    $proc = Start-Process -FilePath $vcInstaller -ArgumentList "/install /quiet /norestart" -Wait -PassThru
-    if ($proc.ExitCode -notin @(0, 1638, 3010)) {
-        throw "VC++ Redistributable installation failed with exit code $($proc.ExitCode)."
+    try {
+        $proc = Start-Process -FilePath $vcInstaller -ArgumentList "/install /quiet /norestart" -Wait -PassThru
+        if ($proc.ExitCode -notin @(0, 1638, 3010)) {
+            throw "VC++ Redistributable installation failed with exit code $($proc.ExitCode)."
+        }
+    } finally {
+        if ($vcInstaller -and $vcInstaller.StartsWith($env:TEMP, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -LiteralPath $vcInstaller -Force -ErrorAction SilentlyContinue
+        }
     }
     if ($proc.ExitCode -eq 3010) { $script:NeedsReboot = $true }
     Write-Log "OK" "Visual C++ Redistributable installed (exit code $($proc.ExitCode))."
@@ -328,7 +355,32 @@ function Register-BridgeDaemonTask {
         [Environment]::SetEnvironmentVariable("RBC_WEB_ROOT", $webDir, "Machine")
         Write-Log "OK" "Registered SYSTEM startup task RAMBlockCacheBridge."
     } catch {
-        Write-Log "WARN" "ScheduledTask registration failed ($($_.Exception.Message)); falling back to HKLM Run."
+        Write-Log "WARN" "Register-ScheduledTask failed ($($_.Exception.Message)); trying Schedule.Service COM..."
+        try {
+            $svc = New-Object -ComObject Schedule.Service
+            $svc.Connect()
+            $td = $svc.NewTask(0)
+            $td.Principal.UserId = "NT AUTHORITY\SYSTEM"
+            $td.Principal.LogonType = 5
+            $td.Principal.RunLevel = 1
+            $td.Settings.Enabled = $true
+            $td.Settings.AllowDemandStart = $true
+            $td.Settings.DisallowStartIfOnBatteries = $false
+            $td.Settings.StopIfGoingOnBatteries = $false
+            $trg = $td.Triggers.Create(8)
+            $trg.Enabled = $true
+            $act = $td.Actions.Create(0)
+            $act.Path = $daemonExe
+            $act.WorkingDirectory = $TargetDir
+            $svc.GetFolder("\").RegisterTaskDefinition("RAMBlockCacheBridge", $td, 6, $null, $null, 5) | Out-Null
+            [Environment]::SetEnvironmentVariable("RBC_WEB_ROOT", $webDir, "Machine")
+            Write-Log "OK" "Registered SYSTEM startup task RAMBlockCacheBridge via Schedule.Service COM."
+        } catch {
+            Write-Log "WARN" "Schedule.Service COM failed ($($_.Exception.Message)); falling back to HKLM Run."
+            $rk = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+            New-ItemProperty -Path $rk -Name "RAMBlockCacheBridge" -Value "`"$daemonExe`"" -Force | Out-Null
+            [Environment]::SetEnvironmentVariable("RBC_WEB_ROOT", $webDir, "Machine")
+        }
     }
 }
 
@@ -407,8 +459,22 @@ if ($BuildFromSource -or -not $hasPrebuilt) {
     Write-Log "INFO" "Prebuilt binaries detected in $binStaging; proceeding with fast zero-compiler deployment."
 }
 
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-Copy-Item -LiteralPath "$binStaging\*" -Destination $InstallDir -Recurse -Force
+function Copy-DirWithRetry {
+    param([string]$Src, [string]$Dst)
+    New-Item -ItemType Directory -Force -Path $Dst | Out-Null
+    for ($try = 1; $try -le 3; $try++) {
+        try {
+            Get-ChildItem -LiteralPath $Src -Force | Copy-Item -Destination $Dst -Recurse -Force
+            return
+        } catch {
+            if ($try -eq 3) { throw }
+            Write-Log "WARN" "Copy retry $try/3 for $Dst ($($_.Exception.Message))..."
+            Start-Sleep -Milliseconds (400 * $try)
+        }
+    }
+}
+
+Copy-DirWithRetry -Src $binStaging -Dst $InstallDir
 
 $webPayload = Join-Path $PackageRoot "web"
 if (-not (Test-Path -LiteralPath $webPayload)) {
@@ -416,8 +482,7 @@ if (-not (Test-Path -LiteralPath $webPayload)) {
 }
 if (Test-Path -LiteralPath $webPayload) {
     $webDest = Join-Path $InstallDir "web"
-    New-Item -ItemType Directory -Force -Path $webDest | Out-Null
-    Copy-Item -LiteralPath "$webPayload\*" -Destination $webDest -Recurse -Force
+    Copy-DirWithRetry -Src $webPayload -Dst $webDest
     Write-Log "OK" "Deployed Web UI assets to $webDest."
 }
 
@@ -434,8 +499,18 @@ New-ItemProperty -Path $runKey -Name "RAMBlockCacheHost" -Value "`"$(Join-Path $
 $daemonExe = Join-Path $InstallDir "rbc-bridge-daemon.exe"
 $hostExe   = Join-Path $InstallDir "RAMBlockCacheHost.exe"
 $env:RBC_WEB_ROOT = Join-Path $InstallDir "web"
+foreach ($reqBin in @($hostExe, $daemonExe)) {
+    if (-not (Test-Path -LiteralPath $reqBin)) { throw "Deployment verification failed: missing $reqBin" }
+}
+try {
+    $busyConns = Get-NetTCPConnection -LocalPort 5199 -State Listen -ErrorAction SilentlyContinue
+    foreach ($c in $busyConns) {
+        if ($c.OwningProcess -gt 4) { Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue }
+    }
+} catch { }
+$daemonErrLog = Join-Path $LogDir "daemon_boot_stderr.log"
 Write-Log "INFO" "Starting native Rust control daemon: $daemonExe"
-Start-Process -FilePath $daemonExe -WorkingDirectory $InstallDir -WindowStyle Hidden
+Start-Process -FilePath $daemonExe -WorkingDirectory $InstallDir -WindowStyle Hidden -RedirectStandardError $daemonErrLog
 
 $healthy = $false
 for ($attempt = 1; $attempt -le 20; $attempt++) {
@@ -451,7 +526,8 @@ for ($attempt = 1; $attempt -le 20; $attempt++) {
     }
 }
 if (-not $healthy) {
-    throw "Bridge daemon failed to respond on http://127.0.0.1:5199/api/health within 5 seconds."
+    $errHint = if (Test-Path -LiteralPath $daemonErrLog) { (Get-Content -LiteralPath $daemonErrLog -Raw -ErrorAction SilentlyContinue) } else { "" }
+    throw "Bridge daemon failed to respond on http://127.0.0.1:5199/api/health within 5 seconds. $errHint"
 }
 
 if (-not $NoLaunch) {

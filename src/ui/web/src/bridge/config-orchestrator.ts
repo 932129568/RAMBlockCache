@@ -277,6 +277,7 @@ export async function commitSequentialEngineSettings(
   // {0,0} on an undefined query would silently clear the user's AutoAttach.
   if (payload.bootCfg) {
     const bootRes = await fetch('/rb/bootcfg', {
+      signal: AbortSignal.timeout(8000),
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -300,6 +301,7 @@ export async function commitSequentialEngineSettings(
       const on = payload.features[name];
       if (typeof on !== 'boolean') continue;
       const featRes = await fetch('/rb/rbfeat', {
+        signal: AbortSignal.timeout(8000),
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, on }),

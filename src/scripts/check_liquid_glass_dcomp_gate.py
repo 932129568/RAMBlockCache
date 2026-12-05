@@ -98,9 +98,11 @@ if fails:
     print("GATE27 FAIL: 前置文件缺失，判据不会空跑通过")
     sys.exit(1)
 
-assert (glass_hpp and glass_cpp and capture_h and capture_cpp
+if not (glass_hpp and glass_cpp and capture_h and capture_cpp
         and renderer_hpp and renderer_cpp and main_cpp
-        and glass_hlsl and apca_hlsl)
+        and glass_hlsl and apca_hlsl):
+    print("GATE27 FAIL: 核心原生宿主或着色器文件内容为空")
+    sys.exit(1)
 hlsl_clean = strip_c_comments(glass_hlsl)
 apca_clean = strip_c_comments(apca_hlsl)
 

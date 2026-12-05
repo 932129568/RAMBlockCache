@@ -175,7 +175,7 @@ public:
         if (args && cb_) {
             LPWSTR json = nullptr;
             if (SUCCEEDED(args->get_WebMessageAsJson(&json)) && json) {
-                cb_(json);
+                try { cb_(json); } catch (...) {}
                 CoTaskMemFree(json);
             }
         }
@@ -283,7 +283,15 @@ public:
         return r;
     }
     virtual HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Environment* env) {
-        if (FAILED(result) || !env) return result;
+        if (FAILED(result) || !env) {
+            MessageBoxW(
+                hwnd_,
+                L"未能初始化 Microsoft Edge WebView2 运行时。\n请重新运行安装包中的 OneClick_Install.cmd 自动修复 WebView2 运行时。",
+                L"RAMBlockCache",
+                MB_OK | MB_ICONERROR
+            );
+            return result;
+        }
         Microsoft::WRL::ComPtr<ICoreWebView2Environment3> env3;
         if (SUCCEEDED(env->QueryInterface(IID_PPV_ARGS(&env3))) && env3) {
             auto* compHandler = new CompositionControllerHandler(
@@ -359,6 +367,12 @@ bool WebViewHost::Initialize(HWND hwnd, IDCompositionDevice* dcompDevice,
     }
 #endif
     if (!createEnvFn) {
+        MessageBoxW(
+            hwnd_,
+            L"缺少 WebView2Loader.dll 或 Edge WebView2 运行时。\n请重新运行 OneClick_Install.cmd 以部署运行依赖。",
+            L"RAMBlockCache",
+            MB_OK | MB_ICONERROR
+        );
         return false;
     }
 

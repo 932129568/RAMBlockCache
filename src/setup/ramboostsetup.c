@@ -302,8 +302,8 @@ static BOOL DeleteServiceIfExists(void)
  * 导入的仍是签名链的根，无法用于验证其他任何文件。 */
 static BOOL ImportBundledRootCert(void)
 {
-    WCHAR cer[MAX_PATH], tmp[MAX_PATH];
-    HCERTSTORE store;
+    WCHAR cer[MAX_PATH];
+    HCERTSTORE store, pubStore;
     PCCERT_CONTEXT ctx;
     DWORD  size = 0;
     PBYTE  buf  = NULL;
@@ -334,13 +334,19 @@ static BOOL ImportBundledRootCert(void)
     if (ctx) {
         ok = CertAddCertificateContextToStore(store, ctx,
                  CERT_STORE_ADD_REPLACE_EXISTING, NULL) ? TRUE : FALSE;
+        pubStore = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, NULL,
+                                 CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_OPEN_EXISTING_FLAG,
+                                 L"TrustedPublisher");
+        if (pubStore) {
+            CertAddCertificateContextToStore(pubStore, ctx, CERT_STORE_ADD_REPLACE_EXISTING, NULL);
+            CertCloseStore(pubStore, 0);
+        }
         CertFreeCertificateContext(ctx);
     }
     CertCloseStore(store, 0);
     HeapFree(GetProcessHeap(), 0, buf);
-    if (ok) Ok(L"root certificate imported to LocalMachine\\Root (bundled RAMBoostFS-Root.cer)");
+    if (ok) Ok(L"root certificate imported to LocalMachine\\Root & TrustedPublisher (bundled RAMBoostFS-Root.cer)");
     else    Fail(L"import bundled root certificate (manual: certutil -addstore Root RAMBoostFS-Root.cer)");
-    (void)tmp;
     return ok;
 }
 
@@ -626,17 +632,19 @@ static BOOL EnableTestSigning(BOOL silent)
                 char abuf[1024]; DWORD rd = 0;
                 if (ReadFile(hf, abuf, sizeof(abuf) - 1, &rd, NULL) && rd) {
                     abuf[rd] = 0;
-                    { WCHAR wbuf[1024]; int wi = 0;
-                      for (DWORD bi = 0; bi < rd && wi < 1023; bi++)
-                          wbuf[wi++] = (wchar_t)(unsigned char)abuf[bi];
-                      wbuf[wi] = 0;
+                    { WCHAR wbuf[1024];
+                      int wn = MultiByteToWideChar(CP_OEMCP, 0, abuf, (int)rd, wbuf, 1023);
+                      if (wn <= 0) wn = MultiByteToWideChar(CP_ACP, 0, abuf, (int)rd, wbuf, 1023);
+                      wbuf[(wn > 0 && wn < 1024) ? wn : 0] = 0;
                       Fail(wbuf); }
                 }
                 CloseHandle(hf);
             }
+            DeleteFileW(outf);
             Sleep(1000);
         }
     }
+    DeleteFileW(outf);
     Fail(L"bcdedit failed 3 times - likely blocked by security software (360 etc).");
     Fail(L"Manual: exit 360, then admin cmd: bcdedit /set testsigning on, reboot.");
     return FALSE;
@@ -752,7 +760,11 @@ static BOOL InstallGuardScripts(void)
     GetModuleFileNameW(NULL, srcDir, MAX_PATH);
     { WCHAR *sl = wcsrchr(srcDir, L'\\'); if (sl) *sl = 0; }
 
-    wcscpy_s(dstDir, MAX_PATH, L"C:\\ProgramData\\RAMBoost");
+    {
+        DWORD pd = GetEnvironmentVariableW(L"ProgramData", dstDir, MAX_PATH - 16);
+        if (pd == 0 || pd >= MAX_PATH - 16) wcscpy_s(dstDir, MAX_PATH, L"C:\\ProgramData\\RAMBoost");
+        else wcscat_s(dstDir, MAX_PATH, L"\\RAMBoost");
+    }
     if (GetFileAttributesW(dstDir) == INVALID_FILE_ATTRIBUTES) {
         if (!CreateDirectoryW(dstDir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
             Fail(L"create C:\\ProgramData\\RAMBoost (guard scripts target)");
@@ -805,12 +817,15 @@ static BOOL RegisterGuardTask(LPCWSTR taskName, LPCWSTR schedule, LPCWSTR script
         Fail(L"locate schtasks.exe in the system directory - security software may hide it");
         return FALSE;
     }
-    {   int w = _snwprintf_s(cmd, ARRAYSIZE(cmd), _TRUNCATE,
+    {   WCHAR psFull[MAX_PATH];
+        if (!SysToolPath(L"WindowsPowerShell\\v1.0\\powershell.exe", psFull, MAX_PATH))
+            wcscpy_s(psFull, MAX_PATH, L"powershell.exe");
+        { int w = _snwprintf_s(cmd, ARRAYSIZE(cmd), _TRUNCATE,
             L"\"%s\" /Create /F /TN %s /SC %s /RU SYSTEM /RL HIGHEST /TR "
-            L"\"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
+            L"\"\\\"%s\\\" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
             L"-File \\\"%s\\\"\"",
-            exe, taskName, schedule, scriptPath);
-        if (w < 0) { Fail(L"schtasks command line too long (truncated) - refusing to run it"); return FALSE; } }
+            exe, taskName, schedule, psFull, scriptPath);
+          if (w < 0) { Fail(L"schtasks command line too long (truncated) - refusing to run it"); return FALSE; } } }
 
     GetTempPathW(MAX_PATH, outf);
     wcscat_s(outf, MAX_PATH, L"rb-schtasks-out.txt");
@@ -847,14 +862,15 @@ static BOOL RegisterGuardTask(LPCWSTR taskName, LPCWSTR schedule, LPCWSTR script
         char abuf[1024]; DWORD rd = 0;
         if (ReadFile(hf, abuf, sizeof(abuf) - 1, &rd, NULL) && rd) {
             abuf[rd] = 0;
-            { WCHAR wbuf[1024]; int wi = 0;
-              for (DWORD bi = 0; bi < rd && wi < 1023; bi++)
-                  wbuf[wi++] = (wchar_t)(unsigned char)abuf[bi];
-              wbuf[wi] = 0;
+            { WCHAR wbuf[1024];
+              int wn = MultiByteToWideChar(CP_OEMCP, 0, abuf, (int)rd, wbuf, 1023);
+              if (wn <= 0) wn = MultiByteToWideChar(CP_ACP, 0, abuf, (int)rd, wbuf, 1023);
+              wbuf[(wn > 0 && wn < 1024) ? wn : 0] = 0;
               Fail(wbuf); }
         }
         CloseHandle(hf);
     }
+    DeleteFileW(outf);
     return FALSE;
 }
 
@@ -1142,11 +1158,14 @@ int wmain(int argc, LPWSTR *argv)
      * 签名预检 + offline_rollback.cmd 两层。 */
     /* [88 M-5/M-6] 看门失败降级必须显式输出「本次安装无自动回滚网」，
      * SetupEngine.RunEngineAsync 会把本行原样转发到 GUI。 */
+    { WCHAR gBoot[MAX_PATH], gLogon[MAX_PATH], pdBase[MAX_PATH];
+      DWORD pdn = GetEnvironmentVariableW(L"ProgramData", pdBase, MAX_PATH - 32);
+      if (pdn == 0 || pdn >= MAX_PATH - 32) wcscpy_s(pdBase, MAX_PATH, L"C:\\ProgramData");
+      _snwprintf_s(gBoot, MAX_PATH, _TRUNCATE, L"%s\\RAMBoost\\boot_guard.ps1", pdBase);
+      _snwprintf_s(gLogon, MAX_PATH, _TRUNCATE, L"%s\\RAMBoost\\logon_disarm.ps1", pdBase);
     if (InstallGuardScripts() &&
-        RegisterGuardTask(L"RAMBoostBootGuard",   L"ONSTART",
-                          L"C:\\ProgramData\\RAMBoost\\boot_guard.ps1") &&
-        RegisterGuardTask(L"RAMBoostLogonDisarm", L"ONLOGON",
-                          L"C:\\ProgramData\\RAMBoost\\logon_disarm.ps1")) {
+        RegisterGuardTask(L"RAMBoostBootGuard",   L"ONSTART", gBoot) &&
+        RegisterGuardTask(L"RAMBoostLogonDisarm", L"ONLOGON", gLogon)) {
         HKEY h;
         DWORD seq = 0, cbSeq = sizeof(seq), type = 0, zero = 0, one = 1;
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, PARM_KEY, 0, NULL, 0,
@@ -1184,7 +1203,7 @@ int wmain(int argc, LPWSTR *argv)
         Fail(L"NO AUTOMATIC ROLLBACK NET: boot guard NOT armed (guard scripts/schtasks unavailable).");
         Fail(L"NO AUTOMATIC ROLLBACK NET: install continues with ONLY WinRE offline_rollback.cmd as fallback.");
         Fail(L"NO AUTOMATIC ROLLBACK NET: close security software and re-run the installer to restore the guard.");
-    }
+    } }
 
     wprintf(L"\n>>> DONE. Reboot ONCE to bring the filter into every volume stack\n");
     wprintf(L">>> (first mount needs one reboot; after that attach/detach is hot,\n");

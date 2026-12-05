@@ -21,8 +21,15 @@ $root  = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $setup = Join-Path $root "src\ui\installer\RAMBlockCache.Setup"
 $ctl   = Join-Path $root "src\ui\controller\RAMBlockCache.Controller"
 $pay   = Join-Path $setup "Assets\payload"
-$dotnet = "C:\Users\陈\.dotnet\dotnet.exe"
-if (-not (Test-Path $dotnet)) { $dotnet = "dotnet" }
+$dotnetCmd = Get-Command dotnet.exe -ErrorAction SilentlyContinue
+if ($dotnetCmd) { $dotnet = $dotnetCmd.Source } else {
+    $dotnetCands = @(
+        (Join-Path $env:ProgramFiles "dotnet\dotnet.exe"),
+        (Join-Path $env:LOCALAPPDATA "Microsoft\dotnet\dotnet.exe")
+    )
+    $dotnet = ($dotnetCands | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1)
+    if (-not $dotnet) { $dotnet = "dotnet" }
+}
 
 # ---- [NODE27 2026-11-06] toolchain contract (fail-closed) ------------------
 # The shipped portable runtime MUST be Node 27 (user's D:\ install) and the SPA
@@ -53,14 +60,13 @@ function Resolve-Node27 {
     }
     throw "Node 27 + npm 12.2.1 not found. Set RBC_NODE27=<path to node.exe>; refusing to package a Node 22 runtime."
 }
-$tool = Resolve-Node27
-
 if (-not (Test-Path -LiteralPath $ctl)) {
     Write-Host "== V11 native mode: delegating to setup\Build-OfflineInstallerBundle.ps1 =="
     $v11Bundle = Join-Path $root "setup\Build-OfflineInstallerBundle.ps1"
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $v11Bundle
     exit $LASTEXITCODE
 }
+$tool = Resolve-Node27
 Write-Host "== [1/4] publish controller (self-contained) =="
 & $dotnet publish $ctl -c Release -r win-x64 --self-contained true -v q
 if ($LASTEXITCODE -ne 0) { throw "controller publish failed (exit=$LASTEXITCODE)" }

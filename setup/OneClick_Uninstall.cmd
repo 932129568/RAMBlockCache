@@ -5,7 +5,7 @@ title RAMBlockCache V11.0 Uninstaller
 net session >nul 2>&1
 if %errorlevel% neq 0 (
     echo [INFO] Requesting Administrator elevation via UAC...
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
     exit /b %errorlevel%
 )
 
@@ -24,5 +24,5 @@ if %EXIT_CODE% neq 0 (
     pause
     exit /b %EXIT_CODE%
 )
-pause
+echo %* | findstr /I "Silent" >nul || pause
 exit /b 0

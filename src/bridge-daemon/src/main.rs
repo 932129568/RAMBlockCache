@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -966,7 +966,7 @@ fn sanitize_rel_path(url_path: &str) -> Option<PathBuf> {
 
 fn send_response_cached(mut stream: TcpStream, status: &str, content_type: &str, cache_control: &str, body: &[u8]) {
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nCache-Control: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nAccess-Control-Allow-Origin: http://127.0.0.1:5199\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         cache_control,
@@ -980,8 +980,37 @@ fn send_response(stream: TcpStream, status: &str, content_type: &str, body: &[u8
     send_response_cached(stream, status, content_type, "no-cache", body);
 }
 
+fn is_loopback_host_or_origin(hdr_str: &str) -> bool {
+    for line in hdr_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim();
+            let vl = v.trim();
+            if kl.eq_ignore_ascii_case("host") {
+                let host_only = vl.split(':').next().unwrap_or("");
+                if !host_only.eq_ignore_ascii_case("127.0.0.1")
+                    && !host_only.eq_ignore_ascii_case("localhost")
+                    && host_only != "[::1]"
+                {
+                    return false;
+                }
+            } else if kl.eq_ignore_ascii_case("origin") {
+                if !vl.starts_with("http://127.0.0.1")
+                    && !vl.starts_with("http://localhost")
+                    && !vl.starts_with("https://127.0.0.1")
+                    && !vl.starts_with("https://localhost")
+                    && vl != "null"
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut header_end = None;
@@ -1025,6 +1054,9 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
         return None;
     }
     let hdr_str = String::from_utf8_lossy(&raw[..hend - 4]);
+    if !is_loopback_host_or_origin(&hdr_str) {
+        return None;
+    }
     let first_line = hdr_str.lines().next()?;
     let mut parts = first_line.split_whitespace();
     let method = parts.next()?.to_string();
@@ -1136,6 +1168,7 @@ fn handle_client(
     start_time: Instant,
     web_root: &Path,
     cfg_lock: &Arc<Mutex<RuntimeConfig>>,
+    running: &Arc<AtomicBool>,
 ) {
     let Some((method, raw_path, req_body)) = read_http_request(&mut stream) else {
         return;
@@ -1144,6 +1177,12 @@ fn handle_client(
 
     if method == "OPTIONS" {
         send_response(stream, "204 No Content", "text/plain", b"");
+        return;
+    }
+
+    if method == "POST" && path_only == "/api/shutdown" {
+        running.store(false, Ordering::Release);
+        send_response(stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true,"shuttingDown":true}"#);
         return;
     }
 
@@ -1485,6 +1524,28 @@ fn handle_client(
         return;
     }
 
+    if method == "GET" && path_only == "/api/metrics" {
+        let mut stats_buf = [0u8; RB_STATS2_SIZE];
+        let ioctl_ok = send_raw_ioctl(RB2_IOCTL_STATS, &mut stats_buf).is_ok();
+        let hits = if ioctl_ok { read_u64(&stats_buf, 16) } else { 0 };
+        let misses = if ioctl_ok { read_u64(&stats_buf, 24) } else { 0 };
+        let l2_stores = if ioctl_ok { read_u64(&stats_buf, 88) } else { 0 };
+        let l2_hits = if ioctl_ok { read_u64(&stats_buf, 96) } else { 0 };
+        let uptime_s = start_time.elapsed().as_secs_f64();
+        let body = format!(
+            "# HELP rbc_uptime_seconds Daemon uptime in seconds\n# TYPE rbc_uptime_seconds gauge\nrbc_uptime_seconds {:.3}\n# HELP rbc_driver_connected Kernel driver availability (1=connected)\n# TYPE rbc_driver_connected gauge\nrbc_driver_connected {}\n# HELP rbc_avail_ram_mb Available physical RAM in MB\n# TYPE rbc_avail_ram_mb gauge\nrbc_avail_ram_mb {}\n# HELP rbc_cache_hits_total L1 cache hits\n# TYPE rbc_cache_hits_total counter\nrbc_cache_hits_total {}\n# HELP rbc_cache_misses_total L1 cache misses\n# TYPE rbc_cache_misses_total counter\nrbc_cache_misses_total {}\n# HELP rbc_l2_hits_total L2 cache hits\n# TYPE rbc_l2_hits_total counter\nrbc_l2_hits_total {}\n# HELP rbc_l2_stores_total L2 cache stores\n# TYPE rbc_l2_stores_total counter\nrbc_l2_stores_total {}\n",
+            uptime_s,
+            if ioctl_ok { 1 } else { 0 },
+            avail_mb,
+            hits,
+            misses,
+            l2_hits,
+            l2_stores
+        );
+        send_response(stream, "200 OK", "text/plain; version=0.0.4; charset=utf-8", body.as_bytes());
+        return;
+    }
+
     if method == "GET" && path_only == "/api/policy" {
         let body = format!(
             r#"{{"gameModeActive":{},"availableRamMb":{},"totalRamMb":{},"yieldThresholdMb":{},"memoryYieldTriggered":{}}}"#,
@@ -1583,9 +1644,19 @@ fn bind_with_retry(addr: &str, max_attempts: u32) -> Result<TcpListener, std::io
     Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "bind failed")))
 }
 
+const MAX_CONCURRENT_CONNS: usize = 64;
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn main() {
     let start_time = Instant::now();
     let running = Arc::new(AtomicBool::new(true));
+    let active_conns = Arc::new(AtomicUsize::new(0));
     let web_root = Arc::new(resolve_web_root());
     let cfg_lock = Arc::new(Mutex::new(RuntimeConfig::default()));
 
@@ -1602,14 +1673,24 @@ fn main() {
             std::process::exit(1);
         }
     };
-    while running.load(Ordering::Relaxed) {
+    while running.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
+                    send_response(stream, "503 Service Unavailable", "application/json; charset=utf-8", br#"{"ok":false,"error":"too_many_connections"}"#);
+                    continue;
+                }
                 let _ = stream.set_nodelay(true);
                 let st = start_time;
                 let wr = Arc::clone(&web_root);
                 let cl = Arc::clone(&cfg_lock);
-                std::thread::spawn(move || handle_client(stream, st, &wr, &cl));
+                let run_flag = Arc::clone(&running);
+                active_conns.fetch_add(1, Ordering::AcqRel);
+                let guard = ConnGuard(Arc::clone(&active_conns));
+                std::thread::spawn(move || {
+                    let _g = guard;
+                    handle_client(stream, st, &wr, &cl, &run_flag);
+                });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,

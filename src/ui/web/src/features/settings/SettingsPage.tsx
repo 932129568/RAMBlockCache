@@ -63,7 +63,7 @@ export default function SettingsPage() {
   const [rbfeat, setRbfeat] = useState<RbfeatState>(null);
   const [rbfeatBusy, setRbfeatBusy] = useState<string | undefined>(undefined);
   const loadRbfeat = (): void => {
-    fetch('/rb/rbfeat')
+    fetch('/rb/rbfeat', { signal: AbortSignal.timeout(8000) })
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
@@ -84,6 +84,7 @@ export default function SettingsPage() {
   const setFlag = (name: string, on: boolean) => {
     setRbfeatBusy(name);
     fetch('/rb/rbfeat', {
+      signal: AbortSignal.timeout(8000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name, on }),
@@ -196,7 +197,9 @@ export default function SettingsPage() {
   const bootCfgQuery = useQuery({
     queryKey: ['rb', 'bootcfg'],
     queryFn: async () => {
-      const r = await fetch('/rb/bootcfg');
+      const r = await fetch('/rb/bootcfg', { signal: AbortSignal.timeout(8000) }).catch((e: unknown) => {
+        throw new Error(`读取开机策略失败：${e instanceof Error ? e.message : String(e)}`);
+      });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return (await r.json()) as { AutoAttach: number; ResumeOnBoot: number; ResumeLetters: string };
     },

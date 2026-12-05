@@ -113,8 +113,14 @@ export function LogPanel({
     arr.sort((a, b) => {
       const av = a[sort.key];
       const bv = b[sort.key];
-      const c =
-        typeof av === 'string' && typeof bv === 'string' ? av.localeCompare(bv) : Number(av) - Number(bv);
+      let c = 0;
+      if (typeof av === 'string' && typeof bv === 'string') {
+        c = av.localeCompare(bv);
+      } else {
+        const na = Number(av);
+        const nb = Number(bv);
+        c = (Number.isFinite(na) ? na : 0) - (Number.isFinite(nb) ? nb : 0);
+      }
       return sort.desc ? -c : c;
     });
     return arr;
@@ -138,7 +144,11 @@ export function LogPanel({
         <select
           aria-label="日志级别筛选"
           value={String(levelFilter)}
-          onChange={(e) => setLevelFilter(e.target.value === 'all' ? 'all' : Number(e.target.value))}
+          onChange={(e) => {
+            if (e.target.value === 'all') { setLevelFilter('all'); return; }
+            const parsed = Number(e.target.value);
+            if (Number.isFinite(parsed)) setLevelFilter(parsed);
+          }}
           className="rbc-input text-xs"
         >
           <option value="all">全部级别</option>
@@ -330,7 +340,7 @@ export function ArchivePanel({
         </p>
       ) : (
         <ul className="mb-3 flex flex-wrap gap-2" aria-label="落盘日志文件列表">
-          {files!.map((f) => (
+          {(files ?? []).map((f) => (
             <li key={f.name}>
               <button
                 type="button"

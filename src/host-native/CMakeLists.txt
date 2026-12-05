@@ -52,8 +52,8 @@ target_link_libraries(RAMBlockCacheHost PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(RAMBlockCacheHost PRIVATE /W4 /permissive- /EHsc /utf-8 /O2)
-    target_link_options(RAMBlockCacheHost PRIVATE /MANIFESTUAC:"level='asInvoker' uiAccess='false'")
+    target_compile_options(RAMBlockCacheHost PRIVATE /W4 /permissive- /EHsc /utf-8 /O2 /GS /guard:cf /SDL)
+    target_link_options(RAMBlockCacheHost PRIVATE /MANIFESTUAC:"level='asInvoker' uiAccess='false'" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF /CETCOMPAT)
 endif()
 
 find_program(FXC_EXECUTABLE fxc.exe HINTS

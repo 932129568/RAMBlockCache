@@ -137,11 +137,21 @@ internal static class Program
             ?? throw new MissingMemberException("RbVolumeList");
         object volumes = Activator.CreateInstance(listType) ?? throw new MissingMemberException("RbVolumeList.ctor");
         SetMember(service, "VolumeListProvider", new Func<object>(() => { volumeQueries++; return volumes; }));
-        service.GlobalSampled += sample => { globalEvents++; Assert(sample.Scope == StatsScope.EngineGlobal && sample.HasMetrics, "invalid global sample"); };
-        service.VolumeSampled += sample => { volumeEvents++; Assert(sample.Scope == StatsScope.VolumeState && !sample.HasMetrics, "volume must not carry fake metrics"); };
-        Invoke(service, "PollOnce");
-        Assert(engineQueries == 1 && volumeQueries == 1, $"queries={engineQueries}/{volumeQueries}");
-        Assert(globalEvents == 1 && volumeEvents == 2, $"events={globalEvents}/{volumeEvents}");
+        Action<StatsSample> onGlobal = sample => { globalEvents++; Assert(sample.Scope == StatsScope.EngineGlobal && sample.HasMetrics, "invalid global sample"); };
+        Action<StatsSample> onVolume = sample => { volumeEvents++; Assert(sample.Scope == StatsScope.VolumeState && !sample.HasMetrics, "volume must not carry fake metrics"); };
+        service.GlobalSampled += onGlobal;
+        service.VolumeSampled += onVolume;
+        try
+        {
+            Invoke(service, "PollOnce");
+            Assert(engineQueries == 1 && volumeQueries == 1, $"queries={engineQueries}/{volumeQueries}");
+            Assert(globalEvents == 1 && volumeEvents == 2, $"events={globalEvents}/{volumeEvents}");
+        }
+        finally
+        {
+            service.GlobalSampled -= onGlobal;
+            service.VolumeSampled -= onVolume;
+        }
         return Task.CompletedTask;
     }
 
@@ -248,7 +258,8 @@ internal static class Program
         EnsureWpfResources();
         var bar = new StateBar();
         string? destination = null;
-        bar.NavigateRequested += page => destination = page;
+        Action<string> onNav = page => destination = page;
+        bar.NavigateRequested += onNav;
         var host = new Window { Width = 800, Height = 600, Content = bar, ShowInTaskbar = false, ShowActivated = false };
         host.Show();
         var segDriver = GetNamed<Border>(bar, "SegDriver");
@@ -261,6 +272,7 @@ internal static class Program
         Assert(destination == "诊断", $"Enter destination={destination ?? "null"}");
         Assert(segDriver.Focusable && segRisk.Focusable, "status segments must be keyboard focusable");
         Assert(AutomationProperties.GetName(segRisk).Contains("风险", StringComparison.Ordinal), "risk automation name missing");
+        bar.NavigateRequested -= onNav;
 
         bool original = Motion.IsReducedMotion;
         try
@@ -353,8 +365,13 @@ internal static class Program
         SetBackingField(drive, "Mounted", true);
         drive.UpdateAccel(new List<VolumeAccel> { new() { Letter = 'E', State = 1, Reason = 0 } });
         var changed = new HashSet<string>(StringComparer.Ordinal);
-        drive.PropertyChanged += (_, e) => { if (e.PropertyName is not null) changed.Add(e.PropertyName); };
-        drive.UpdateAccel(new List<VolumeAccel> { new() { Letter = 'E', State = 0, Reason = 8 } });
+        System.ComponentModel.PropertyChangedEventHandler onChanged = (_, e) => { if (e.PropertyName is not null) changed.Add(e.PropertyName); };
+        drive.PropertyChanged += onChanged;
+        try
+        {
+            drive.UpdateAccel(new List<VolumeAccel> { new() { Letter = 'E', State = 0, Reason = 8 } });
+        }
+        finally { drive.PropertyChanged -= onChanged; }
         Assert(drive.IsBypass && drive.BadgeText == "就绪", "bypass state must be computed from VOLSTATUS");
         string[] dependent =
         {
@@ -372,11 +389,12 @@ internal static class Program
         SetBackingField(drive, "Mounted", true);
         var notifications = new HashSet<string>(StringComparer.Ordinal);
         int notificationCount = 0;
-        drive.PropertyChanged += (_, args) =>
+        System.ComponentModel.PropertyChangedEventHandler onProp = (_, args) =>
         {
             notificationCount++;
             if (args.PropertyName is not null) notifications.Add(args.PropertyName);
         };
+        drive.PropertyChanged += onProp;
         drive.UpdateAccel(new List<VolumeAccel> { new() { Letter = 'E', State = 1, Reason = 0 } });
         notifications.Clear();
         drive.UpdateAccel(new List<VolumeAccel> { new() { Letter = 'E', State = 0, Reason = 7 } });
@@ -400,6 +418,7 @@ internal static class Program
         notifications.Clear();
         notificationCount = 0;
         drive.UpdateAccel(new List<VolumeAccel> { new() { Letter = 'E', State = 1, Reason = 0 } });
+        drive.PropertyChanged -= onProp;
         Assert(notificationCount == 0 && notifications.Count == 0, "identical VOLSTATUS must not notify");
         return Task.CompletedTask;
     }

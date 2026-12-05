@@ -153,7 +153,8 @@ def main() -> int:
     for _cand in (TS_SETTINGS, TS_SETTINGS_SCHEMA):
         try:
             _ctxt = read(_cand)
-        except OSError:
+        except OSError as exc:
+            print(f'[WARN] skipped unreadable candidate {_cand}: {exc}', file=sys.stderr)
             continue
         for _m in re.finditer(r"BLOCK_SIZES\s*(?::[^=]+)?=\s*\[([^\]]+)\]", _ctxt):
             _bs_hits.append((_cand, _m))

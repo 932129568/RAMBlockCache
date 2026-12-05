@@ -1128,15 +1128,16 @@ def _driver_define_values():
     for p in list(DRV.glob("*.c")) + list(DRV.glob("*.h")):
         try:
             txt = strip_comments_keep_lines(p.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
+        except OSError as exc:
+            print(f'[WARN] unreadable driver file {p}: {exc}', file=sys.stderr)
             continue
         for m in re.finditer(
                 r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+"
                 r"(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*[ \t]*$", txt, re.M):
             try:
                 vals[m.group(1)] = int(m.group(2), 0)
-            except ValueError:
-                pass
+            except ValueError as exc:
+                print(f'[WARN] unparseable define {m.group(1)}={m.group(2)}: {exc}', file=sys.stderr)
     return vals
 
 

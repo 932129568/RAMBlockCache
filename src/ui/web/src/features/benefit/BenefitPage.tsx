@@ -76,7 +76,8 @@ export default function BenefitPage() {
   const heatData: Array<[number, number, number]> = [];
   if (lastActive) {
     lastActive.stripeRate.forEach((v, i) => {
-      heatData.push([Math.floor(i / 8), i % 8, Number(v.toFixed(2))]);
+      const safeVal = Number.isFinite(v) ? Number(v.toFixed(2)) : 0;
+      heatData.push([Math.floor(i / 8), i % 8, Number.isFinite(safeVal) ? safeVal : 0]);
     });
   }
   const heatMax = heatData.length ? Math.max(...heatData.map((d) => d[2])) : 1;
@@ -315,14 +316,14 @@ export default function BenefitPage() {
                         {
                           name: '总写',
                           type: 'line',
-                          data: history.map((s) => Number(s.writeMBps.toFixed(2))),
+                          data: history.map((s) => (Number.isFinite(s.writeMBps) ? Math.round(s.writeMBps * 100) / 100 : 0)),
                           showSymbol: false,
                           lineStyle: { color: tok('--rbc-chart-2') },
                         },
                         {
                           name: '进缓存',
                           type: 'line',
-                          data: history.map((s) => Number(s.cachedWriteMBps.toFixed(2))),
+                          data: history.map((s) => (Number.isFinite(s.cachedWriteMBps) ? Math.round(s.cachedWriteMBps * 100) / 100 : 0)),
                           showSymbol: false,
                           lineStyle: { color: tok('--rbc-chart-1') },
                         },

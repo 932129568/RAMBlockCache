@@ -71,10 +71,14 @@ export default function VolumesPage() {
   const l2Query = useQuery<L2Config | null>({
     queryKey: ['rb', 'l2-owner'],
     queryFn: async () => {
-      const res = await fetch('/rb/rbfeat');
-      if (!res.ok) return null;
-      const data = (await res.json()) as { l2?: string };
-      return parseL2Config(String(data.l2 ?? ''));
+      try {
+        const res = await fetch('/rb/rbfeat', { signal: AbortSignal.timeout(8000) });
+        if (!res.ok) return null;
+        const data = (await res.json()) as { l2?: string };
+        return parseL2Config(String(data.l2 ?? ''));
+      } catch {
+        return null;
+      }
     },
     staleTime: Infinity,
     retry: 0,

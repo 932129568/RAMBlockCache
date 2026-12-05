@@ -6,15 +6,17 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 313**
+> **下一个可用编号 = 314**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 11:50 → 见 §0.25**：11.0.301 覆盖已落地，包内 **1 处蓝屏级缺陷
-> （`RbL2RecPut` 自递归）+ 1 处 ~1 MB 泄漏**已修；`BUILD OK` + `ALL GATES PASS`；
-> **驱动未签名 / 未部署 / 未上机**。必须做的第一件事是判定 §0.25 的 **J-1**（预取语义）。
+> **最新状态 = 2026-12-05 12:30 → 见 §0.26**：11.0.302 覆盖（**24 项安全/健壮性加固**）已落地，
+> `-Target all` OK + `ALL GATES PASS`。**包名 302，但版本号仍是 11.0.300**（见 §0.26）。
+> 仍待用户判定 **J-1**（`rbio.c` 命中路径不喂预取器）。
+>
+> **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归（蓝屏级）/ 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
 
@@ -1332,6 +1334,56 @@ WriteReq=236 WriteBytes=1,455,104 DirtyBytes=0 WriteBackMode=0
    thermal 有 `|| RB2F_THERMAL` 兜住不受影响。要保留原语义就把它改回无条件调用。
 2. 要取运行时证据：签名（三锚点同步）→ `RB-v11-sign-deploy.cmd` 自提权（**一次 UAC**）→ **一次重启** → 验 5 项。
 3. **J-2 不得当结论**：4K 读走 L2 时每次读 64 KB 记录（读放大 16×），净收益必须实测。
+
+---
+
+## §0.26 v11.0.302 覆盖：24 项安全/健壮性加固（2026-12-05 12:30）
+
+**§1 与 §0.25 的「下一步」已被本节取代。** 完整报告 =
+`deliverables/313-v11-0-302-overwrite-security-hardening-2026-12-05.md`
+
+### 覆盖：24 个（455 一致 / 0 缺失）
+
+| 分组 | 要点 |
+|---|---|
+| 部署/安装（7） | 证书按指纹去重 + 补 TrustedPublisher；manifest 拒 `..`/绝对路径；zip 解包前缀越界校验；计划任务删除 COM 兜底；**`Copy-DirWithRetry` 根治 `-LiteralPath` 通配符坑（报告 310 的 I-4）**；部署后校验 host/daemon 存在；5199 占用者清理 |
+| daemon（1） | **`is_loopback_host_or_origin` = DNS rebinding 防护**；`nosniff`/`X-Frame-Options: DENY`/`no-referrer`；读写各 5 s 超时；新增 `/api/shutdown`、`/api/metrics` |
+| 原生宿主（2） | CMake 加 `/GS /guard:cf /SDL /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF /CETCOMPAT`；WebView2 初始化失败两条 MessageBox |
+| **内核（1）** | `cache_flush.c` **唯一改动**：`(int)eng->teardown_discard` → `eng->teardown_discard ? 1 : 0`，分支语义不变 |
+| 门禁（4） | `assert (...) ` → `if not (...): sys.exit(1)`（**`python -O` 会剥离 assert ⇒ 门禁静默失效**）；另 3 个 `except: pass` → 打 `[WARN]` |
+| 前端（7） | fetch 全加 `AbortSignal.timeout(8000)`；`Number.isFinite` 兜 NaN；`files!` → `files ?? []`；测试事件 `+=` 补 `-=` |
+
+### 🔴 包名 302 ≠ 版本号
+
+`version.h` = `10.4.1.300`、`Cargo.toml` / `package.json` = `11.0.300`、INF `DriverVer` = `10.4.1.300`。
+**本包不含版本号升级**。`/api/health` 若显 `11.0.300` 是正确值，不是漏改。
+
+### 排除的 3 个"新增"
+
+包内 `gitattributes` / `gitignore` / `github/` —— 打包工具剥掉了前导点，内容与仓库点文件
+（`.gitattributes` 226 B / `.gitignore` 5,447 B / `.github/workflows/ci.yml` 13,877 B）逐字节相同。
+落地会在仓库根造 3 个无点垃圾文件，**已排除**。打包工具缺陷**未修**（不在本次范围）。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `-Target all` | **`BUILD TARGET 'all' OK`**（8 目标全过） |
+| `-Target gates` | **`ALL GATES PASS`**（跑两次） |
+| 驱动（未签名） | `713118c1…` / 204,800 B |
+| `dist\RAMBlockCache.sys` | 未动：`06e54eb1…` / 207,072 B / Valid |
+| 编码契约 | `.ps1` BOM+全 CRLF；`.cmd` 无 BOM+全 CRLF+纯 ASCII —— 4 文件全符 |
+
+### 观察项
+
+- **O-1** `OneClick_Install.cmd` 提权分支去掉 `-ArgumentList '%*'` ⇒ 静默参数链断开（`findstr Silent` 在提权分支拿不到），实际路径由 SetupEngine 以管理员启动，少走该分支。
+- **O-2** 安装器强杀 5199 端口占用者（仅排除 PID ≤ 4）。
+- **O-3** `Origin: null` 放行（供 `file://` 页面；跨源无法伪造）。
+
+### 下一步
+
+1. **J-1 仍未定**（312 遗留）：`rbio.c` 命中路径不喂 `RbPrefStream`。本包未动 `rbio.c`，**维持现状**。
+2. 签名 + 部署 + 一次重启 —— 见 §0.27。
 
 ---
 

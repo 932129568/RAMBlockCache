@@ -232,7 +232,7 @@ expand_done:
             seg_len+=rlen; j++;
         }
         {
-            int teardown = (int)eng->teardown_discard;
+            int teardown = eng->teardown_discard ? 1 : 0;
             int revalidated, wb_rc = 0, ok;
             /* [FIX WS-RACE-2] 落盘前 gen 复检：stage 与锁外 writeback 之间缓存
              * 可能已被并发写/失效改动（吸收升 dseq / 直写后失效升 dseq / 恢复

@@ -36,8 +36,10 @@ public static class InstallDetector
         catch { }
         try
         {
-            if (File.Exists(Path.Combine(installDir, "RAMBlockCache.Controller.exe"))) bits.Add("程序目录存在");
-            if (File.Exists(@"C:\Windows\System32\drivers\RAMBlockCache.sys")) bits.Add("驱动文件存在");
+            if (File.Exists(Path.Combine(installDir, "RAMBlockCacheHost.exe")) ||
+                File.Exists(Path.Combine(installDir, "rbc-bridge-daemon.exe")) ||
+                File.Exists(Path.Combine(installDir, "RAMBlockCache.Controller.exe"))) bits.Add("程序目录存在");
+            if (File.Exists(Path.Combine(Environment.SystemDirectory, "drivers", "RAMBlockCache.sys"))) bits.Add("驱动文件存在");
         }
         catch { }
         var reg = Path.Combine(installDir, "install.json");
@@ -182,7 +184,8 @@ public sealed class SetupEngine
             }
             catch (Exception ex) { SetupLog.Warn($"kill bridge node PID failed: {ex.Message}"); }
         }
-        foreach (var pn in new[] { "RAMBlockCache.Controller", "RAMBlockCache-Setup" })
+        StopBridgeServiceBestEffort(line);
+        foreach (var pn in new[] { "RAMBlockCacheHost", "rbc-bridge-daemon", "RAMBlockCache.Controller", "RAMBlockCache-Setup" })
         {
             foreach (var p in System.Diagnostics.Process.GetProcessesByName(pn))
             {
@@ -204,7 +207,7 @@ public sealed class SetupEngine
             var wcOld = Path.Combine(opts.InstallDir, "webconsole");
             if (Directory.Exists(wcOld))
             {
-                Directory.Delete(wcOld, recursive: true);
+                TryDeleteDir(wcOld);
                 line.Report("      已清理旧 Web 控制台目录（覆盖安装）");
             }
         }
@@ -251,9 +254,12 @@ public sealed class SetupEngine
                     }
                     if (staleCount > 0) line.Report($"      已清理旧控制器文件（{staleCount} 项，按 controller.zip 新清单）");
                 }
+                var fullDestRoot = Path.GetFullPath(destDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 foreach (var entry in archive.Entries)
                 {
-                    var target = Path.Combine(destDir, entry.FullName);
+                    var target = Path.GetFullPath(Path.Combine(destDir, entry.FullName));
+                    if (!target.StartsWith(fullDestRoot, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException($"压缩包路径越界：{entry.FullName}");
                     var tDir = Path.GetDirectoryName(target);
                     if (!string.IsNullOrEmpty(tDir)) Directory.CreateDirectory(tDir);
                     if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\")) continue;
@@ -559,15 +565,8 @@ public sealed class SetupEngine
             }
             foreach (var task in new[] { "RAMBoostBootGuard", "RAMBoostLogonDisarm", "RAMBlockCacheBridge" })
             {
-                try
-                {
-                    var psi = new System.Diagnostics.ProcessStartInfo("schtasks", $"/Delete /TN {task} /F")
-                    { UseShellExecute = false, CreateNoWindow = true };
-                    using var p = System.Diagnostics.Process.Start(psi);
-                    p?.WaitForExit(30000);
-                    if (p?.ExitCode == 0) line.Report($"      计划任务已删除：{task}");
-                }
-                catch { /* 任务不存在/schtasks 不可用：次要路径，不影响卸载结论 */ }
+                if (DeleteScheduledTaskWithComFallback(task))
+                    line.Report($"      计划任务已删除：{task}");
             }
             line.Report("      武装基线已清零（FilterArmed/BootFailCount 等）");
         }
@@ -590,6 +589,15 @@ public sealed class SetupEngine
          * 的 node，绝不动用户其它 Node 进程（与安装期同口径）。 */
         try
         {
+            StopBridgeServiceBestEffort(line);
+            foreach (var pn in new[] { "RAMBlockCacheHost", "rbc-bridge-daemon" })
+            {
+                foreach (var p in System.Diagnostics.Process.GetProcessesByName(pn))
+                {
+                    try { p.Kill(entireProcessTree: true); p.WaitForExit(3000); line.Report($"      已结束进程 {pn} (PID {p.Id})"); }
+                    catch { }
+                }
+            }
             foreach (var p in System.Diagnostics.Process.GetProcessesByName("node"))
             {
                 try
@@ -742,7 +750,10 @@ public sealed class SetupEngine
         k.SetValue("DisplayName", "RAMBlockCache", RegistryValueKind.String);
         k.SetValue("DisplayVersion", AppInfo.Version, RegistryValueKind.String);
         k.SetValue("Publisher", "RAMBoostFS", RegistryValueKind.String);
-        k.SetValue("DisplayIcon", Path.Combine(installDir, "RAMBlockCache.Controller.exe"), RegistryValueKind.String);
+        var iconExe = File.Exists(Path.Combine(installDir, "RAMBlockCacheHost.exe"))
+            ? Path.Combine(installDir, "RAMBlockCacheHost.exe")
+            : Path.Combine(installDir, "RAMBlockCache.Controller.exe");
+        k.SetValue("DisplayIcon", iconExe, RegistryValueKind.String);
         k.SetValue("InstallLocation", installDir, RegistryValueKind.String);
         k.SetValue("UninstallString", $"\"{exe}\" /Uninstall", RegistryValueKind.String);
         k.SetValue("NoModify", 1, RegistryValueKind.DWord);
@@ -803,16 +814,65 @@ public sealed class SetupEngine
         sc.Save();
     }
 
-    /// <summary>尽力删除目录（只读/占用文件不抛；逐文件兜底）。</summary>
+    private static void StopBridgeServiceBestEffort(IProgress<string> line)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("sc.exe", "stop RBCBridgeDaemon")
+            { UseShellExecute = false, CreateNoWindow = true };
+            using var p = System.Diagnostics.Process.Start(psi);
+            p?.WaitForExit(8000);
+            if (p?.ExitCode == 0) line.Report("      已停止桥接服务 RBCBridgeDaemon");
+        }
+        catch { }
+    }
+
+    private static bool DeleteScheduledTaskWithComFallback(string taskName)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("schtasks", $"/Delete /TN {taskName} /F")
+            { UseShellExecute = false, CreateNoWindow = true };
+            using var p = System.Diagnostics.Process.Start(psi);
+            if (p != null && p.WaitForExit(15000) && p.ExitCode == 0) return true;
+        }
+        catch { }
+        try
+        {
+            var t = Type.GetTypeFromProgID("Schedule.Service");
+            if (t == null) return false;
+            dynamic svc = Activator.CreateInstance(t)!;
+            svc.Connect();
+            dynamic root = svc.GetFolder("\\");
+            root.DeleteTask(taskName, 0);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>尽力删除目录（清除只读属性 + 3 次退避重试 + 逐文件兜底）。</summary>
     private static void TryDeleteDir(string dir)
     {
-        try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); }
-        catch
+        if (!Directory.Exists(dir)) return;
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            foreach (var f in Directory.GetFiles(dir))
+            try
             {
-                try { File.Delete(f); } catch { }
+                foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                {
+                    try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
+                }
+                Directory.Delete(dir, recursive: true);
+                return;
             }
+            catch
+            {
+                Thread.Sleep(250 * (attempt + 1));
+            }
+        }
+        foreach (var f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+        {
+            try { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } catch { }
         }
     }
 

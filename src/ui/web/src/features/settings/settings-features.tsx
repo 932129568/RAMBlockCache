@@ -126,6 +126,7 @@ export function L2Manager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: () 
   const call = (op: string) => {
     setBusy(true);
     fetch('/rb/l2', {
+      signal: AbortSignal.timeout(8000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ op, letter, gb }),
@@ -211,6 +212,7 @@ export function ExclManager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: (
   const call = (op: string, extra?: Record<string, unknown>, targetName?: string) => {
     setBusy(true);
     fetch('/rb/excl', {
+      signal: AbortSignal.timeout(8000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ op, name: targetName ?? name, ...extra }),

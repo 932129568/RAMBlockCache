@@ -108,7 +108,8 @@ static int RbBenchReadPass(HANDLE hAligned, HANDLE hTail,
     }
     /* 尾部非对齐：降级缓冲读（ioMode 标注 tail-buffered，不伪装全对齐） */
     if (alignedEnd < size) {
-        DWORD want = (DWORD)(size - alignedEnd);
+        uint64_t tailRem = size - alignedEnd;
+        DWORD want = (tailRem <= 0xFFFFFFFFULL) ? (DWORD)tailRem : 0xFFFFFFFFU;
         DWORD got = 0;
         LARGE_INTEGER tailSeek;
         tailSeek.QuadPart = (LONGLONG)alignedEnd;
@@ -181,7 +182,7 @@ static int CliFlushFileRange(wchar_t letter, const char *path, uint64_t size,
     {
         uint64_t prevVcn = (uint64_t)out->StartingVcn.QuadPart;
         int sparse = 0;
-        int n = (int)out->ExtentCount;
+        int n = (out->ExtentCount <= (DWORD)RB_BENCH_EXTENT_MAX) ? (int)out->ExtentCount : RB_BENCH_EXTENT_MAX;
         int failedStatus = 0;
         *pExtentCount = n;
         for (i = 0; i < n; i++) {

@@ -154,10 +154,13 @@ export function useLiquidGlassPointer(rootRef: RefObject<HTMLElement | null>) {
             if (!s) return null;
             const alphas = Array.from(
               (s.backgroundImage || '').matchAll(/rgba?\([^)]*?,\s*([0-9.]+)\s*\)/g),
-              (m) => Number(m[1]),
-            );
+              (m) => Number.parseFloat(m[1] ?? '0'),
+            ).filter((n) => Number.isFinite(n));
             const own = s.backgroundColor.match(/rgba?\([^)]*?,\s*([0-9.]+)\s*\)/);
-            if (own) alphas.push(Number(own[1]));
+            if (own) {
+              const parsedOwn = Number.parseFloat(own[1] ?? '0');
+              if (Number.isFinite(parsedOwn)) alphas.push(parsedOwn);
+            }
             return alphas.length > 0 ? Math.max(...alphas) : 0;
           };
 
@@ -165,7 +168,8 @@ export function useLiquidGlassPointer(rootRef: RefObject<HTMLElement | null>) {
           // 但三项都必须参与 —— 只看 scrim 会漏掉"填充太实"这条路径。
           const scrimA = (() => {
             const m = docEl.style.getPropertyValue('--rbc-layer-host-scrim').match(/([0-9.]+)\s*\)/);
-            return m ? Number(m[1]) : 0.06;
+            const parsed = m ? Number.parseFloat(m[1] ?? '0.06') : 0.06;
+            return Number.isFinite(parsed) ? parsed : 0.06;
           })();
           const secA = maxAlpha(section);
           const cardA = maxAlpha(card);
@@ -187,9 +191,9 @@ export function useLiquidGlassPointer(rootRef: RefObject<HTMLElement | null>) {
             // 缺失记字符串，避免被下游当成数值 0
             sectionAlpha: secA === null ? 'MISSING' : secA,
             cardAlpha: cardA === null ? 'MISSING' : cardA,
-            composited: composited === null ? 'MISSING' : Number(composited.toFixed(3)),
+            composited: composited === null ? 'MISSING' : Math.round(composited * 1000) / 1000,
             transmittance:
-              composited === null ? 'MISSING' : Number((1 - composited).toFixed(3)),
+              composited === null ? 'MISSING' : Math.round((1 - composited) * 1000) / 1000,
           };
         } catch {
           probe = { error: 'probe failed' };

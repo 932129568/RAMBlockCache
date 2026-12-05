@@ -6,22 +6,22 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 315**
+> **下一个可用编号 = 316**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 15:00 → 见 §0.31**：303 覆盖包是**第一个零回退的干净包**
-> （`TOOL_EXIT=0`），采了 3 处真改；**L-2 已真机闭合**（`/api/health` 与 `/api/stats`
-> 双 `11.0.300`，`L2_VERDICT=PASS`）。
-> **但读缓存零参与（314）仍未解决** —— 303 没动 `rbio.c`/`rbio_worker.c`/`cache_read.c`。
+> **最新状态 = 2026-12-05 15:35 → 见 §0.32**：**内核崩溃事故** —— `CachePagingIo=1` 必现
+> `0xA (IRQL_NOT_LESS_OR_EQUAL)`：IRQL 2 读 paged 地址 `0xFFFFAB0D00000000`，已回退为 0。
+> ⇒ **读缓存这条路在架构上是断的**（关着＝读缓存不存在，开着＝必崩）。
+> 分析报告 = `deliverables/315-paging-io-bsod-2026-12-05.md`。**本轮未改任何代码。**
 >
-> **（2026-12-05 14:20 → §0.30）** 全功能测试：用户态全通，但读缓存零参与，13.18× 来自 OS 页缓存。
+> **（2026-12-05 15:00 → §0.31）** 303 包零回退；**L-2 已真机闭合**（health+stats 双 11.0.300）。
+> **（2026-12-05 14:20 → §0.30）** 全功能测试：用户态全通，读缓存零参与。
 > **（2026-12-05 14:05 → §0.29）** BootGuard disarm 缺陷已修且真机验证通过（六项判据）。
 > **（2026-12-05 13:30 → §0.28）** 覆盖包回退事故 + `tools/overwrite_pkg_diff.py` + `AGENTS §8`。
 > **（2026-12-05 12:35 → §0.27）** 签名部署 + setup 离线包。
-> **（2026-12-05 12:30 → §0.26）** 11.0.302 覆盖。**包名 302，版本号仍 11.0.300**。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -1736,6 +1736,66 @@ L2_VERDICT      = PASS
 5. `FilterArmed` 路径分裂（`deploy.ps1` 写 `Parameters\`，`boot_guard.ps1:68` 写服务键根）。
 6. `Parameters` 在安装后被重置为 4 个基线值，责任方仍未定位。
 7. **J-1 仍未定**（312 遗留）：`rbio.c` 命中路径不喂 `RbPrefStream`。
+
+---
+
+## §0.32 **内核崩溃事故**：`CachePagingIo=1` 必现 0xA（2026-12-05 15:28）
+
+完整分析与 dump 取证 = `deliverables/315-paging-io-bsod-2026-12-05.md`
+
+### 事故
+
+15:24 测试者把 `CachePagingIo` 0→1（`SET_CONFIG` 精确只改该字段），15:26 读 200 MB → **蓝屏**。
+15:28:12 重启，用户已改回 0。
+
+**dump 解析（`DUMP_HEADER64`）**：
+
+```
+BugCheckCode = 0x0A (IRQL_NOT_LESS_OR_EQUAL)
+P1 = 0xFFFFAB0D00000000   <- 内核 paged 区域，低 32 位全 0（截断指纹）
+P2 = 2                    <- DISPATCH_LEVEL
+P3 = 0                    <- 读
+P4 = 0xFFFFF8057194567D   <- FAULTING_MODULE nt 基址 0xFFFFF80571700000，偏移 0x24567D
+```
+
+dump 文件：`C:\Windows\Minidump\120526-32906-01.dmp` 6,464,220 B / `3D0FF4F5…`；
+另有 `MEMORY.DMP` 3,084,477,619 B（**未分析**）。
+
+### 结论：读缓存这条路在架构上是断的
+
+| 配置 | 结果 |
+|---|---|
+| `CachePagingIo=0`（默认/当前） | 普通文件读全是分页 IO ⇒ **全部透传 ⇒ 读缓存不存在** |
+| `CachePagingIo=1` | **2 分钟内必崩**（IRQL 2 读 paged 地址） |
+
+`rbio.c:446` 的注释早已写明「**根因未定位**，先移出爆炸半径」——本次是可复现的暴露，不是偶发。
+
+### 候选根因（并列，未排他，未定位到函数/行）
+
+- **H1 paged-at-DISPATCH**：`rbattach.c:65` 的 `POOL_FLAG_PAGED` 注册表字符串副本（`ResumeLetters` 等）
+  在 DISPATCH 级被触及。驱动其余 pool 全为 `POOL_FLAG_NON_PAGED`。
+- **H2 指针 32 位截断**：P1 低 32 位全 0 是截断的典型指纹。
+- 崩溃指令在 ntoskrnl（`FAULTING_MODULE=nt`）⇒ 是**调用方传错参数**，不是系统自身缺陷。
+
+### 证据缺口（为何没出栈）
+
+`STACK_TEXT` 空 + 无 ntoskrnl 符号（`IMAGE_NAME: ntoskrnl.wrong.symbols.exe`）。
+我们的 PDB（`src\driver\x64\Release\RAMBlockCache.pdb` 1,167,360 B）可用但栈里无可解析帧。
+**补齐路径**：分析 3 GB `MEMORY.DMP`（需联网符号）/ 在 `:451` 后记录 IRQL / Debug 构建加断言。
+
+### 态度
+
+**本次未改一行代码**（用户要求「只分析」）。上一轮"开启 `CachePagingIo` 验证读缓存"是危险操作，
+在主力机上直接开启未验证的内核路径属判断错误 —— 后续任何复现必须在可回滚环境进行。
+
+### 待办（更新）
+
+1. **读缓存**：在修掉 paged-at-DISPATCH 之前**不可开启**，产品不具备读加速能力。
+2. 分析 `MEMORY.DMP` 补齐栈（需联网符号服务器）。
+3. 安装器 `reboot` 后 `CachePagingIo` 必须保持 0（默认已是）。
+4. 客户机签名策略（`TestSigned=1` + 家庭版 + Secure Boot）仍是下一个坎。
+5. `Parameters` 安装后被重置为基线值，责任方未定位。
+6. `FilterArmed` 路径分裂（`deploy.ps1` 写 `Parameters\`，`boot_guard.ps1:68` 写服务键根）。
 
 ---
 

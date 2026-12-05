@@ -351,16 +351,15 @@ $trg2.Repetition.Duration = "P3650D"
 | **304 状态** | ❌ **未修** |
 | **还差什么** | 建议改法（未实施）：`DecodeConfig` 先读现值再覆盖；或协议层把 `ReadCacheEnabled`/`WriteCacheEnabled` 标为必填，缺失即返回错误。**UI 传完整 `RbConfig` 所以不踩，脚本/第三方必踩** |
 
-### 2.9 P2-2 — `FilterArmed` 路径分裂
+### 2.9 P2-2 — `FilterArmed` 路径分裂 —— **【已核实：本项为误判，见更正说明】**
 
 | 项 | 内容 |
 |---|---|
-| **现象** | 同一个值写在两个不同注册表位置 |
-| **证据** | `deploy.ps1` 写 `Parameters\FilterArmed`；`boot_guard.ps1:68` 写**服务键根** `$svc\FilterArmed`；驱动读 `Parameters\FilterArmed` |
-| **根因机理** | `boot_guard.ps1` 的 `$svc` 是服务键（`HKLM\...\Services\RAMBlockCache`），不是 `Parameters` 子键。所以 guard 的"清零"落在驱动**不看**的位置 ⇒ 清零可能不生效 |
-| **为什么危险** | guard 的清零是"解除武装"的手段。如果清零没生效，驱动仍认为武装中 ⇒ boot loop 保护判据失真 |
-| **304 状态** | ❌ **未修** |
-| **还差什么** | 统一写入位置（以驱动读取的位置为准，即 `Parameters\`） |
+| **原判断** | `deploy.ps1` 写 `Parameters\FilterArmed`；`boot_guard.ps1:68` 写服务键根 `$svc\FilterArmed`；驱动读 `Parameters\FilterArmed` ⇒ 路径分裂 |
+| **更正（2026-12-05 16:50，由 306 §1 U-5 触发复查）** | **不成立。** `boot_guard.ps1:9` 的定义是<br>`$svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache\Parameters'`<br>**它本身就含 `Parameters`**。所以 `:60` / `:68` 写的 `$svc\FilterArmed` 就是 `Parameters\FilterArmed`，与驱动读取路径**完全一致** |
+| **错在哪** | 我凭变量名 `$svc` 推断它是"服务键根"，**没有读第 9 行的定义**。这是一个典型的"未读定义就断言"错误 |
+| **为什么必须写在这里** | 假阳性会让人去修一个不存在的问题（浪费一次改动 + 一次部署），比漏报更危险 |
+| **当前状态** | ✅ **不是缺陷**，无需修复 |
 
 ### 2.10 P2-3 — `AutoMemory=1 + CacheSizeMB=0` 不建引擎
 

@@ -6,23 +6,23 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 317**
+> **下一个可用编号 = 318**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 16:05 → 见 §0.33**：304 覆盖 —— 修了 0xA 的 **H1 侧**（驱动内
-> `POOL_FLAG_PAGED` 降为 0 + 三处 IRQL 守卫 + MDL 加固）与安装器 4 项（默认配置 / 自签名检测 /
-> 清 driver 残留 / 任务 5 分钟自愈）。**但 H2（指针截断）未动、`CachePagingIo` 闸未改、
-> `initMb` 改动无效** ⇒ **读缓存仍不可用**。驱动已编译 205,312 B / `9fcb4bb9`，**未签名未部署**。
-> 逐条详解（8 处改动 / 16 个问题 / 未解决清单）= `deliverables/316-304-review-full-issues-2026-12-05.md`。
+> **最新状态 = 2026-12-05 16:50 → 见 §0.34**：306 覆盖 —— 上游**逐项回应了 316 的 U-1..U-9**。
+> 最有价值的是 `cache_internal.h` 给**所有** `ERESOURCE` 补了 `KeEnterCriticalRegion`（真根因，
+> 比 304 改池类型更深），并新增 **`CachePagingIo=2`（仅 PASSIVE 分页进缓存）**——正是缺的第三档。
+> **但默认仍是 0** ⇒ 装完读缓存仍不存在；`P1` 的 4 GB 对齐未解释（H2 疑点保留）。
+> 驱动 205,312 B / `086a1ce2`，**未签名未部署**。
+> **316 的 P2-2（`FilterArmed` 路径分裂）经核实是误判，已就地更正**（`$svc` 本身就含 `Parameters`）。
 >
-> **（2026-12-05 15:35 → §0.32）** 内核崩溃事故分析（`CachePagingIo=1` 必现 0xA）。
-> **（2026-12-05 15:00 → §0.31）** 303 包零回退；**L-2 已真机闭合**。
+> **（2026-12-05 16:05 → §0.33）** 304：修 0xA 的 H1 侧（PAGED→NON_PAGED + IRQL 守卫）。
+> **（2026-12-05 15:35 → §0.32）** 内核崩溃分析（`CachePagingIo=1` 必现 0xA）。
+> **（2026-12-05 15:00 → §0.31）** 303 零回退；**L-2 已真机闭合**。
 > **（2026-12-05 14:20 → §0.30）** 全功能测试：用户态全通，读缓存零参与。
-> **（2026-12-05 14:05 → §0.29）** BootGuard disarm 缺陷已修且真机验证通过。
-> **（2026-12-05 13:30 → §0.28）** 覆盖包回退事故 + `tools/overwrite_pkg_diff.py` + `AGENTS §8`。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -1845,6 +1845,71 @@ dump 文件：`C:\Windows\Minidump\120526-32906-01.dmp` 6,464,220 B / `3D0FF4F5�
 1. **签名 + 部署 304 驱动，但不开 `CachePagingIo`** —— 先证 304 本身不引入新问题。
 2. 开 1 之前**必须先排除 H2**（否则重复 15:26 事故）。
 3. 修 `SET_CONFIG` 保留现值（成本最低、收益最高）。
+
+---
+
+## §0.34 306 覆盖：上游逐项回应了 316 的 U-1..U-9（2026-12-05 16:50）
+
+上游报告 = `deliverables/317-full-root-cause-closure-2026-12-05.md`（**包里自带，已采**）
+
+### 采了什么
+
+`TOOL_EXIT=0`，11 MODIFIED + **1 NEW**。采 9 文件：
+`cache_internal.h` / `rbio.c` / `rbattach.c` / `rbconfig.c` / `rbfeat.c` / `rbquiesce.c` /
+`bridge-daemon/src/main.rs` / `Install-RAMBlockCache.ps1` / `AGENTS.md`（仅编号同步）+ 317 文档。
+不采 `安装说明.txt`（归一化后逐字节相同）。**不采包里的 HANDOVER**（会丢 §0.33）。
+
+编译：驱动 **205,312 B / `086a1ce2…`**（未签名）；daemon BUILD OK。
+
+### 306 最有价值的一处：`ERESOURCE` 补临界区
+
+`cache_internal.h` 把**所有** `RB_M_*` / `RB_RW_*` 宏包进
+`KeEnterCriticalRegion()` / `KeLeaveCriticalRegion()`：
+
+```c
+static FORCEINLINE VOID rb_k_m_lock(ERESOURCE *m) { KeEnterCriticalRegion(); (void)ExAcquireResourceExclusiveLite(m, TRUE); }
+static FORCEINLINE VOID rb_k_m_unlock(ERESOURCE *m) { ExReleaseResourceLite(m); KeLeaveCriticalRegion(); }
+```
+
+**这是真根因**：`ERESOURCE` 不在 critical region 内获取时，线程可在持锁期间被挂起
+（换出分页内存）⇒ 在 DISPATCH 级访问分页内存 ⇒ 0xA。**比"把 PAGED 改成 NON_PAGED"更深**。
+（304 改的是池类型，306 改的是持锁纪律，两者互补。）
+
+### 306 的其余修复（对上 316 的编号）
+
+| 316 编号 | 306 的修法 |
+|---|---|
+| U-1 | **新增 `CachePagingIo=2`**：`0`=全透传 / `1`=全分页 / **`2`=仅 PASSIVE 分页进缓存**。这正是 316 §3.1 说的"缺第三档" |
+| U-2 (H2) | 上游称全仓检索 `(ULONG)/(LONG)/(DWORD)` 强转**未发现**指针截断 |
+| U-3/U-6 | 删掉无效的 `RB_DEFAULT_CACHE_MB` 回落，改显式 `2048ull << 20`；写明 `AutoMemory` vs `CacheSizeMB` 优先级契约 |
+| U-4 | daemon `encode_config_payload` 先 `GET_CONFIG` 预填充现值（修 `SET_CONFIG` 清字段） |
+| U-7 | 核实直读准入只在 miss 路径，仍走 `RbFeatOnMiss` + 回填，不旁路缓存 |
+| U-8 (J-1) | 内联命中出口在 `RB2F_PREFETCH | RB2F_THERMAL` 时调 `RbFeatOnRead` |
+| U-9 | 安装器清理残留改为捕获锁文件异常即中止 + `.inf`/`.sys` 双向 SHA-256 |
+| V-6/X-4 | 端口独占即单实例；新增 `daemon.log` 持久化（修"零字节日志盲区"） |
+
+### 我们独立核实的结论（不盲信）
+
+| 项 | 核实结果 |
+|---|---|
+| **316 的 P2-2（`FilterArmed` 路径分裂）** | **❌ 我们错了**。`boot_guard.ps1:9` 定义 `$svc = '...\Services\RAMBlockCache\Parameters'`，**本来就含 Parameters**。我当时凭变量名推断，没读定义。**316 已就地更正并标注误判** |
+| **H2（指针 32 位截断）** | 接受"未发现强转截断"，但**保留疑点**：`P1=0xFFFFAB0D00000000` 低 32 位全 0 仍无解释。分页池分配按 4 KB 对齐，不会 4 GB 对齐。§见下 |
+
+### 仍未解决（明确）
+
+| # | 问题 | 状态 |
+|---|---|---|
+| N-1 | **`CachePagingIo` 默认仍是 0** | 安装器**没有**把默认设成 2 ⇒ **装完读缓存依然不存在**。第三档存在但未启用 |
+| N-2 | 开 `CachePagingIo=2` 是否真不崩 | **未验证**。ERESOURCE 修复是正确方向，但没有真机证据 |
+| N-3 | `P1` 的 4 GB 对齐仍未解释 | 保留 H2 疑点，不宣称"根因已完全闭合" |
+| N-4 | 全部修复未经真机验证 | 驱动未签名、未部署、未重启 |
+| N-5 | 客户机 INF + 签名策略 | 仍未在客户机复验（P0-1/P0-2） |
+
+### 下一步
+
+1. **签名 + 部署 306 驱动，仍先把 `CachePagingIo` 留 0** —— 证 306 本身稳定。
+2. 稳定后再**单点设 `CachePagingIo=2`**（不是 1）复验 —— 这是风险最低的功能验证路径。
+3. 若 2 仍崩，则 H2 疑点升级为主攻方向。
 
 ---
 

@@ -39,6 +39,7 @@ struct AppState {
     LONG lastWinX = 0;
     LONG lastWinY = 0;
     bool inRender = false;
+    bool hasJsGlassCards = false;
 };
 
 float ExtractJsonFloat(const std::wstring& obj, const wchar_t* key, float defVal) {
@@ -415,6 +416,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 uint32_t h = HIWORD(lParam);
                 state->compositor.Resize(w, h);
                 state->webview.Resize(w, h);
+                if (!state->hasJsGlassCards && w > 0 && h > 0) {
+                    state->renderer.UpdateCards({
+                        { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 14.0f, 16.0f, 22.0f, 0, 0.0f }
+                    });
+                }
                 if (state->webview.IsReady()) {
                     state->webview.PostJsonMessage(
                         IsZoomed(hwnd)
@@ -560,7 +566,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     }
 
     state.renderer.UpdateCards({
-        { 24.0f, 24.0f, 1232.0f, 772.0f, 20.0f, 24.0f, 30.0f, 0, 0.0f }
+        { 0.0f, 0.0f, 1280.0f, 820.0f, 14.0f, 16.0f, 22.0f, 0, 0.0f }
     });
 
     RegisterHotKey(hwnd, 1, 0, VK_F9);
@@ -610,6 +616,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
             }
             auto parsed = ParseGlassRoiMessage(json);
             if (!parsed.empty()) {
+                state.hasJsGlassCards = true;
                 static bool s_sentInitialWinState = false;
                 if (!s_sentInitialWinState && state.webview.IsReady()) {
                     s_sentInitialWinState = true;

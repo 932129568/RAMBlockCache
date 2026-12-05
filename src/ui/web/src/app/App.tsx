@@ -57,7 +57,7 @@ export default function App() {
    * <html> 加 .rbc-host-dcomp，useLiquidWave 的退让守卫正是读这个类；反过来的
    * 话首帧会白跑一轮 CPU 水波并 putImageData 一次，出现一帧双层波纹。
    * 非 DComp 宿主（WPF / 浏览器直开）下它全程 inert —— 监听照挂、回调首行 return。 */
-  useNativeGlassSync('[data-rbc-glass]');
+  useNativeGlassSync('[data-rbc-glass], .rbc-tier-1, .rbc-tier-2, .rbc-card');
 
   /* [284] 宿主窗口控制：拖动 / 最小化 / 最大化 / 关闭。
    * WebView2 吃掉命中测试，WPF 侧 WindowChrome(CaptionHeight=0) 又没有系统标题栏，
@@ -155,6 +155,8 @@ export default function App() {
      * 因为它本来就在不滚动的容器里。 */
     <div
       ref={rootRef}
+      data-rbc-glass="regular"
+      data-rbc-glass-id="app-shell"
       className="rbc-app-bg flex h-screen flex-col overflow-hidden"
       style={{ color: 'var(--rbc-text-primary)' }}
     >
@@ -171,6 +173,8 @@ export default function App() {
           所以这里用 onPointerDown 主动请求宿主进入原生拖拽循环。
           react 组件（nav / 徽标 / 按钮）一律 stopPropagation，否则点导航会变拖动。 */}
       <header
+        data-rbc-glass="lip"
+        data-rbc-glass-id="topbar"
         className="rbc-glass z-40 shrink-0"
         style={{ borderBottom: '1px solid var(--rbc-border)' }}
         onPointerDown={
@@ -193,21 +197,20 @@ export default function App() {
         }
       >
         <div
-          className="mx-auto flex min-h-14 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-1.5"
+          className="mx-auto flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-1.5 sm:px-4"
           style={{ width: '100%', maxWidth: 'var(--rbc-canvas-max)' }}
         >
-          <div className="flex shrink-0 items-center gap-2.5 whitespace-nowrap" data-no-drag>
-            <BrandMark size={24} />
+          <div className="flex shrink-0 items-center gap-2 whitespace-nowrap" data-no-drag>
+            <BrandMark size={22} />
             <span className="text-sm font-semibold tracking-tight">RAMBlockCache</span>
-            <Badge tone="neutral">{version ? `v${version.Major}.${version.Minor} Build${version.Build}` : '未握手'}</Badge>
+            <span className="hidden sm:inline-flex">
+              <Badge tone="neutral">{version ? `v${version.Major}.${version.Minor} Build${version.Build}` : '未握手'}</Badge>
+            </span>
           </div>
 
-          {/* [UI-2026-11-12] nav 允许换行（flex-wrap）而不是横向滚动。
-              原因：横向滚动在 703px 宽下会把"诊断/应急/设置"三个板块推到
-              可视区外，而滚动条被隐藏 ⇒ 用户根本不知道还有三页。
-              换成换行后任何宽度下 6 个板块都可见。 */}
+          {/* [UI-2026-12-05] 小窗下导航自动独占第二行且全宽居中/左对齐，绝不挤压顶栏右侧按钮与窗口三键 */}
           <nav
-            className="flex min-w-0 flex-1 flex-wrap items-center gap-1"
+            className="order-last flex w-full min-w-0 flex-wrap items-center gap-1 border-t border-black/5 pt-1 xl:order-none xl:w-auto xl:flex-1 xl:border-t-0 xl:pt-0"
             aria-label="主导航"
             data-no-drag
           >
@@ -255,7 +258,7 @@ export default function App() {
           </nav>
 
           {/* [V11.0.300] 快捷刷新、命令面板(Ctrl+K)、布局密度与毛玻璃透光度切换 */}
-          <div className="flex shrink-0 items-center gap-1" data-no-drag>
+          <div className="ml-auto flex shrink-0 items-center gap-1" data-no-drag>
             <Button
               tone="ghost"
               ariaLabel="立即刷新状态与统计"
@@ -320,7 +323,7 @@ export default function App() {
               }}
             />
             {phaseLabel(phase)}
-            {version && <span className="font-mono">· 协议 v{version.ProtocolVersion}</span>}
+            {version && <span className="hidden font-mono md:inline">· 协议 v{version.ProtocolVersion}</span>}
           </div>
 
           {/* [284] 窗口三键：仅宿主内渲染。
@@ -384,7 +387,7 @@ export default function App() {
 
       {/* —— 内容画布 —— */}
       {/* 唯一的滚动容器：main 自己滚，页面内部不再与文档流抢滚动条 */}
-      <main className="min-h-0 flex-1 overflow-y-auto">
+      <main className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
         <div
           className="mx-auto w-full p-5"
           style={{ maxWidth: 'var(--rbc-canvas-max)' }}

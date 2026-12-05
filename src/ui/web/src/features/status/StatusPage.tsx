@@ -191,7 +191,7 @@ export default function StatusPage() {
         {/* 右 8 栏：2×3 核心 KPI（Tier 3 数据背板，不再叠折射） */}
         <div
           data-testid="kpi-grid"
-          className="col-span-12 grid grid-cols-2 content-start gap-2.5 lg:col-span-8 xl:grid-cols-3"
+          className="col-span-12 grid grid-cols-1 content-start gap-2.5 sm:grid-cols-2 lg:col-span-8 xl:grid-cols-3"
         >
           <KpiTile
             label="累计省下磁盘读"

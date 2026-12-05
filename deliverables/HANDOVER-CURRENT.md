@@ -12,12 +12,12 @@
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 14:20 → 见 §0.30**：全功能测试用户态全通，但**读缓存零参与**
-> （`ReadReq`/`ReadHit`/`ChunkCount` 在 200 MB 冷读+重读中全程不增长），测到的 **13.18×
-> 全部来自 Windows 页缓存** ⇒ **当前版本不具备读加速能力**。
-> 问题报告 = `deliverables/314-read-cache-bypass-2026-12-05.md`。
-> 下一步：导出 `RB_BYPASS_*` 原因码 + 透传读计数，一次部署定论。
+> **最新状态 = 2026-12-05 15:00 → 见 §0.31**：303 覆盖包是**第一个零回退的干净包**
+> （`TOOL_EXIT=0`），采了 3 处真改；**L-2 已真机闭合**（`/api/health` 与 `/api/stats`
+> 双 `11.0.300`，`L2_VERDICT=PASS`）。
+> **但读缓存零参与（314）仍未解决** —— 303 没动 `rbio.c`/`rbio_worker.c`/`cache_read.c`。
 >
+> **（2026-12-05 14:20 → §0.30）** 全功能测试：用户态全通，但读缓存零参与，13.18× 来自 OS 页缓存。
 > **（2026-12-05 14:05 → §0.29）** BootGuard disarm 缺陷已修且真机验证通过（六项判据）。
 > **（2026-12-05 13:30 → §0.28）** 覆盖包回退事故 + `tools/overwrite_pkg_diff.py` + `AGENTS §8`。
 > **（2026-12-05 12:35 → §0.27）** 签名部署 + setup 离线包。
@@ -1667,6 +1667,75 @@ D `Attached=1 Bound=1`（PnP 挂载，`ResumeLetters=D`+巡检）/
 - 测速**未绕过 OS 页缓存**（无 `FILE_FLAG_NO_BUFFERING`，需管理员+512 对齐）
   ⇒ **6,288 MB/s 与 13.18× 不得作为产品性能数字**。
 - 未测 `WriteBack=1`（R9 杀软在场不开回写）、未测 L2/预取/热区/4K 随机（依赖读路径先通）。
+
+---
+
+## §0.31 303 包处置 + **L-2 闭合**（2026-12-05 15:00）
+
+### 303 包是第一个干净覆盖包
+
+`RAMBlockCache_V11_0_303_Complete_Overwrite.zip`，`tools/overwrite_pkg_diff.py` → **`TOOL_EXIT=0`，零回退信号**。
+4 个 MODIFIED 中 **3 个真改 + 1 个假改**：
+
+| 文件 | Δ | 判定 |
+|---|---|---|
+| `src/bridge-daemon/src/main.rs` | +9 −2 | 采：**L-2 修复**（`version` 两处 11.0.0→11.0.300）+ `GET_CONFIG` raw 回包填充 |
+| `setup/Install-RAMBlockCache.ps1` | +112 −2 | 采：驱动注册改为专用引擎优先 |
+| `setup/Build-OfflineInstallerBundle.ps1` | +7 | 采：拷贝 `ramboostsetup.exe` 到 `driver\` |
+| `setup/安装说明.txt` | 13,992→13,672 B | **不采**：内容逐字相同，仅包内 LF / 仓库 CRLF（320 行各差 1 字节） |
+
+> 说明文件的大小差异**只可能是换行符**：`norm()` 去 BOM + CRLF→LF 后逐字节相等。
+> 这类「假 MODIFIED」以后按同样方法判：先归一化换行再比。
+
+### L-2 **已闭合**（真机验证）
+
+`deliverables/RB-swap-daemon.cmd`（一次 UAC，6 步，只换 daemon 不改驱动）执行结果：
+
+```
+installed sha = 0AE17D7CAAE110DAAAE7F1CC3669529799EB9C274553219295685A763EDF994C
+expected  sha = 0AE17D7CAAE110DAAAE7F1CC3669529799EB9C274553219295685A763EDF994C
+health.version  = 11.0.300
+stats.version   = 11.0.300
+driverConnected = True
+ok              = True
+L2_VERDICT      = PASS
+```
+
+两处独立格式串都是 `11.0.300` ⇒ **311 遗留 L-2 关闭**。旧 daemon 备份在
+`rbc-bridge-daemon.exe.old-20261205`（`341CE1D3…`），可回滚。
+
+### 驱动注册方式的两套策略（**不要混用**）
+
+`Install-RAMBlockCache.ps1` 新增分支：`$isPnpInf` → `pnputil`，否则 `ramboostsetup.exe /S`，
+再回落 `sc.exe create ... start= demand`。本仓 INF 是 **metadata-only**（文件头明确写「纯参考文档，
+不可用于安装，已移除全部可安装段」），故 `$isPnpInf = $false`，走引擎路径。
+
+| 路径 | 启动类型 | 依据 |
+|---|---|---|
+| 离线包 / Setup.exe | **DEMAND_START** | INF 注释明写「注册 DEMAND_START 服务」 |
+| `deploy.ps1` | **BOOT_START** | 现有签名部署链 |
+
+⇒ 用 `deploy.ps1` 装完再跑离线包（或反之）会改写服务启动类型。**两者择一，不要混用。**
+
+### 读缓存问题（314）**仍未解决**
+
+303 包**没有**改动 `rbio.c` / `rbio_worker.c` / `cache_read.c`，读缓存零参与的现象与 §0.30 完全一致。
+`deliverables/314-read-cache-bypass-2026-12-05.md` 保持开放。
+
+### 新增工具
+
+`deliverables/RB-swap-daemon.cmd` —— 一次 UAC：停 Host→停 daemon→备份→覆盖→**回读哈希不一致自动回滚**
+→启动→查 health/stats 双版本→打印 `L2_VERDICT`。界面用 `explorer.exe` 降权启动（与 `HKLM\Run` 权限一致）。
+
+### 待办
+
+1. **重打包 setup**（带 303 的三处改动）。
+2. **提交** 303 的三个文件 + `RB-swap-daemon.cmd` + `.gitignore`。
+3. **读缓存零参与**（314）：下一步推荐「导出 `RB_BYPASS_*` 原因码 + 透传读计数」，一次部署定论。
+4. 安装器的驱动注册改动**尚未真机验证**（风险等级高于 UI 改动）。
+5. `FilterArmed` 路径分裂（`deploy.ps1` 写 `Parameters\`，`boot_guard.ps1:68` 写服务键根）。
+6. `Parameters` 在安装后被重置为 4 个基线值，责任方仍未定位。
+7. **J-1 仍未定**（312 遗留）：`rbio.c` 命中路径不喂 `RbPrefStream`。
 
 ---
 

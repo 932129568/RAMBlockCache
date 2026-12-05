@@ -847,6 +847,11 @@ fn decode_events_json(data: &[u8]) -> String {
 
 fn encode_config_payload(body: &str) -> [u8; 156] {
     let mut out = [0u8; 156];
+    if let Ok((0, raw)) = send_rb_ioctl(RB_MSG_GET_CONFIG, &[]) {
+        if raw.len() >= RB_MSG_HEADER_SIZE + 156 {
+            out.copy_from_slice(&raw[RB_MSG_HEADER_SIZE..RB_MSG_HEADER_SIZE + 156]);
+        }
+    }
     let fields: [(&str, usize); 22] = [
         ("Enabled", 0),
         ("ReadCacheEnabled", 4),
@@ -1513,7 +1518,7 @@ fn handle_client(
         let driver_connected = probe_kernel_driver();
         let uptime_ms = start_time.elapsed().as_millis();
         let body = format!(
-            r#"{{"ok":true,"version":"11.0.0","runtime":"native-rust-v11","nodeRequired":false,"uptimeMs":{},"driverConnected":{},"gameMode":{},"availRamMb":{},"totalRamMb":{}}}"#,
+            r#"{{"ok":true,"version":"11.0.300","runtime":"native-rust-v11","nodeRequired":false,"uptimeMs":{},"driverConnected":{},"gameMode":{},"availRamMb":{},"totalRamMb":{}}}"#,
             uptime_ms,
             driver_connected,
             game_mode_active,
@@ -1571,7 +1576,7 @@ fn handle_client(
             "user-mode-standby"
         };
         let body = format!(
-            r#"{{"ok":true,"version":"11.0.0","mode":"{}","driverConnected":{},"gameModeActive":{},"memoryYieldTriggered":{},"availableRamMb":{},"totalRamMb":{},"glassQualityTier":"{}","translucency":{:.2},"driverStats":{}}}"#,
+            r#"{{"ok":true,"version":"11.0.300","mode":"{}","driverConnected":{},"gameModeActive":{},"memoryYieldTriggered":{},"availableRamMb":{},"totalRamMb":{},"glassQualityTier":"{}","translucency":{:.2},"driverStats":{}}}"#,
             mode_str,
             driver_connected,
             game_mode_active,

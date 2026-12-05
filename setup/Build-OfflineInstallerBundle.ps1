@@ -96,6 +96,13 @@ if ($sysCand -and (Test-Path -LiteralPath $infPath)) {
     New-Item -ItemType Directory -Force -Path (Join-Path $OutBundle "driver") | Out-Null
     Copy-Item -LiteralPath $sysCand -Destination (Join-Path $OutBundle "driver\RAMBlockCache.sys") -Force
     Copy-Item -LiteralPath $infPath -Destination (Join-Path $OutBundle "driver\RAMBlockCache.inf") -Force
+    $setupExeCand = @(
+        (Join-Path $RepoRoot "dist\ramboostsetup.exe"),
+        (Join-Path $RepoRoot "src\setup\ramboostsetup.exe")
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($setupExeCand) {
+        Copy-Item -LiteralPath $setupExeCand -Destination (Join-Path $OutBundle "driver\ramboostsetup.exe") -Force
+    }
 }
 $cerPath = Join-Path $RepoRoot "certs\RAMBoostFS-Root.cer"
 if (Test-Path -LiteralPath $cerPath) {

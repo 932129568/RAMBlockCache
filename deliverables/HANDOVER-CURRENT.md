@@ -6,22 +6,23 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 316**
+> **下一个可用编号 = 317**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 15:35 → 见 §0.32**：**内核崩溃事故** —— `CachePagingIo=1` 必现
-> `0xA (IRQL_NOT_LESS_OR_EQUAL)`：IRQL 2 读 paged 地址 `0xFFFFAB0D00000000`，已回退为 0。
-> ⇒ **读缓存这条路在架构上是断的**（关着＝读缓存不存在，开着＝必崩）。
-> 分析报告 = `deliverables/315-paging-io-bsod-2026-12-05.md`。**本轮未改任何代码。**
+> **最新状态 = 2026-12-05 16:05 → 见 §0.33**：304 覆盖 —— 修了 0xA 的 **H1 侧**（驱动内
+> `POOL_FLAG_PAGED` 降为 0 + 三处 IRQL 守卫 + MDL 加固）与安装器 4 项（默认配置 / 自签名检测 /
+> 清 driver 残留 / 任务 5 分钟自愈）。**但 H2（指针截断）未动、`CachePagingIo` 闸未改、
+> `initMb` 改动无效** ⇒ **读缓存仍不可用**。驱动已编译 205,312 B / `9fcb4bb9`，**未签名未部署**。
+> 逐条详解（8 处改动 / 16 个问题 / 未解决清单）= `deliverables/316-304-review-full-issues-2026-12-05.md`。
 >
-> **（2026-12-05 15:00 → §0.31）** 303 包零回退；**L-2 已真机闭合**（health+stats 双 11.0.300）。
+> **（2026-12-05 15:35 → §0.32）** 内核崩溃事故分析（`CachePagingIo=1` 必现 0xA）。
+> **（2026-12-05 15:00 → §0.31）** 303 包零回退；**L-2 已真机闭合**。
 > **（2026-12-05 14:20 → §0.30）** 全功能测试：用户态全通，读缓存零参与。
-> **（2026-12-05 14:05 → §0.29）** BootGuard disarm 缺陷已修且真机验证通过（六项判据）。
+> **（2026-12-05 14:05 → §0.29）** BootGuard disarm 缺陷已修且真机验证通过。
 > **（2026-12-05 13:30 → §0.28）** 覆盖包回退事故 + `tools/overwrite_pkg_diff.py` + `AGENTS §8`。
-> **（2026-12-05 12:35 → §0.27）** 签名部署 + setup 离线包。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -1798,6 +1799,52 @@ dump 文件：`C:\Windows\Minidump\120526-32906-01.dmp` 6,464,220 B / `3D0FF4F5�
 4. 客户机签名策略（`TestSigned=1` + 家庭版 + Secure Boot）仍是下一个坎。
 5. `Parameters` 安装后被重置为基线值，责任方未定位。
 6. `FilterArmed` 路径分裂（`deploy.ps1` 写 `Parameters\`，`boot_guard.ps1:68` 写服务键根）。
+
+---
+
+## §0.33 304 覆盖：修了 0xA 的 H1 侧，但 H2 未动（2026-12-05 16:05）
+
+**逐条详解（8 处改动 / 16 个问题 / 未解决清单）= `deliverables/316-304-review-full-issues-2026-12-05.md`**
+
+### 采了什么
+
+`TOOL_EXIT=0`，8 个 MODIFIED → **7 采 + 1 不采**（`安装说明.txt` 归一化后逐字节相同，仅 LF/CRLF）。
+
+驱动编译：**205,312 B / `9fcb4bb9…`（未签名）**，旧件 207,072 / `ed55cbd5`。
+栈帧预算 OK；`ALL GATES PASS`（新件未进 dist，锚点仍 `ed55cbd5` 属正常）。
+
+### 304 修好的
+
+| 项 | 内容 |
+|---|---|
+| **H1（PAGED at DISPATCH）** | 驱动内 3 处 `POOL_FLAG_PAGED` → `NON_PAGED`（`rbattach.c:65`、`rbdriver.c:126/140`）⇒ **PAGED 分配降为 0** |
+| IRQL 守卫 | `rbio.c`：分页 IO 高 IRQL 跳过 `RbFeatAdmit`；内联快路径对分页 IO 要求恰好 PASSIVE；`rbpref.c:181` 加 PASSIVE 早退 |
+| MDL 加固 | `RbGetSysAddr` 修"先解引用后判空"的顺序错 + `MdlMappingNoExecute` |
+| 安装器默认配置 | 写 `Enabled/ReadCacheEnabled/WriteCacheEnabled=1`、`AutoMemory=1`、`CacheSizeMB=2048`（仅缺失时写） |
+| 自签名检测 | `$isSelfSigned = Subject == Issuer` ⇒ 自签名也要求 testsigning（**P0-2 的修复**） |
+| 清 driver 残留 | 复制前 `Remove-Item *.inf/*.sys/*.cat`（**P0-1 的二重保险**） |
+| 任务自愈 | 计划任务加 5 分钟 TimeTrigger + `IgnoreNew` + `ExecutionTimeLimit=PT0S` |
+
+### 304 没修的（关键）
+
+| 项 | 说明 |
+|---|---|
+| **`CachePagingIo` 全透传闸** | `rbio.c:452` **一字未改** ⇒ 默认配置下读缓存**依然不存在** |
+| **H2（指针 32 位截断）** | **完全未动** ⇒ 即使 H1 修好，开 `CachePagingIo=1` **仍可能崩** |
+| **`initMb` 改动无效** | `RB_DEFAULT_CACHE_MB=0`（`src/ctl/rb_proto.h:96`），两分支都是 0，与改前完全等价 |
+| `SET_CONFIG` 不保留缺失字段 | 未修（脚本调用仍会静默关功能） |
+| `FilterArmed` 路径分裂 | 未修 |
+| `AutoMemory` vs `CacheSizeMB` 优先级 | 未定义（两者同时设时行为不明） |
+
+### 本轮未做
+
+**未签名、未部署、未重启、未开 `CachePagingIo`** —— 内核改动按 R2 必须签名才能部署。
+
+### 下一步
+
+1. **签名 + 部署 304 驱动，但不开 `CachePagingIo`** —— 先证 304 本身不引入新问题。
+2. 开 1 之前**必须先排除 H2**（否则重复 15:26 事故）。
+3. 修 `SET_CONFIG` 保留现值（成本最低、收益最高）。
 
 ---
 

@@ -292,7 +292,10 @@ NTSTATUS RbDispatchSetInformation(PDEVICE_OBJECT dev, PIRP irp)
  * ctx 分配失败时退化为直接前转（与修复前行为一致，不引入新失败模式）。
  * 引用语义：转 worker 时 ext 引用随 ctx 移交（worker 完成时 Deref）；
  * 直接前转时在本函数内 Deref。 */
-static NTSTATUS RbDispatchPassthrough(PRB_DEV_EXT ext, PDEVICE_OBJECT dev, PIRP irp)
+/* [FIX 2026-12-06 332-link] 原为 static：rbio_fill.c 的 RbReadSyncMissAndFill
+ * 在回退路径上需要同一套透传语义（读脏 flush / 写失效 / 卸载窗），必须复用
+ * 而非在 rbio_fill.c 里重写一份。去 static 并在 rb_common.h 声明。 */
+NTSTATUS RbDispatchPassthrough(PRB_DEV_EXT ext, PDEVICE_OBJECT dev, PIRP irp)
 {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
     /* [FIX DATA-9 R8] 透传读的 read-your-writes：回写卷脏块未落盘（周期回写
@@ -458,8 +461,11 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      *    IopCompleteRequest -> KeSetEvent+0xad (DISPATCH_LEVEL) -> 0xA。
      * 由此 CachePagingIo=2 语义收敛为：仅缓存非分页用户态普通 I/O（如 ReadFile），
      * 绝不对任何分页 IRP 返回 STATUS_PENDING。 */
-    if ((sp->MajorFunction == IRP_MJ_READ && (irp->Flags & IRP_SYNCHRONOUS_PAGING_IO)) ||
-        ((irp->Flags & IRP_PAGING_IO) && g_Rb.Config.CachePagingIo != 1)) {
+    if (g_Rb.SyncReadFill == 2 && sp->MajorFunction == IRP_MJ_READ) {
+        /* [332] SyncReadFill=2 同步读分发：读 IRP 绝不返回 STATUS_PENDING，
+         * 允许 IRP_PAGING_IO / IRP_SYNCHRONOUS_PAGING_IO 进入下方同步命中与完成例程回填。 */
+    } else if ((sp->MajorFunction == IRP_MJ_READ && (irp->Flags & IRP_SYNCHRONOUS_PAGING_IO)) ||
+               ((irp->Flags & IRP_PAGING_IO) && g_Rb.Config.CachePagingIo != 1)) {
         RbNoteBypass(ext, RB_BYPASS_PAGING);
         return RbDispatchPassthrough(ext, dev, irp);
     }
@@ -532,7 +538,9 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      * （4K 随机读的主要成本）。任一 miss → 回退 worker 路径。
      * 特征钩子/遥测与 worker 路径对齐（准入语义不绕过）。 */
     if (sp->MajorFunction == IRP_MJ_READ &&
-        ((irp->Flags & IRP_PAGING_IO) ? (KeGetCurrentIrql() == PASSIVE_LEVEL) : (KeGetCurrentIrql() <= APC_LEVEL)) &&
+        ((g_Rb.SyncReadFill >= 1 || !(irp->Flags & IRP_PAGING_IO))
+             ? (KeGetCurrentIrql() <= APC_LEVEL)
+             : (KeGetCurrentIrql() == PASSIVE_LEVEL)) &&
         len <= (1u << 20)) {
         PVOID tgt;
         LARGE_INTEGER lat0;
@@ -571,6 +579,10 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
         }
         /* 回退：tgt 映射无害保留（MmGetSystemAddressForMdlSafe 不需解除），
          * worker 路径重新映射同地址 */
+    }
+    if (sp->MajorFunction == IRP_MJ_READ && g_Rb.SyncReadFill >= 1) {
+        /* [332] 读路径不再投递 worker（绝不返回 STATUS_PENDING）：同步下发 + 完成例程内容回填 */
+        return RbReadSyncMissAndFill(ext, dev, irp, len, admitted);
     }
 workerpath:
     {

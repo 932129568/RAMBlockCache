@@ -6,29 +6,26 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 332**
+> **下一个可用编号 = 333**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 23:55 → 见 §0.48**：**313 验证结果 —— 不崩了，但覆盖率为零**。
-> 实测 `dReadReq=0` / `dChunk=0` / `dReadHit=0`，`ReadReq` 26→26 不变；
-> 2,770→7,287 MB/s 全是 **OS 页缓存**；**但确实不崩**（313 之后无新 dump）。
+> **最新状态 = 2026-12-06 00:30 → 见 §0.50**：**314 落地 331 §8 方案 B** ——
+> 新增 `rbio_fill.c`（155 行）+ `SyncReadFill` 三态开关（**默认 0 = 313 基线**）。
+> **332 纠正了我 331 的两处错误**：① `rb_read_try_cache` 用的是 **`RB_B_RLOCK` 自旋锁**不是 `ERESOURCE`
+> （所以 APC 级天然安全，我建议的 `KeTryToAcquire` 是多余的）；② 保留 313 分页判据会与
+> `SyncReadFill` 冲突（`ReadFile` 就是 `IRP_PAGING_IO`）。
+> **熔断**：`fails>=1 || uncleanRuntime` ⇒ `CachePagingIo` 与 `SyncReadFill` **同时清零**。
+> **补了一处上游遗漏**：`RbDispatchPassthrough` 原为 `static`，`rbio_fill.c` 链接不到 ⇒ 去 static + 加声明。
+> 驱动 **209,408 B / `caae4ac0`**（未签名）。
+> **验证阶梯（必须按序）**：`SyncReadFill=0` 确认等价 313 → `=1` 验非分页读 → `=2` 验分页读 + 零崩溃。
 >
-> **本次推翻了 329 §5.2**：`ReadFile` **就是 `IRP_PAGING_IO`**（`Cc` 映射读），
-> 所以「分页 IRP 一律透传」= 用户读也全透传 = 零功能。**`=2` 现在等同 `=0`。**
->
-> **唯一可行架构（331 §4）**：分页 IRP 必须**同步完成**（命中就地 memcpy / 未命中同步透传+完成例程回填）；
-> **异步只能发生在缓存内容层面，绝不能发生在 IRP 生命周期层面**。
->
-> **建议**：保留 313（安全），产品承诺改为「当前版本不提供读加速」；
-> 读缓存作为独立工程按新架构重做（需设计评审 + 回滚预案）。
->
-> **（2026-12-05 23:50 → §0.47）** 313：分页 IRP 无条件透传（`=2` 只缓存非分页用户读）。
-> **（2026-12-05 23:35 → §0.46）** 第六次崩溃 0xA 于 `KeSetEvent+0xad`（UserEvent 错位）。
-> **（2026-12-05 23:25 → §0.45）** 312：`IRP_SYNCHRONOUS_PAGING_IO(0x40)` 判据 + `/rb/log`。
-> **（2026-12-05 23:10 → §0.44）** 第四次 0x133 定性：`IRP_PAGING_IO` 不在 Flags 里。
+> **（2026-12-06 00:05 → §0.49）** 331 扩写：方案 B 完整设计（§8-§10）。
+> **（2026-12-05 23:55 → §0.48）** 313 验证：不崩但零覆盖（推翻 329 §5.2）。
+> **（2026-12-05 23:50 → §0.47）** 313：分页 IRP 无条件透传。
+> **（2026-12-05 23:35 → §0.46）** 第六次崩溃 0xA 于 `KeSetEvent+0xad`。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -2944,6 +2941,70 @@ RbReadFillCompletion（APC/DISPATCH）
 
 **判断**：R5 答不出来 ⇒ 直接选 C；能答出来（如目标是跨重启持久缓存）⇒ B 值得做；
 **无论 B 还是 C，A 都该是「今天」的状态**。
+
+---
+
+## §0.50 314 覆盖：**方案 B 落地**（`SyncReadFill` 三态 + 完成例程回填）（2026-12-06 00:30）
+
+上游报告 = `deliverables/332-sync-read-dispatch-redesign-2026-12-06.md`（包里自带，已采）
+**新增文件** = `src/driver/rbio_fill.c`（155 行，已进 `sources.manifest.json` 与 `.vcxproj`）
+
+### **332 纠正了我 331 的两处错误**（两处都核对过，纠正正确）
+
+| 我 331 写的 | 实际 | 核对 |
+|---|---|---|
+| §8.3「`rb_read_try_cache` 用 `ERESOURCE`，必须改 `KeTryToAcquire`」 | **它用 `RB_B_RLOCK` 自旋锁 + `seq` 序列锁**，调用契约明写「IRQL≤APC；命中路径零阻塞」 | `cache_read.c:102` 确认 `RB_B_RLOCK(&s->bspin[b])` |
+| §8.2「保留 313 的分页判据」 | **会与 `SyncReadFill` 冲突**：`ReadFile` 走 `Cc → IRP_PAGING_IO`，若一刀切透传则覆盖率仍 0% | §2 已实测 `dReadReq=0` |
+
+**这是我在今天犯的第二、第三个判断错误**（前两个是 322 的「锁」和 325 的「IRQL」）。
+
+### 三态开关（`Parameters\SyncReadFill`，默认 0）
+
+| 值 | 行为 |
+|---|---|
+| **0（默认）** | **保持 313 基线**：分页 IRP 全透传，读缓存零覆盖，零风险 |
+| 1 | 仅**非分页**读走「同步命中 + 完成例程回填」 |
+| 2 | **含 `IRP_PAGING_IO`** 在内的全部 `IRP_MJ_READ` 走同步 + 回填 |
+
+**熔断集成**：`fails>=1 || uncleanRuntime` 时 **`CachePagingIo` 与 `SyncReadFill` 同时清零**（`rbdriver.c:443-459`）。
+
+### 核心实现（`rbio_fill.c`，155 行）
+
+| 函数 | 关键点 |
+|---|---|
+| `RbReadSyncMissAndFill` | **绝不 `IoMarkIrpPending`、绝不投递 worker**；`IoCopyCurrentIrpStackLocationToNext` + `IoSetCompletionRoutineEx` + `IoCallDriver` |
+| `RbReadFillCompletion` | **WDM 规范 `if (irp->PendingReturned) IoMarkIrpPending(irp)`**；仅下层成功 + `Information==Len` + 未冻结/未变更窗时，拷入 `NON_PAGED` 临时块 + 投递 WorkItem，**立即放行 IRP 完成** |
+| `RbReadFillWorker` | PASSIVE 下二次校验 + `rb_read_commit_gen(..., ctx->Gen)` 写**干净**缓存（不标 dirty） |
+| 预算 | 在途回填内存 **32 MB 上限** / 单次 **1 MB 上限**，超限回退透传 |
+| generation | `ctx->Gen` 快照 ⇒ 变更窗后回填自动作废 |
+
+### 一处**上游遗漏**，我补了（`[FIX 2026-12-06 332-link]`）
+
+`RbDispatchPassthrough` 在 `rbio.c:295` 是 **`static`**，但 `rbio_fill.c` 的回退路径要用它
+（它内含读脏 flush / 写失效 / 卸载窗等复杂语义，**不能重写一份**）。
+**处理**：去掉 `static` + `rb_common.h` 加声明 ⇒ 链接通过。
+
+### 编译
+
+| 项 | 值 |
+|---|---|
+| 驱动 | **209,408 B / `caae4ac04598a41b9ddfa8e87936ac98657d41488021854ccf7a1b968ffb33bc`**（未签名） |
+| 体积 | 313 是 207,360，**+2,048 B**（新文件 + 重构） |
+| 栈帧预算 | OK（dispatch ≤ 230 B） |
+| 链接 | 首编 `LNK2019 RbDispatchPassthrough` ⇒ 补声明后通过 |
+
+### **验证阶梯（按 332 §3，必须严格按序）**
+
+1. **部署后先保持 `SyncReadFill=0`** ⇒ **确认与 313 等价**（`dReadReq=0`、不崩）
+2. **`SyncReadFill=1`** ⇒ 验非分页读（需 `FILE_FLAG_NO_BUFFERING`）
+3. **`SyncReadFill=2`** ⇒ 验普通 `ReadFile` 的分页读覆盖 + **零 0xA / 0x133**
+
+**关键**：**第 1 步必须做**。如果 `=0` 时行为与 313 不一致，说明重构动到了不该动的地方。
+
+### 风险（331 §8.9 的 R5 仍未回答）
+
+**我们的缓存 vs `Cc` 页缓存的价值差异**，在 `SyncReadFill=2` 生效后会被正面检验：
+如果 `dReadHit` 涨了但**端到端吞吐不涨**，说明 R5 成立（收益被 OS 页缓存吃掉）。
 
 ---
 

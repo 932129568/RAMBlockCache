@@ -411,6 +411,10 @@ typedef struct _RB_GLOB {
     ULONG            PrevDynamicBudgetMB;
     PKEVENT          LowMemEvent;
     HANDLE           LowMemHandle;
+    /* ---- [332 2026-12-06] 同步读分发与完成例程回填（默认 SyncReadFill=0 保持 313 基线） ---- */
+    NPAGED_LOOKASIDE_LIST ReadFillLa;
+    volatile LONG    ReadFillInFlightBytes;
+    volatile ULONG   SyncReadFill;      /* 0=关闭(313基线); 1=非分页读同步命中+回填; 2=含分页读 */
 } RB_GLOB;
 
 extern RB_GLOB g_Rb;
@@ -741,5 +745,14 @@ VOID    RbSyncCtxPoolDelete(VOID);        /* RbUnload：必须 rb_engine_destroy
                                               仍在途；提前删=UAF。详见 rbdriver.c RbUnload 注释） */
 PVOID   RbSyncCtxAlloc(VOID);             /* RbSyncIo 入口（PASSIVE；同步函数内严格配对） */
 VOID    RbSyncCtxFree(PVOID p);           /* RbSyncIo 出口 */
+/* ---- rbio_fill.c：同步读分发与完成例程内容回填（[332] 架构重构） ---- */
+VOID     RbReadFillPoolInit(VOID);
+VOID     RbReadFillPoolDelete(VOID);
+NTSTATUS RbReadSyncMissAndFill(PRB_DEV_EXT ext, PDEVICE_OBJECT dev, PIRP irp,
+                               ULONG len, BOOLEAN admitted);
+
+/* [FIX 2026-12-06 332-link] rbio_fill.c 的回退路径复用同一套透传语义
+ * （读脏 flush / 写失效 / 卸载窗）。定义在 rbio.c（去 static）。 */
+NTSTATUS RbDispatchPassthrough(PRB_DEV_EXT ext, PDEVICE_OBJECT dev, PIRP irp);
 
 #endif /* RB_COMMON_H */

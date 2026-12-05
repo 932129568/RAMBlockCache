@@ -62,6 +62,7 @@
         "rbquiesce.c",
         "rbio.c",
         "rbio_worker.c",
+        "rbio_fill.c",
         "rbio_flush.c",
         "rbio_budget.c",
         "rbctl.c",

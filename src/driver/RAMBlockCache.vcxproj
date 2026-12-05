@@ -123,6 +123,7 @@
     <ClCompile Include="rbquiesce.c" />
     <ClCompile Include="rbio.c" />
     <ClCompile Include="rbio_worker.c" />
+    <ClCompile Include="rbio_fill.c" />
     <ClCompile Include="rbio_flush.c" />
     <ClCompile Include="rbio_budget.c" />
     <ClCompile Include="rbctl.c" />

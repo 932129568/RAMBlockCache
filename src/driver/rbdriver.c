@@ -440,14 +440,23 @@ VOID RbBootFailLoad(VOID)
     {
         BOOLEAN uncleanRuntime = (BOOLEAN)((healthy == 1 || ticket == 1) && clean == 0 &&
                                            RbRegGetDW(L"LastCleanWithheld", 0) == 0);
-        if ((fails >= 1 || uncleanRuntime) && !grace &&
-            (RbRegGetDW(L"CachePagingIo", 0) != 0 || g_Rb.Config.CachePagingIo != 0)) {
-            RbRegSetDW(L"CachePagingIo", 0);
-            g_Rb.Config.CachePagingIo = 0;
-            RbLog(2, __LINE__, 0,
-                  uncleanRuntime
-                      ? L"runtime crash guard: previous session unclean (clean=0), reset CachePagingIo=0"
-                      : L"boot fail guard: reset CachePagingIo=0");
+        if ((fails >= 1 || uncleanRuntime) && !grace) {
+            if (RbRegGetDW(L"CachePagingIo", 0) != 0 || g_Rb.Config.CachePagingIo != 0) {
+                RbRegSetDW(L"CachePagingIo", 0);
+                g_Rb.Config.CachePagingIo = 0;
+                RbLog(2, __LINE__, 0,
+                      uncleanRuntime
+                          ? L"runtime crash guard: previous session unclean (clean=0), reset CachePagingIo=0"
+                          : L"boot fail guard: reset CachePagingIo=0");
+            }
+            if (RbRegGetDW(L"SyncReadFill", 0) != 0 || g_Rb.SyncReadFill != 0) {
+                RbRegSetDW(L"SyncReadFill", 0);
+                g_Rb.SyncReadFill = 0;
+                RbLog(2, __LINE__, 0,
+                      uncleanRuntime
+                          ? L"runtime crash guard: previous session unclean (clean=0), reset SyncReadFill=0"
+                          : L"boot fail guard: reset SyncReadFill=0");
+            }
         }
     }
     if (armed && fails >= 1 && !grace) {
@@ -1168,6 +1177,7 @@ VOID RbUnload(PDRIVER_OBJECT drv)
 
     /* [Build15] CTX-1：worker 已停、ctx 已归还，销毁旁视池 */
     ExDeleteNPagedLookasideList(&g_Rb.IoCtxLa);
+    RbReadFillPoolDelete();
 
     /* 4) 删除控制设备符号链接与控制设备 */
     if (g_Rb.ControlDevice) {
@@ -1347,6 +1357,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
      * 安装）置 1。开启后 ATTACH 对无 ext 的既有卷走"运行时开卷→Safe 挂栈→建流"
      * 路径（零重启 dev loop）；生产安装不写该项 → 路径不可达，行为零变化。 */
     g_Rb.TestMode = RbRegGetDW(L"TestMode", 0);
+    g_Rb.SyncReadFill = RbRegGetDW(L"SyncReadFill", 0);
+    if (g_Rb.SyncReadFill > 2) g_Rb.SyncReadFill = 2;
 
     /* ===== [V10.6/B-6] 驱动签名态（注册表缓存；CLI signature / 安装器写入）=====
      * TestSigned 缺省 1（测试签名/未知）= 保守：前端取不到签名态时按测试签名处理，
@@ -1415,6 +1427,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
     /* [W1.5] RB_SYNCCTX 池：紧随 IoCtxLa 初始化（同族 NPAGED lookaside 先例）。
      * 实现见 rbio.c RbSyncCtxPoolInit（RB_SYNCCTX 定义在 rbio.c，函数封装）。 */
     RbSyncCtxPoolInit();
+    RbReadFillPoolInit();
 
     /* 仅创建控制设备；引擎与工作线程在首次 attach 时惰性创建 */
     st = RbCreateControlDevice();
@@ -1425,6 +1438,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
          * 二次蓝屏且取证指向无关模块 */
         RbDeregisterCrashHooks();
         ExDeleteNPagedLookasideList(&g_Rb.IoCtxLa);
+        RbReadFillPoolDelete();
         RbSyncCtxPoolDelete();   /* [W1.5] 与 IoCtxLa 对称：DriverEntry 内失败即删 */
         return st;
     }

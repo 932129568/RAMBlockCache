@@ -25,6 +25,8 @@ VOID RbApplyEngineConfig(const RB_CONFIG *cfg)
      * 清零后回落固定水位（语义与 rbctl.c:98-104 EffectiveCacheMB 优先级注释一致：AutoMemory=0 →
      * 以配置值 CacheSizeMB 为准）；重开 AutoMemory 时预算线程 ≤30s 重新
      * 下发 dl，无窗口问题。 */
+    /* [317 U-6] Precedence contract: AutoMemory=1 -> RbRefreshMemoryBudget() dynamic_limit governs
+     * (CacheSizeMB serves as initial create ceiling); AutoMemory=0 -> dynamic_limit=0, CacheSizeMB governs. */
     if (!cfg->AutoMemory)
         rb_engine_set_dynamic_limit(g_Rb.Engine, 0);
     rb_engine_set_watermarks_pct(g_Rb.Engine, cfg->DirtyHighPct, cfg->DirtyLowPct);

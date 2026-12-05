@@ -387,8 +387,14 @@ function Install-KernelDriverIfPresent {
 
     $driverDest = Join-Path $TargetDir "driver"
     New-Item -ItemType Directory -Force -Path $driverDest | Out-Null
-    Get-ChildItem -LiteralPath $driverDest -Include *.inf,*.sys,*.cat,ramboostsetup.exe -File -ErrorAction SilentlyContinue |
-        Remove-Item -Force -ErrorAction SilentlyContinue
+    $staleFiles = Get-ChildItem -LiteralPath $driverDest -Include *.inf,*.sys,*.cat,ramboostsetup.exe -File -ErrorAction SilentlyContinue
+    foreach ($sf in $staleFiles) {
+        try {
+            Remove-Item -LiteralPath $sf.FullName -Force -ErrorAction Stop
+        } catch {
+            throw "Cannot remove stale driver file $($sf.FullName) (file may be locked by a running process): $($_.Exception.Message)"
+        }
+    }
     # [FIX 2026-12-05] -LiteralPath 不支持通配符：原来写
     #     Copy-Item -LiteralPath "$driverSrc\*" -Destination $driverDest -Recurse -Force
     # 这里 "*" 被当作字面文件名，复制静默失败（一个文件都没拷）。实测：
@@ -421,6 +427,10 @@ function Install-KernelDriverIfPresent {
     if ($srcInfSha -ne $dstInfSha) {
         throw ("driver\ INF copy mismatch: target $destInf ($dstInfSha) != source $($infFile.FullName) ($srcInfSha). " +
                "A stale INF from a previous install is still in place; delete $driverDest and retry.")
+    }
+    $destSys = Join-Path $driverDest $sysFile.Name
+    if (-not (Test-Path -LiteralPath $destSys) -or (Get-Sha256Hex $sysFile.FullName) -ne (Get-Sha256Hex $destSys)) {
+        throw "driver\ SYS copy mismatch or missing: $destSys does not match source $($sysFile.FullName)."
     }
     # 判据读**源** INF（包内那份），绝不读目标目录（可能被旧文件污染）。
     $infText = Get-Content -LiteralPath $infFile.FullName -Raw -ErrorAction SilentlyContinue

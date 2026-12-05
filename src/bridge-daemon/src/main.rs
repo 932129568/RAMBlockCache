@@ -847,10 +847,19 @@ fn decode_events_json(data: &[u8]) -> String {
 
 fn encode_config_payload(body: &str) -> [u8; 156] {
     let mut out = [0u8; 156];
+    let mut got_existing = false;
     if let Ok((0, raw)) = send_rb_ioctl(RB_MSG_GET_CONFIG, &[]) {
         if raw.len() >= RB_MSG_HEADER_SIZE + 156 {
             out.copy_from_slice(&raw[RB_MSG_HEADER_SIZE..RB_MSG_HEADER_SIZE + 156]);
+            got_existing = true;
         }
+    }
+    if !got_existing {
+        out[0..4].copy_from_slice(&1u32.to_le_bytes());
+        out[4..8].copy_from_slice(&1u32.to_le_bytes());
+        out[8..12].copy_from_slice(&1u32.to_le_bytes());
+        out[16..20].copy_from_slice(&2048u32.to_le_bytes());
+        out[136..140].copy_from_slice(&1u32.to_le_bytes());
     }
     let fields: [(&str, usize); 22] = [
         ("Enabled", 0),
@@ -1658,8 +1667,23 @@ impl Drop for ConnGuard {
     }
 }
 
+fn log_daemon_event(msg: &str) {
+    use std::io::Write;
+    let base = env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+    let dir = std::path::PathBuf::from(base).join("RAMBlockCache").join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("daemon.log")) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{}] {}", secs, msg);
+    }
+}
+
 fn main() {
     let start_time = Instant::now();
+    log_daemon_event("rbc-bridge-daemon starting");
     let running = Arc::new(AtomicBool::new(true));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let web_root = Arc::new(resolve_web_root());
@@ -1674,7 +1698,9 @@ fn main() {
     let listener = match bind_with_retry(&addr, 5) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[rbc-bridge-daemon] FATAL: unable to listen on {}: {}", addr, e);
+            let msg = format!("FATAL: unable to listen on {}: {}", addr, e);
+            eprintln!("[rbc-bridge-daemon] {}", msg);
+            log_daemon_event(&msg);
             std::process::exit(1);
         }
     };

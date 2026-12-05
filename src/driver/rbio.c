@@ -449,7 +449,10 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      * （rbdriver.c）从无消费者——事故（微信"无法定位程序输入点"×2，重启
      * 自愈）实锤驱动装配层存在间歇错服务，根因未定位前先把最敏感的
      * 分页流移出缓存爆炸半径（配置语义本就承诺此行为）。 */
-    if (!g_Rb.Config.CachePagingIo && (irp->Flags & IRP_PAGING_IO)) {
+    /* [317 U-1] CachePagingIo=0: 全透传; =1: 全分页IO; =2: 仅 PASSIVE 分页IO进缓存。 */
+    if ((irp->Flags & IRP_PAGING_IO) &&
+        (g_Rb.Config.CachePagingIo == 0 ||
+         (g_Rb.Config.CachePagingIo == 2 && KeGetCurrentIrql() != PASSIVE_LEVEL))) {
         RbNoteBypass(ext, RB_BYPASS_PAGING);
         return RbDispatchPassthrough(ext, dev, irp);
     }
@@ -489,7 +492,7 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      * 写在内联被吸收进缓存，绕过排除策略（性能策略失灵，非正确性；与
      * [ADMIT-1] 语义对齐）。排除命中 → 落入 worker 路径直写。 */
     if (sp->MajorFunction == IRP_MJ_WRITE &&
-        KeGetCurrentIrql() <= APC_LEVEL &&
+        ((irp->Flags & IRP_PAGING_IO) ? (KeGetCurrentIrql() == PASSIVE_LEVEL) : (KeGetCurrentIrql() <= APC_LEVEL)) &&
         RbIsWriteBack(ext) &&
         admitted) {
         PVOID tgt = RbMapIrpBuffer(irp);
@@ -541,7 +544,7 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
                                    (rb_u64)sp->Parameters.Read.ByteOffset.QuadPart,
                                    tgt, len) != 0;
         RbLatNote(latS, lat0, allHit ? 0 : 1);
-        if (!allHit || (g_Rb2Flags & RB2F_THERMAL)) {
+        if (!allHit || (g_Rb2Flags & (RB2F_PREFETCH | RB2F_THERMAL))) {
             RbFeatOnRead(ext, (ULONG64)sp->Parameters.Read.ByteOffset.QuadPart, len);
         }
         if (allHit) {

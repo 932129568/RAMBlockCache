@@ -477,7 +477,9 @@ NTSTATUS RbEnsureEngine(VOID)
     if (g_Rb.Engine == NULL) {
         rb_config cfg;
         RtlZeroMemory(&cfg, sizeof(cfg));
-        rb_u64 initMb   = (g_Rb.Config.CacheSizeMB > 0) ? (rb_u64)g_Rb.Config.CacheSizeMB : (rb_u64)RB_DEFAULT_CACHE_MB;
+        /* [317 U-3/U-6] RB_DEFAULT_CACHE_MB=0 in rb_proto.h; use explicit 2048 MB initial ceiling
+         * when CacheSizeMB==0, then RbApplyEngineConfig + RbRefreshMemoryBudget apply AutoMemory precedence. */
+        rb_u64 initMb   = (g_Rb.Config.CacheSizeMB > 0) ? (rb_u64)g_Rb.Config.CacheSizeMB : 2048ull;
         cfg.max_bytes   = initMb << 20;
         cfg.block_size  = g_Rb.Config.BlockSize;
         cfg.user_ctx    = NULL;

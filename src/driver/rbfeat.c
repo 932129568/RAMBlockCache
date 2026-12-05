@@ -203,6 +203,7 @@ VOID RbPolGetFor(WCHAR Letter, RB2_POL *Pol)
             return;
         }
     }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
     /* 手工拼 "Policies\<Letter>"，避免 RtlStringCchPrintf 拉入 UCRT */
     {
         static const WCHAR pre[] = L"Policies\\";

@@ -129,10 +129,13 @@ typedef struct _RB_FLUSH_COUNTERS {
 /* ---- lock primitives (ERESOURCE in kernel / pthread in tests) ---- */
 #ifdef RB_KERNEL_BUILD
   typedef ERESOURCE rb_mutex;
+  static FORCEINLINE VOID rb_k_m_lock(ERESOURCE *m) { KeEnterCriticalRegion(); (void)ExAcquireResourceExclusiveLite(m, TRUE); }
+  static FORCEINLINE BOOLEAN rb_k_m_trylock(ERESOURCE *m) { KeEnterCriticalRegion(); if (ExAcquireResourceExclusiveLite(m, FALSE)) return TRUE; KeLeaveCriticalRegion(); return FALSE; }
+  static FORCEINLINE VOID rb_k_m_unlock(ERESOURCE *m) { ExReleaseResourceLite(m); KeLeaveCriticalRegion(); }
   #define RB_M_INIT(m)    ExInitializeResourceLite((m))
-  #define RB_M_LOCK(m)    (void)ExAcquireResourceExclusiveLite((m), TRUE)
-  #define RB_M_TRYLOCK(m) ExAcquireResourceExclusiveLite((m), FALSE)
-  #define RB_M_UNLOCK(m)  ExReleaseResourceLite((m))
+  #define RB_M_LOCK(m)    rb_k_m_lock((m))
+  #define RB_M_TRYLOCK(m) rb_k_m_trylock((m))
+  #define RB_M_UNLOCK(m)  rb_k_m_unlock((m))
   #define RB_M_DELETE(m)  ExDeleteResourceLite((m))
 #elif defined(_MSC_VER)
   typedef pthread_mutex_t rb_mutex;
@@ -152,12 +155,16 @@ typedef struct _RB_FLUSH_COUNTERS {
 #endif
 #ifdef RB_KERNEL_BUILD
   typedef ERESOURCE rb_rwlock;
+  static FORCEINLINE VOID rb_k_rw_rlock(ERESOURCE *r) { KeEnterCriticalRegion(); (void)ExAcquireResourceSharedLite(r, TRUE); }
+  static FORCEINLINE VOID rb_k_rw_wlock(ERESOURCE *r) { KeEnterCriticalRegion(); (void)ExAcquireResourceExclusiveLite(r, TRUE); }
+  static FORCEINLINE BOOLEAN rb_k_rw_wtrylock(ERESOURCE *r) { KeEnterCriticalRegion(); if (ExAcquireResourceExclusiveLite(r, FALSE)) return TRUE; KeLeaveCriticalRegion(); return FALSE; }
+  static FORCEINLINE VOID rb_k_rw_unlock(ERESOURCE *r) { ExReleaseResourceLite(r); KeLeaveCriticalRegion(); }
   #define RB_RW_INIT(r)    ExInitializeResourceLite((r))
-  #define RB_RW_RLOCK(r)   (void)ExAcquireResourceSharedLite((r), TRUE)
-  #define RB_RW_WLOCK(r)   (void)ExAcquireResourceExclusiveLite((r), TRUE)
-  #define RB_RW_UNLOCK(r)  ExReleaseResourceLite((r))
+  #define RB_RW_RLOCK(r)   rb_k_rw_rlock((r))
+  #define RB_RW_WLOCK(r)   rb_k_rw_wlock((r))
+  #define RB_RW_UNLOCK(r)  rb_k_rw_unlock((r))
   #define RB_RW_DESTROY(r) ExDeleteResourceLite((r))
-  #define RB_RW_WTRYLOCK(r) (ExAcquireResourceExclusiveLite((r), FALSE))
+  #define RB_RW_WTRYLOCK(r) rb_k_rw_wtrylock((r))
 #elif defined(_MSC_VER)
   #include <pthread.h>
   typedef pthread_rwlock_t rb_rwlock;

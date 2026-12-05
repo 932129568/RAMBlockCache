@@ -6,23 +6,25 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 327**
+> **下一个可用编号 = 328**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 22:45 → 见 §0.43**：**311 落地 325 §5.1 方案 B** ——
-> `rbio.c:452` 的 `=2` 条件从「PASSIVE + APC读」收敛为**严格仅 PASSIVE**，
-> APC 级分页读恢复同步透传 ⇒ **0x133 的契约错位被移除**，`=2` 对用户态读的覆盖保留。
-> 另加 `rbattach.c` 18 行**纯诊断日志**（引擎失败 / resume track 方向 / auto-attach 跳过原因），
-> 正好补 X-3（D 卷）与 X-5（ResumeLetters）的盲区，**零逻辑变更**。
-> 驱动 **207,360 B / `3baded9d`**（未签名）。**下一步：签名+部署+重启+设 `=2`+验三条。**
+> **最新状态 = 2026-12-05 23:10 → 见 §0.44**：**第四次 0x133 定性** ——
+> `!thread`/`!irp` 实测证明：`Cc` 的同步分页读 **Flags 只有 `0x40`（`IRP_SYNCHRONOUS_PAGING_IO`），
+> 没有 `0x2`（`IRP_PAGING_IO`）** ⇒ 我们的 `if (irp->Flags & IRP_PAGING_IO)` 整段被跳过 ⇒
+> 同步读被异步化 ⇒ 线程等 7.68 秒 ⇒ 0x133。
+> **311 的方案 B 改在了不会执行的分支里。**
+> 修法：把 `MajorFunction==IRP_MJ_READ && (Flags & 0x40)` 的透传判据放到 `IRP_PAGING_IO` 检查**之前**。
+> **今天三次归因，322（锁）与 325（IRQL）均已被证伪。**
+> 分析 = `deliverables/327-0x133-irp-paging-flag-missing-2026-12-05.md`。
 >
-> **（2026-12-05 22:30 → §0.42）** 0x133 定性 + 全问题汇总（325）。
+> **（2026-12-05 22:45 → §0.43）** 311：方案 B（`=2` 严格仅 PASSIVE）—— **已被 327 证伪**（未执行到）。
+> **（2026-12-05 22:30 → §0.42）** 0x133 定性（325，含全问题汇总）。
 > **（2026-12-05 21:30 → §0.41）** 第三次 0x133（P1=1），当时未定位。
 > **（2026-12-05 21:15 → §0.40）** 310：无锁 SLIST（归因已被 325 证伪）。
-> **（2026-12-05 19:30 → §0.39）** 第二次蓝屏 0x133（APC 级 `RbSubmitIo` 自旋锁）。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -2455,6 +2457,84 @@ NtQueryAttributesFile → IopParseDevice → FLTMGR → Ntfs 深层 8 层
 
 - 311 未经真机验证（上游自述无 WDK/MSVC）。
 - `rbattach.c` 的新日志能否真正捕获 D 卷被跳过的原因，需真机跑一轮巡检。
+
+---
+
+## §0.44 **第四次 0x133 定性**：`IRP_PAGING_IO` 根本不在 IRP Flags 里（2026-12-05 23:10）
+
+完整分析 = `deliverables/327-0x133-irp-paging-flag-missing-2026-12-05.md`
+
+### 事故
+
+22:59:31 `0x133`（`P1=1` / `P2=0x1E00` = 7.68 秒），驱动 **311**（方案 B 已生效），`CachePagingIo=2`。
+minidump `120526-36406-01.dmp` 10,532,812 B。
+
+### **核心证据：`!thread` / `!irp` 实地检查**
+
+崩溃线程 `pwsh.exe`（`Cid 38e4.4bac`）持有 3 个 IRP，**等待 7.68 秒**（`Ticks: 7680`）：
+
+| IRP | Flags | 解码 | 状态 |
+|---|---|---|---|
+| `ffffad8a14eb2010` | `0x00001014` | `OB_QUERY_NAME` + `BUFFERED_IO` + `SYNCHRONOUS_API` | 完成 |
+| `ffffad8a1705a5f0` | `0x00060070` | **`0x40`** + `DEALLOCATE_BUFFER` + `BUFFERED_IO` | 完成（IOCTL，`c000003b`） |
+| `ffffad8a164495a0` | `0x00060040` | **`0x40`** | 完成（`Status=0`） |
+
+**`IRP_PAGING_IO (0x2)` 一个都没有；`0x40` 出现两次。**
+`0x40` 在 `IRP_MJ_READ` 下 = **`IRP_SYNCHRONOUS_PAGING_IO`**；在 `IRP_MJ_WRITE` 下 = `IRP_INPUT_OPERATION`。
+
+### 为什么 311 的方案 B 没生效
+
+`rbio.c` 的结构是：
+
+```c
+if (irp->Flags & IRP_PAGING_IO) {          // ← 第 1 道门：0x2，这个 IRP 没有！
+    if (... && curIrql != PASSIVE_LEVEL)    // ← 第 2 道门（311 改的）
+        return RbDispatchPassthrough(...);
+}
+...继续走缓存路径 ⇒ 未命中 ⇒ 投递 worker ⇒ STATUS_PENDING ⇒ 同步读等 7.68 秒 ⇒ 0x133
+```
+
+**311 改的那一行，对这个 IRP 完全不可达** —— 不是改错值，是改在了不会执行的分支里。
+
+### 正确修法（327 §5.1）
+
+```c
+/* [FIX 2026-12-05 327] 放在 IRP_PAGING_IO 检查【之前】 */
+if (sp->MajorFunction == IRP_MJ_READ &&
+    (irp->Flags & IRP_SYNCHRONOUS_PAGING_IO)) {   /* 0x40 + 读 = 同步分页读 */
+    RbNoteBypass(ext, RB_BYPASS_PAGING);
+    return RbDispatchPassthrough(ext, dev, irp);
+}
+```
+
+**为什么不会误伤用户读**：用户 `ReadFile` 通常只带 `IRP_SYNCHRONOUS_API(0x4)`，**无 `0x40`** ⇒ 仍进缓存 ⇒ `=2` 的覆盖面不损失。
+
+### **今天三次归因，两次被证伪**
+
+| 轮次 | 归因 | 实际 | 代价 |
+|---|---|---|---|
+| 322 → 310 | `RbSubmitIo` 自旋锁 | 不是锁 | 白改一轮 |
+| 325 → 311 | 缺页读在 APC 级 | 在 PASSIVE；且该 IRP 连 `IRP_PAGING_IO` 都没有 | 白改一轮 |
+| **327** | **`IRP_SYNCHRONOUS_PAGING_IO` 缺失** | **有 `!thread`/`!irp` Flags 实测** | 待验证 |
+
+**方法教训（327 §9）**：栈告诉你「谁」，寄存器/结构体字段告诉你「是什么」。
+前两轮只看栈 → 只能定位不能定性；**本轮第一次直接读 `irp->Flags` 的十六进制值**。
+
+### 新登记的运维问题
+
+- **O-5：`GET_LOG` 返回 500** ⇒ 无法取驱动内存日志环（影响 311 新加日志的可用性）
+- **O-6：`!allstacks` 在本 kd 版本不可用** ⇒ 改用 `!thread` / `!irp` / `kb`
+
+### 一个未验证的正面变化
+
+**`ResumeLetters = 'EFN'` 第四次保住了**（前三次都变空），而 `LastCleanShutdown=0`（未干净关机）。
+可能与 311 加的日志改动同时出现，**因果未验证**。
+
+### 下一步
+
+1. 改 `rbio.c`（§5.1 判据，放在 `IRP_PAGING_IO` 检查之前）
+2. 编译 → 用户签名+部署+重启 → 设 `=2` → 验三条
+3. **若仍崩** ⇒ 下一个查「worker 为什么慢到 7.68 秒」（队列积压 / 单线程串行）
 
 ---
 

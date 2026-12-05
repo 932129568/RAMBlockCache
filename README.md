@@ -18,7 +18,7 @@
 |---|---|
 | 版本 | V11.0.300 Build 300（机器版本 `10.4.1.300`，Protocol 9） |
 | `dist/RAMBlockCache-Setup.exe` | `e5376f50b08f383eb5df60e4d135cf4bfaf2d0e7cb966be1358ec25fd3039764` · **签名 Valid** |
-| `dist/RAMBlockCache.sys` | `8d8e6f983b9de514b4dd3708c6b2bbfcea1bc003a2aa144f1866019595384a94` · **签名 Valid** · 三处部署锚点同步 |
+| `dist/RAMBlockCache.sys` | `ac214340daf28bfddc3dac9750c83e0ff97bb84790f0d5fbd1882164da43ee92` · **签名 Valid** · 三处部署锚点同步 |
 | 静默安装引擎 | `src/setup/ramboostsetup.exe` · **签名 Valid**（SmartScreen/AV 体验） |
 | 签名证书 | `CN=RAMBoostFS Root`（测试证书链，WinVerifyTrust 有效） |
 | 平台 | Windows 10/11 x64；需管理员 + 测试签名模式 |

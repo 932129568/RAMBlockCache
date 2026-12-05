@@ -90,9 +90,19 @@ if /I not "%NEWHASH%"=="%SRCHASH%" (
     exit /b 5
 )
 
-echo [5/6] starting daemon ...
-start "" "%DST%"
-timeout /t 3 /nobreak >nul
+echo [5/6] starting daemon via the SYSTEM task (no console window) ...
+rem [FIX 2026-12-05] Do NOT use "start "" exe" here: the daemon is a console
+rem subsystem binary, so that opens a visible black window -- closing it kills
+rem the daemon, and the 5199 endpoint dies silently (observed 15:00-15:13).
+rem Preferred path is the SYSTEM scheduled task RAMBlockCacheBridge (AtStartup
+rem + 5min watchdog): no window, SYSTEM rights (needed for the control device),
+rem and it reseats itself if the process ever goes away.
+schtasks /run /tn RAMBlockCacheBridge >nul 2>&1
+if errorlevel 1 (
+    echo   [warn] task RAMBlockCacheBridge not found; hidden fallback launch
+    powershell -NoProfile -Command "Start-Process -FilePath '%DST%' -WindowStyle Hidden"
+)
+timeout /t 6 /nobreak >nul
 
 echo [6/6] verifying L-2 (/api/health + /api/stats version) ...
 powershell -NoProfile -Command "try { $h = Invoke-RestMethod 'http://127.0.0.1:5199/api/health' -TimeoutSec 8; $s = Invoke-RestMethod 'http://127.0.0.1:5199/api/stats' -TimeoutSec 8; Write-Host ('  health.version  = ' + $h.version); Write-Host ('  stats.version   = ' + $s.version); Write-Host ('  driverConnected = ' + $h.driverConnected); Write-Host ('  ok              = ' + $h.ok); if ($h.version -eq '11.0.300' -and $s.version -eq '11.0.300') { Write-Host '  L2_VERDICT      = PASS' } else { Write-Host '  L2_VERDICT      = FAIL (expected 11.0.300 in BOTH health and stats)' } } catch { Write-Host ('  API_FAIL ' + $_.Exception.Message); Write-Host '  L2_VERDICT      = FAIL (daemon not answering)' }"

@@ -375,11 +375,44 @@ function Install-KernelDriverIfPresent {
 
     $driverDest = Join-Path $TargetDir "driver"
     New-Item -ItemType Directory -Force -Path $driverDest | Out-Null
-    Copy-Item -LiteralPath "$driverSrc\*" -Destination $driverDest -Recurse -Force
+    # [FIX 2026-12-05] -LiteralPath 不支持通配符：原来写
+    #     Copy-Item -LiteralPath "$driverSrc\*" -Destination $driverDest -Recurse -Force
+    # 这里 "*" 被当作字面文件名，复制静默失败（一个文件都没拷）。实测：
+    #   -LiteralPath "src\*" -> copied=False（零文件）
+    #   -Path          "src\*" -> copied=True
+    # 后果链（客户机 2026-12-05 14:22 实测，Windows 11 家庭中文版 Build 26300）：
+    #   复制失败 => $destInf 仍指向上次安装残留的**旧版完整 INF**（含 [Manufacturer]）
+    #   => $isPnpInf 判成 true => 走 pnputil => 旧 INF 引用的文件已不存在
+    #   => "无法添加驱动程序包: 指定的驱动程序包缺失或无效" => 整个安装失败。
+    # 必须用 -Path（支持通配符），且复制后按哈希校验目标与源一致，否则后续所有
+    # 判断都建立在旧文件上（fail-closed，不静默继续）。
+    Copy-Item -Path (Join-Path $driverSrc '*') -Destination $driverDest -Recurse -Force
 
     $destInf = Join-Path $driverDest $infFile.Name
-    $infText = Get-Content -LiteralPath $destInf -Raw -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $destInf)) {
+        throw "driver\ INF copy failed: $destInf missing after copy from $($infFile.FullName)."
+    }
+    # [FIX 2026-12-05] 用 .NET 算哈希（不依赖 PowerShell 模块，避免 PS7 会话下
+    # Get-FileHash 不可用的老坑），确认落地的 INF 就是包里那份。
+    function Get-Sha256Hex([string]$Path) {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $fs = [System.IO.File]::OpenRead($Path)
+            try { return ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLowerInvariant() }
+            finally { $fs.Dispose() }
+        } finally { $sha.Dispose() }
+    }
+    $srcInfSha = Get-Sha256Hex $infFile.FullName
+    $dstInfSha = Get-Sha256Hex $destInf
+    if ($srcInfSha -ne $dstInfSha) {
+        throw ("driver\ INF copy mismatch: target $destInf ($dstInfSha) != source $($infFile.FullName) ($srcInfSha). " +
+               "A stale INF from a previous install is still in place; delete $driverDest and retry.")
+    }
+    # 判据读**源** INF（包内那份），绝不读目标目录（可能被旧文件污染）。
+    $infText = Get-Content -LiteralPath $infFile.FullName -Raw -ErrorAction SilentlyContinue
+    if ($null -eq $infText) { throw "Cannot read source INF: $($infFile.FullName)" }
     $isPnpInf = ($infText -match '(?im)^\s*\[Manufacturer\]') -or ($infText -match '(?im)^\s*\[DefaultInstall')
+    Write-Log "INFO" ("driver INF: $($infFile.Name) sha=$($srcInfSha.Substring(0,16)) isPnpInf=$isPnpInf (source-based)")
     if ($isPnpInf) {
         Write-Log "INFO" "Installing kernel driver package via pnputil: $destInf"
         $pnpOut = & pnputil.exe /add-driver "$destInf" /install 2>&1 | Out-String
@@ -495,12 +528,23 @@ function Register-BridgeDaemonTask {
     $webDir    = Join-Path $TargetDir "web"
     try {
         $action = New-ScheduledTaskAction -Execute $daemonExe -WorkingDirectory $TargetDir
-        $trigger = New-ScheduledTaskTrigger -AtStartup
+        # [FIX 2026-12-05] 原来只有 -AtStartup + RestartOnFailure(RestartCount=3)。
+        # 实测失效：daemon 被 taskkill / 关窗口后，任务进程结束，而 RestartOnFailure
+        # 只在"任务启动失败"时重触发，覆盖不到"任务已结束"的常驻进程退出
+        # （2026-12-05 15:00 daemon 退出后 10+ 分钟无人拉起，5199 无监听，界面打不开）。
+        # 改为：AtStartup + 每 5 分钟周期触发 + IgnoreNew（已在跑则不重复起）+ 不限执行时长。
+        # IgnoreNew 依赖 daemon 自身的单实例保护（端口占用即退出），因此不会堆积实例。
+        $trigger = @(
+            (New-ScheduledTaskTrigger -AtStartup),
+            (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650))
+        )
         $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
+            -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
         Register-ScheduledTask -TaskName "RAMBlockCacheBridge" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
         [Environment]::SetEnvironmentVariable("RBC_WEB_ROOT", $webDir, "Machine")
-        Write-Log "OK" "Registered SYSTEM startup task RAMBlockCacheBridge."
+        Write-Log "OK" "Registered SYSTEM startup task RAMBlockCacheBridge (AtStartup + 5min watchdog, IgnoreNew, no time limit)."
     } catch {
         Write-Log "WARN" "Register-ScheduledTask failed ($($_.Exception.Message)); trying Schedule.Service COM..."
         try {

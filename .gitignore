@@ -138,6 +138,7 @@ deliverables/*
 !deliverables/RB-v11-open-console.cmd
 !deliverables/RB-v11-start.cmd
 !deliverables/RB-diag-guard.cmd
+!deliverables/RB-swap-host.cmd
 !deliverables/HANDOVER-CURRENT.md
 !deliverables/FROZEN-BASELINE.md
 !deliverables/308-v11-integration-issues-2026-11-30.md

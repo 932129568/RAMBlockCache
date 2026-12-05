@@ -15,6 +15,7 @@ class DCompCompositor {
 public:
     bool Initialize(HWND hwnd, uint32_t width, uint32_t height, bool hdrEnabled);
     void Resize(uint32_t width, uint32_t height);
+    void SetSuspended(bool suspended);
     void SetCaptureExclusion(bool excludeSelf);
     bool IsCaptureExcluded() const noexcept { return captureExcluded_; }
 

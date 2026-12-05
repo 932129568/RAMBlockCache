@@ -16,6 +16,9 @@
    ```
 4. **不要向用户复述交接内容**，直接接着 HANDOVER-CURRENT.md 的「下一步」干。
 
+> ⚠ **若本次会话要处理 `*Complete_Overwrite*.zip`，先读 §8** —— 覆盖包只是当时的快照，
+> 可能比仓库旧。无脑 `unzip -o` 会回退已修好的缺陷、旧锚点、旧编号和交接文档。
+
 ---
 
 ## 1. 交接协议（上下文每 ~310k 触发）
@@ -154,3 +157,54 @@ $pwsh = "C:\Program Files\PowerShell\7\pwsh.exe"
 - 页面只消费 `.rbc-*` 设计层类，不各自手写内联视觉。
 - 动效必须尊重 `prefers-reduced-motion`（`tokens.css` 已把 `--rbc-dur-*` 归零）。
 - 类型检查：`npm run typecheck:bridge` + `npx tsc --noEmit`（Node 引擎要求 `>=27.0.0-alpha`，已装 `v27.0.0-alpha.0.0.0`）。
+
+---
+
+## 8. 覆盖包纪律（收到 `*Complete_Overwrite*.zip` 时强制）
+
+> **`unzip -o` 之前必须先跑比对。** 覆盖包不是"权威版本"，它只是一份当时的快照；
+> 仓库可能已经领先它。无脑覆盖会把已修好的缺陷、已同步的锚点、已写的交接**一起回退**。
+
+### 8.1 强制动作（顺序不可换）
+
+```bash
+# 1) 先比对（只读，不碰仓库；自动解压到系统临时目录）
+python tools/overwrite_pkg_diff.py --zip "C:\Users\陈\Downloads\<包名>.zip"
+
+# 或已解压：
+python tools/overwrite_pkg_diff.py --stage "C:\Users\陈\Downloads\_stage"
+```
+
+- **退出码 1 = 检出回退信号** ⇒ **禁止整体 `unzip -o`**，只能按 MODIFIED 列表逐文件挑着采。
+- 退出码 0 ⇒ 仍要逐条确认 MODIFIED 里每一项是不是有意变更。
+
+### 8.2 四类回退信号（工具自动识别，不要靠人记）
+
+| 信号 | 含义 | 后果（若照抄包） |
+|---|---|---|
+| `deploy.ps1` / `verify_deploy_signature.ps1` 锚点 ≠ `dist` 实际哈希 | 包是旧锚点 | `check_signature` 红；部署 fail-closed |
+| `AGENTS.md` 声明编号 < 仓库实际 max | 包是旧编号 | Gate22 红 |
+| `HANDOVER-CURRENT.md` 变小 | 交接段落被删 | 接手人丢状态 |
+| 仓库含 `[FIX <日期>]` 标记、包内无 | 修复被回退 | 缺陷复活 |
+
+**修复自己写的每处改动，都在注释里留 `[FIX YYYY-MM-DD]` 标记** —— 这是让上表第 4 条能自动生效的前提。
+
+### 8.3 已知打包工具缺陷：隐藏文件前导点被剥离
+
+包内会出现 `gitattributes` / `gitignore` / `github/`（无点）。它们与仓库
+`.gitattributes` / `.gitignore` / `.github/` 逐字节相同。**禁止落地**，否则仓库根多出垃圾文件。
+工具会把它们单列在「NEW 中的打包伪影」里。
+
+### 8.4 覆盖之后必须做的三件事
+
+1. 若动了 `setup/` 或 `src/scripts/build_setup.ps1` ⇒ **重新打包**（`SHA256SUMS.txt` 会重算；
+   否则安装器的完整性校验会报 `SHA-256 mismatch`）。
+2. `build\build.ps1 -Target gates` 必须绿（尤其 `check_signature` 的四处哈希）。
+3. 若锚点变了，确认 dist / sidecar / 两处脚本常量 / `System32` 五值一致。
+
+### 8.5 案例（2026-12-05，代价一整轮返工）
+
+`RAMBlockCache_V11_0_302_Complete_Overwrite (1).zip` 是在修复完成之后打的包，含 9 个回退文件：
+锚点 `06e54eb1`（实际已部署 `ed55cbd5`）、编号 312（实际 313）、HANDOVER 少 5,775 B、
+安装器丢掉 `Get-FileHash`/`PSModulePath`/委托链三处修复。
+**只有 `src/host-native/` 5 个文件是真正新增。** 逐文件挑采后 `ALL GATES PASS`。

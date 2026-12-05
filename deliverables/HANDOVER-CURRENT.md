@@ -12,10 +12,14 @@
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 12:35 → 见 §0.27**：11.0.302 覆盖（24 项加固）已完成并推送（`7f4364d`）；
-> 驱动已签名部署 **`ed55cbd5…` / 207,072 B**，五值一致，**已武装 `FilterArmed=1` / `DeploySeq=68`**；
-> setup 离线包已出（28,373,035 B，桌面副本 `ddcdae70…`）。**唯一待办 = 重启一次并验 5 项。**
+> **最新状态 = 2026-12-05 13:30 → 见 §0.28**：11.0.302 覆盖的**修订包**（`...(1).zip`）是
+> 用旧快照打的，**9 个文件是回退**，只采了 `src/host-native/` 5 个真新增（UI 健壮性）。
+> 新增 **`tools/overwrite_pkg_diff.py`**（覆盖包比对 + 回退自动检测，退出码 1 = 有回退）
+> 与 **`AGENTS.md §8`** 覆盖包纪律 —— **以后任何覆盖包先跑比对，禁止无脑 `unzip -o`**。
+> 驱动 `ed55cbd5` / 207,072 B 仍在跑；安装目录 Host 仍旧版（待跑 `RB-swap-host.cmd`）；
+> `/api/volumes` 为 0，需重配加速卷。
 >
+> **（2026-12-05 12:35 → §0.27）** 签名部署完成 + setup 离线包已出。
 > **（2026-12-05 12:30 → §0.26）** 11.0.302 覆盖审查。**包名 302，版本号仍 11.0.300**。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归（蓝屏级）/ 记录池泄漏已修。
 
@@ -1434,6 +1438,81 @@ WriteReq=236 WriteBytes=1,455,104 DirtyBytes=0 WriteBackMode=0
 5. `LastBootHealthy=1` + 驱动文件 mtime **早于**系统启动时间（⇒ 新映像已加载，而非仅写到磁盘）
 
 **重启前不要再跑 deploy**（R8：一次部署只重启一次）。
+
+---
+
+## §0.28 覆盖包回退事故 + 比对工具入库（2026-12-05 13:30）
+
+### 事故
+
+用户投喂 `RAMBlockCache_V11_0_302_Complete_Overwrite (1).zip`（2,219,897 B），
+**它是在本日全部修复完成之后、用旧快照打的包**。逐文件比对结果：14 个 MODIFIED 中
+**只有 5 个是真正新增**，另外 9 个全是回退：
+
+| 回退项 | 包内值 | 仓库实际 | 若照抄的后果 |
+|---|---|---|---|
+| `deploy.ps1` / `verify_deploy_signature.ps1` | 锚点 `06e54eb1` | **`ed55cbd5`** | `check_signature` 红；部署 fail-closed |
+| `AGENTS.md` | 312 / 313 | 313 / 314 | Gate22 红 |
+| `HANDOVER-CURRENT.md` | 81,487 B | 87,262 B | 丢 §0.25–§0.27 |
+| `setup/Install-RAMBlockCache.ps1` | 26,608 B | 27,494 B | `Get-FileHash` 崩溃复活 |
+| `setup/OneClick_Install.cmd` | 1,500 B | 2,080 B | PSModulePath 污染复活 |
+| `setup/Build-OfflineInstallerBundle.ps1` | 7,472 B | 8,520 B | 安装说明不再入包 |
+| `src/scripts/build_setup.ps1` | 22,270 B | 23,130 B | 委托链 `Split-Path` 空值复活 |
+| `README.md` | 旧锚点 | `ed55cbd5` | 文档与实体不符 |
+
+`NEW` 三项照旧是打包伪影（`gitattributes` / `gitignore` / `github/`，前导点被剥离）。
+
+**处置**：只采 `src/host-native/` 5 个文件（真正新增），其余 9 个保留仓库版本。
+编译 `cf92934b…` / 375,296 B（原 374,272）；`ALL GATES PASS`，锚点仍 `ed55cbd5`。
+
+### 采到的 5 个文件是什么（UI 健壮性）
+
+- `DCompCompositor::SetSuspended(bool)` —— 最小化时把 DComp 根视觉置 null + Commit，释放 GPU 资源
+- `WM_MOVE` / 移动结束 → `WebViewHost::NotifyMoved()` → `NotifyParentWindowPositionChanged()`
+  ⇒ 修「拖窗口时 WebView2 内容脱节」
+- `WM_ACTIVATE` 失焦 → `ReleaseCapture()` ⇒ 修「拖拽后鼠标被吸住」
+- 最小化 → `WS_EX_TRANSPARENT` + 隐藏 WebView；`IsIconic` → `HTTRANSPARENT`
+- 窗口样式补 `WS_SYSMENU` ⇒ 修「无边框窗口 Alt+F4 / 系统菜单关不掉」
+
+### 新增防线（这是本次最重要的产出）
+
+1. **`tools/overwrite_pkg_diff.py`** —— 覆盖包比对 + 回退自动检测，只读。
+   - `python tools/overwrite_pkg_diff.py --zip <包>` 或 `--stage <已解压目录>`
+   - **退出码 1 = 检出回退信号 ⇒ 禁止整体 `unzip -o`**
+   - 四类哨兵：锚点不符 / 编号倒退 / HANDOVER 缩水 / `[FIX 日期]` 标记缺失
+   - 自动把无点伪影单列，不混进「真正新增」
+   - **反向验证**：拿本次回退包跑，8 条信号全部命中，`TOOL_EXIT=1`
+2. **`AGENTS.md` §8「覆盖包纪律」** —— 强制动作、四类信号表、打包伪影、覆盖后三件事、本案案例。
+   §0 开机动作加了指向 §8 的告示。
+3. 约定：**以后每处修复都在注释里留 `[FIX YYYY-MM-DD]`** —— 这是让哨兵 4 生效的前提。
+
+### 本轮另外两个交付物
+
+- `deliverables/RB-swap-host.cmd` —— 一次 UAC 完成「停 Host → 备份 `.old` → 换新 exe →
+  打两处哈希 → 启动」，用于**不重装、不重启**地验证 Host 改动。
+- `setup/安装说明.txt` 已在包内双份（根 + `setup\`），纯文本中文名、UTF-8 BOM + CRLF。
+
+### 当前系统状态（截至 13:30）
+
+| 项 | 值 |
+|---|---|
+| 驱动 | `ed55cbd5…` / 207,072 B / Valid（`System32` 与 dist 同哈希） |
+| daemon | PID 26832 运行中，`/api/health` `driverConnected=true`、`mode=kernel-active` |
+| 安装目录 Host | **仍是旧的** `88F13A60…` / 374,272 B（尚未跑 `RB-swap-host.cmd`） |
+| `/api/volumes` | **0 卷** —— 安装器把 `HasConfiguredVolumes` 置 0，需在界面重配加速卷 |
+| `FilterArmed` / `DeploySeq` | 不存在（安装器重置为基线，见 §0.27 后续待查项） |
+
+### 待办（按优先级）
+
+1. 跑 `deliverables\RB-swap-host.cmd` 看 Host 四处修复效果（不动驱动/daemon）。
+2. 重打包 setup（把新 Host 375,296 B 带进包）；打包前必须先重算清单。
+3. 在界面里重新配置加速卷（否则一直 0 卷）。
+4. **待查**：安装后 `Parameters` 只剩 4 个基线值，原 50+ 配置消失 —— 责任方未定位
+   （安装器零 `Remove-ItemProperty`、驱动无删键调用、日志无卸载步骤）。
+5. **待判定**：`FilterArmed` 路径分裂 —— `deploy.ps1` 写 `Parameters\FilterArmed`，
+   `boot_guard.ps1:68` 写服务键根 `$svc\FilterArmed`，驱动读 `Parameters\`。
+6. **L-2 已确认**：`/api/health` 的 `version` 硬编码 `11.0.0`，应改 `env!("CARGO_PKG_VERSION")`。
+7. **J-1 仍未定**（312 遗留）：`rbio.c` 命中路径不喂 `RbPrefStream`。
 
 ---
 

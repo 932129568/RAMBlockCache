@@ -106,6 +106,12 @@ void DCompCompositor::Resize(uint32_t width, uint32_t height) {
     }
 }
 
+void DCompCompositor::SetSuspended(bool suspended) {
+    if (!dcompTarget_ || !dcompDevice_) return;
+    dcompTarget_->SetRoot(suspended ? nullptr : rootVisual_.Get());
+    dcompDevice_->Commit();
+}
+
 void DCompCompositor::SetCaptureExclusion(bool excludeSelf) {
     captureExcluded_ = excludeSelf;
     SetWindowDisplayAffinity(hwnd_, excludeSelf ? 0x00000011u : 0x00000000u);

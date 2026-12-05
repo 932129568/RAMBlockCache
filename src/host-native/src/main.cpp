@@ -319,6 +319,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
     case WM_NCHITTEST: {
+        if (IsIconic(hwnd)) return HTTRANSPARENT;
         if (!IsZoomed(hwnd)) {
             RECT rc{};
             GetClientRect(hwnd, &rc);
@@ -346,7 +347,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
     case WM_EXITSIZEMOVE: {
         KillTimer(hwnd, kDragTimerId);
-        if (state) RenderOneFrame(*state, hwnd, true, false);
+        if (state) {
+            state->webview.NotifyMoved();
+            RenderOneFrame(*state, hwnd, true, false);
+        }
+        return 0;
+    }
+    case WM_MOVE: {
+        if (state) state->webview.NotifyMoved();
         return 0;
     }
     case WM_TIMER: {
@@ -360,6 +368,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         DefWindowProcW(hwnd, msg, wParam, lParam);
         auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
         if (state && wp && !(wp->flags & SWP_NOMOVE)) {
+            state->webview.NotifyMoved();
             static ULONGLONG s_lastMoveTick = 0;
             ULONGLONG nowTick = GetTickCount64();
             if (nowTick - s_lastMoveTick >= 8) {
@@ -369,19 +378,51 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         return 0;
     }
+    case WM_ACTIVATE: {
+        if (LOWORD(wParam) == WA_INACTIVE) {
+            ReleaseCapture();
+        }
+        return 0;
+    }
+    case WM_SHOWWINDOW: {
+        if (state) {
+            const bool showing = (wParam == TRUE) && !IsIconic(hwnd);
+            LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, showing ? (ex & ~WS_EX_TRANSPARENT) : (ex | WS_EX_TRANSPARENT));
+            state->compositor.SetSuspended(!showing);
+            state->webview.SetVisible(showing);
+        }
+        break;
+    }
     case WM_SIZE: {
-        if (state && wParam != SIZE_MINIMIZED) {
-            uint32_t w = LOWORD(lParam);
-            uint32_t h = HIWORD(lParam);
-            state->compositor.Resize(w, h);
-            state->webview.Resize(w, h);
-            if (state->webview.IsReady()) {
-                state->webview.PostJsonMessage(
-                    IsZoomed(hwnd)
-                        ? L"{\"type\":\"rbc-window-state\",\"maximized\":true}"
-                        : L"{\"type\":\"rbc-window-state\",\"maximized\":false}");
+        if (state) {
+            if (wParam == SIZE_MINIMIZED) {
+                ReleaseCapture();
+                LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if (!(ex & WS_EX_TRANSPARENT)) {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT);
+                }
+                state->webview.SetVisible(false);
+                state->compositor.SetSuspended(true);
+            } else {
+                LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if (ex & WS_EX_TRANSPARENT) {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT);
+                }
+                state->compositor.SetSuspended(false);
+                state->webview.SetVisible(true);
+                uint32_t w = LOWORD(lParam);
+                uint32_t h = HIWORD(lParam);
+                state->compositor.Resize(w, h);
+                state->webview.Resize(w, h);
+                if (state->webview.IsReady()) {
+                    state->webview.PostJsonMessage(
+                        IsZoomed(hwnd)
+                            ? L"{\"type\":\"rbc-window-state\",\"maximized\":true}"
+                            : L"{\"type\":\"rbc-window-state\",\"maximized\":false}");
+                }
+                RenderOneFrame(*state, hwnd, true, false);
             }
-            RenderOneFrame(*state, hwnd, true, false);
         }
         return 0;
     }
@@ -484,7 +525,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         WS_EX_NOREDIRECTIONBITMAP,
         kWindowClassName,
         L"RAMBlockCache V11.0.300",
-        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
         CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820,
         nullptr, nullptr, hInst, &state
     );

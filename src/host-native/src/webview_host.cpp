@@ -405,6 +405,18 @@ void WebViewHost::Focus() {
     }
 }
 
+void WebViewHost::SetVisible(bool visible) {
+    if (impl_->controller) {
+        impl_->controller->put_IsVisible(visible ? TRUE : FALSE);
+    }
+}
+
+void WebViewHost::NotifyMoved() {
+    if (impl_->controller && ready_) {
+        impl_->controller->NotifyParentWindowPositionChanged();
+    }
+}
+
 void WebViewHost::Resize(uint32_t width, uint32_t height) {
     if (impl_->controller && width > 0 && height > 0) {
         RECT bounds{ 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };

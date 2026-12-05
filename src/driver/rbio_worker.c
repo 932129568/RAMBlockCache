@@ -419,8 +419,15 @@ static VOID RbReadWorker(PRB_IOCTX ctx, PRB_IOWORKER w)
 
     if (!tgt) {
         RbNoteBypass(ext, RB_BYPASS_RESOURCE);
-        s = STATUS_INSUFFICIENT_RESOURCES;
-        goto done;
+        if (ext->Stream && !g_Rb.Unloading &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL &&
+            rb_stream_has_dirty_range(ext->Stream, cur, remaining))
+            rb_stream_flush(ext->Stream, 1);
+        RbForward(ext->FilterDevice, irp);
+        RbIoCompleteMark();
+        RbCtxFree(ctx);
+        RbDerefExt(ext);
+        return;
     }
 
     /* [96 §2] 迟到 IO 重校验（worker 出队后）：分发时已过热开关门，但入队后
@@ -598,8 +605,16 @@ static VOID RbWriteWorker(PRB_IOCTX ctx, PRB_IOWORKER w)
     wb  = RbIsWriteBack(ext);
     if (!tgt) {
         RbNoteBypass(ext, RB_BYPASS_RESOURCE);
-        s = STATUS_INSUFFICIENT_RESOURCES;
-        goto done;
+        if (ext->Stream) {
+            if (rb_stream_has_dirty_range(ext->Stream, (rb_u64)off, (size_t)len))
+                rb_stream_flush(ext->Stream, 1);
+            RbInvalidateAfterFlush(ext->Stream, (rb_u64)off, (rb_u64)len);
+        }
+        RbForward(ext->FilterDevice, irp);
+        RbIoCompleteMark();
+        RbCtxFree(ctx);
+        RbDerefExt(ext);
+        return;
     }
 
     /* [ADMIT-1] 进程排除同样作用于写缓存（直写下盘，不入缓存） */

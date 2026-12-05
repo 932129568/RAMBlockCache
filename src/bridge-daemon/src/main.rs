@@ -859,6 +859,7 @@ fn encode_config_payload(body: &str) -> [u8; 156] {
         out[4..8].copy_from_slice(&1u32.to_le_bytes());
         out[8..12].copy_from_slice(&1u32.to_le_bytes());
         out[16..20].copy_from_slice(&2048u32.to_le_bytes());
+        out[48..52].copy_from_slice(&2u32.to_le_bytes());
         out[136..140].copy_from_slice(&1u32.to_le_bytes());
     }
     let fields: [(&str, usize); 22] = [

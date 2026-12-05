@@ -339,7 +339,8 @@ function Initialize-BootGuardSafeBaseline {
         @{ Name = "ReadCacheEnabled";  Value = 1 },
         @{ Name = "WriteCacheEnabled"; Value = 1 },
         @{ Name = "AutoMemory";        Value = 1 },
-        @{ Name = "CacheSizeMB";       Value = 2048 }
+        @{ Name = "CacheSizeMB";       Value = 2048 },
+        @{ Name = "CachePagingIo";     Value = 2 }
     )) {
         if ($null -eq (Get-ItemProperty -Path $paramKey -Name $defKv.Name -ErrorAction SilentlyContinue)) {
             New-ItemProperty -Path $paramKey -Name $defKv.Name -PropertyType DWord -Value $defKv.Value -Force | Out-Null

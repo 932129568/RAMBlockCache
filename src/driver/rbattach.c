@@ -632,7 +632,7 @@ static void RbResumeTrack(WCHAR letter, BOOLEAN add)
     }
     if (NT_SUCCESS(st)) {
         RtlStringCchCopyW(s_ResumeLetters, 32, out);
-        RbLog(0, __LINE__, (LONG)(add ? 1 : 0), L"resume list updated");
+        RbLog(0, __LINE__, (LONG)(add ? 1 : 0), j == 0 ? L"resume list cleared (empty)" : L"resume list updated");
     }
 }
 
@@ -644,7 +644,7 @@ VOID RbLoadResumeLetters(VOID)
     UNICODE_STRING key = RTL_CONSTANT_STRING(RB_REG_PARAMS);   /* [FIX 2026-11-05] 原手写转义坏 */
     UNICODE_STRING val; OBJECT_ATTRIBUTES oa; HANDLE h; NTSTATUS st;
     UCHAR buf[256]; ULONG len = 0;
-    if (InterlockedExchange(&s_ResumeLoaded, 1)) return;
+    if (InterlockedCompareExchange(&s_ResumeLoaded, 0, 0) != 0) return;
     RtlZeroMemory(s_ResumeLetters, sizeof(s_ResumeLetters));
     { /* 本地初始化（RbInitUS 是 rbdriver.c 的 static，不可跨文件） */
       static const WCHAR nm[] = L"ResumeLetters";
@@ -653,7 +653,11 @@ VOID RbLoadResumeLetters(VOID)
       val.MaximumLength = (USHORT)sizeof(nm); }
     InitializeObjectAttributes(&oa, &key, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     st = ZwOpenKey(&h, KEY_QUERY_VALUE, &oa);
-    if (!NT_SUCCESS(st)) return;
+    if (!NT_SUCCESS(st)) {
+        if (st == STATUS_OBJECT_NAME_NOT_FOUND) InterlockedExchange(&s_ResumeLoaded, 1);
+        return;
+    }
+    InterlockedExchange(&s_ResumeLoaded, 1);
     st = ZwQueryValueKey(h, &val, KeyValuePartialInformation, buf, sizeof(buf), &len);
     if (NT_SUCCESS(st)) {
         PKEY_VALUE_PARTIAL_INFORMATION k = (PKEY_VALUE_PARTIAL_INFORMATION)buf;

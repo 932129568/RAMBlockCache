@@ -933,7 +933,7 @@ static void SetDefaults(DWORD autoAttach, DWORD writeBack)
     struct { LPCWSTR n; DWORD v; } t[] = {
         { L"CacheSizeMB", 2048 }, { L"AutoMemory", 1 }, { L"WriteBack", writeBack }, { L"SystemVolumeCached", 0 },
         { L"FlushIntervalMs", 60000 }, { L"DirtyHighPct", 60 }, { L"DirtyLowPct", 40 },
-        { L"AutoAttach", autoAttach },
+        { L"AutoAttach", autoAttach }, { L"CachePagingIo", 2 },
     };
     LONG fr = ERROR_SUCCESS;
     for (DWORD i = 0; i < ARRAYSIZE(t); i++) {

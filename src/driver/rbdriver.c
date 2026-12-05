@@ -271,7 +271,8 @@ LONG RbSafeModeLoad(VOID)
        （DriverEntry 顺序: RbBootFailLoad 先行，三目无条件赋值会把保护清掉） */
     if (!s_lastBootHealthy && !s_graceBoot && RbRegGetDW(L"LastCleanShutdown", 0) == 0) {
         g_Rb.SafeMode = 1;
-        RbLog(1, __LINE__, 0, L"safe mode ON (last boot unhealthy & shutdown unclean)");
+        g_Rb.Config.CachePagingIo = 0;
+        RbLog(1, __LINE__, 0, L"safe mode ON (last boot unhealthy & shutdown unclean; CachePagingIo forced 0)");
     }
     /* [V10.3.2] N-1: 删除第三处写点——LastCleanShutdown 全工程只有两个写点：
        ① 写 0：RbBootFailLoad 读后消费（本函数上方，见 LastCleanShutdown 复位段）；
@@ -436,6 +437,10 @@ VOID RbBootFailLoad(VOID)
     g_Rb.BootLoopGuard = (fails >= 2);
 
     /* [V10.2 语义保留] 自断环：armed 且确认上次引导失败且非宽限首启 */
+    if (fails >= 1 && !grace && RbRegGetDW(L"CachePagingIo", 0) != 0) {
+        RbRegSetDW(L"CachePagingIo", 0);
+        RbLog(2, __LINE__, 0, L"boot fail guard: reset CachePagingIo=0");
+    }
     if (armed && fails >= 1 && !grace) {
         InterlockedExchange(&s_selfDisable, 1);   /* [150] 原子置位（读侧见 RbSelfDisabled） */
         RbLog(2, __LINE__, 0, L"self-disable: armed boot failed, not attaching any volume");
@@ -455,6 +460,7 @@ VOID RbBootFailLoad(VOID)
     }
     if (g_Rb.BootLoopGuard) {
         g_Rb.SafeMode = 1;           /* 保守：全程 write-through */
+        g_Rb.Config.CachePagingIo = 0;
         /* [FIX A-8/R6C-01] 日志改如实语义：原文案宣称"拒绝挂载"，实际当时只置
          * SafeMode（挂载路径零消费）——误导现场排查。拒绝闸门现由 rbattach.c
          * 三处挂载入口落地（见 rb_common.h BootLoopGuard 注释）。 */
@@ -1308,6 +1314,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
     g_Rb.Config.AutoUsePct = RB_DEFAULT_AUTO_USEPCT;
     g_Rb.Config.BlockSize = RB_DEFAULT_BLOCK_SIZE;
     g_Rb.Config.TinyLFU = RB_DEFAULT_TINYLFU;
+    g_Rb.Config.CachePagingIo = 2; /* [319] PASSIVE-only paging I/O caching by default */
     /* FIX[P2-1]: 持久化配置覆盖默认值；读 AutoAttach */
     RbLoadConfig(&g_Rb.Config);
     /* [BUG3] AutoAttach 默认 1：开机即把数据卷挂入缓存（PrimoCache 式"开机即热"）。

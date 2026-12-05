@@ -6,23 +6,23 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 319**
+> **下一个可用编号 = 320**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 17:30 → 见 §0.35**：**306 已部署上线并稳定**（`4BF9B015` / 207,584 B /
-> 锚点三处一致 / `BootFailCount=0`），但**读缓存仍不工作** —— `CachePagingIo=0`，普通文件读全是
-> 分页 I/O 被全透传（实测 128 MB 读 `dReadReq=0`，15× 加速全来自 OS 页缓存）。
-> **306 修的是"开就崩"的根因，不是"打开"这个动作。** 要工作必须 `CachePagingIo=2`。
-> 全问题 18 项 + 一次性解决 8 步 = `deliverables/318-all-issues-and-closure-plan-2026-12-05.md`。
-> 卷：`E/F/N` 已挂，`D` 待重启（`ResumeLetters='EFND'` 已就位）。
+> **最新状态 = 2026-12-05 17:45 → 见 §0.36**：**307 让 `CachePagingIo=2` 成为默认**
+> （`rbdriver.c:1317`）+ **内核熔断**（引导失败 `fails>=1 && !grace` 自动复位注册表为 0，
+> SafeMode/BootLoopGuard 强制 0）+ **P1-6 `ResumeLetters` 锁死空串已修** +
+> MDL 映射失败改为透传原始 MDL（消 0x7A/0xEF）。
+> ⇒ **熔断消解了"循环崩、进不了系统"这个前提**，318 §5 第 3 步的拒绝理由不再成立。
+> 驱动 205,824 B / `f8a64fdb`（**未签名**），门禁 PASS。**这次部署等于"读缓存功能上线"。**
 >
-> **（2026-12-05 16:50 → §0.34）** 306：`ERESOURCE` 补临界区（真根因）+ `CachePagingIo=2` 第三档。
-> **（2026-12-05 16:05 → §0.33）** 304：修 0xA 的 H1 侧（PAGED→NON_PAGED + IRQL 守卫）。
-> **（2026-12-05 15:35 → §0.32）** 内核崩溃分析（`CachePagingIo=1` 必现 0xA）。
-> **（2026-12-05 15:00 → §0.31）** 303 零回退；**L-2 已真机闭合**。
+> **（2026-12-05 17:30 → §0.35）** 318：18 项全问题 + 一次性解决 8 步。
+> **（2026-12-05 16:50 → §0.34）** 306：`ERESOURCE` 补临界区（真根因）+ 第三档。
+> **（2026-12-05 16:05 → §0.33）** 304：修 0xA 的 H1 侧。
+> **（2026-12-05 15:35 → §0.32）** 内核崩溃分析。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -1960,6 +1960,60 @@ D 4 项（红线目录 / 禁开 1 / PSModulePath / **只认驱动统计**）
 - 设 `=2` 必须 `SET_CONFIG` **传全量 23 字段**，否则 P2-1 会把读写方向清 0。
 - **永不用 `=1`**（315 已证 2 分钟内 0xA）。
 - 判据只认 `ReadReq`/`ReadHit`/`ChunkCount`，**不认吞吐比**。
+
+---
+
+## §0.36 307 覆盖：`CachePagingIo=2` 成默认 + 内核熔断 + ResumeLetters 修复（2026-12-05 17:45）
+
+上游报告 = `deliverables/319-paging-io-safe-default-and-bsod-hardening-2026-12-05.md`（包里自带，已采）
+
+### 这一版改变了结论：读缓存默认开启
+
+| 项 | 307 的做法 | 位置 |
+|---|---|---|
+| **默认值** | `g_Rb.Config.CachePagingIo = 2` | `rbdriver.c:1317` |
+| **引导失败熔断** | `if (fails >= 1 && !grace && 注册表值 != 0) { 写 0 }` | `rbdriver.c:440-442` |
+| **SafeMode 强制 0** | `g_Rb.Config.CachePagingIo = 0` + 日志 | `rbdriver.c:274-275` |
+| **BootLoopGuard 强制 0** | 同上（`:463`） | `rbdriver.c` |
+| **钳位** | `RbClampConfig` 钳 0..2 | `rbctl.c` |
+| **P1-6 ResumeLetters** | `s_ResumeLoaded` 仅在 `ZwOpenKey` 成功或 `STATUS_OBJECT_NAME_NOT_FOUND` 时置 1 | `rbattach.c` |
+| **0x7A/0xEF 风险** | `RbMapIrpBuffer` 失败不再 `STATUS_INSUFFICIENT_RESOURCES`，改透传原始 MDL | `rbio_worker.c` |
+| 安装器 / setup 引擎 | 键缺失时写 `CachePagingIo=2` | `Install-RAMBlockCache.ps1` / `ramboostsetup.c` |
+
+### 为什么熔断消解了我之前的拒绝理由
+
+318 §5 第 3 步我拒绝设 `=2`，理由是"崩了会循环崩、可能进不了系统"。
+307 的 `RbBootFailLoad` 熔断**改变了这个前提**：引导失败（`fails>=1 && !grace`）时
+**自动把注册表 `CachePagingIo` 复位为 0**，下一次引导必定是安全值。
+⇒ 循环崩的路径被切断。
+
+**残留边界**：`fails` 只统计**引导期**失败。运行期崩溃（用户读文件时）不会 `fails+1`，
+所以不在熔断覆盖内 —— 但 `=2` 只让 PASSIVE 级分页进缓存，且 `ERESOURCE` 已修（306），
+运行期风险显著低于 `=1`。
+
+### 编译与门禁
+
+| 项 | 值 |
+|---|---|
+| 驱动 | **205,824 B / `f8a64fdb…`**（未签名；306 是 205,312，+512 B 来自熔断与 MDL 透传） |
+| 栈帧预算 | OK（dispatch ≤ 230 B） |
+| daemon | BUILD OK |
+| 门禁 | **ALL GATES PASS**（编号已同步 319/320） |
+
+### 下一步：这次部署等于"功能上线"
+
+1. **签名 + 部署**（`RB-deploy-306.cmd`，脚本通用；或跑 `sign_driver.ps1` + `deploy.ps1`）
+2. **重启**
+3. 重启后**默认就是 `CachePagingIo=2`** ⇒ 读缓存应开始工作
+4. 判据（三条同时）：`/api/stats` 的 `ReadReq` 增长 / `ChunkCount>0` / 二次读 `ReadHit>0`
+5. **若引导期崩** ⇒ 熔断自动复位 0，第二次引导安全；此时跑 `RB-restore-paging.cmd` 确认
+
+### 仍需注意
+
+- 307 的改动**未经真机验证**（上游明确写"本环境无 WDK/MSVC，需在 Windows 端重编并签名"）。
+- `ResumeLetters` 修复未验证（重启后看 `D` 是否挂上）。
+- 客户机 INF + 签名策略仍未复验（318 P0-1/P0-2）。
+- H2（`P1` 的 4 GB 对齐）仍未解释，但 `=2` 的上线不再依赖它先解决（熔断提供兜底）。
 
 ---
 

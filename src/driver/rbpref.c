@@ -178,6 +178,7 @@ VOID RbPrefStream(PVOID Extp, ULONG64 lba, ULONG len)
     RB2_POL pol; LARGE_INTEGER now;
 
     if (!ext || ext->IsSystem || !ext->LowerDevice) return;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
 
     RbPolGetFor(ext->Letter, &pol);          /* [FIX B2-P1-2] 缓存已下沉进 RbPolGetFor
                                               * （代戳驱动，REFRESH 后立即重读）；

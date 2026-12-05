@@ -931,7 +931,7 @@ static void SetDefaults(DWORD autoAttach, DWORD writeBack)
      *     FlushIntervalMs/DirtyHighPct 等一次重装全丢）。安装语义=补缺省，
      *     不是重置配置；要重置请删注册表值后重装。 */
     struct { LPCWSTR n; DWORD v; } t[] = {
-        { L"CacheSizeMB", 0 }, { L"WriteBack", writeBack }, { L"SystemVolumeCached", 0 },
+        { L"CacheSizeMB", 2048 }, { L"AutoMemory", 1 }, { L"WriteBack", writeBack }, { L"SystemVolumeCached", 0 },
         { L"FlushIntervalMs", 60000 }, { L"DirtyHighPct", 60 }, { L"DirtyLowPct", 40 },
         { L"AutoAttach", autoAttach },
     };

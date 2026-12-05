@@ -62,7 +62,7 @@ static NTSTATUS RbReadRegValue(PCWSTR keyPath, PCWSTR valueName,
     RtlInitUnicodeString(&k, keyPath);
     st = RbRegQueryValue(&k, valueName, &qd, &qs, &qt);
     if (NT_SUCCESS(st)) {
-        copy = ExAllocatePool2(POOL_FLAG_PAGED, qs + sizeof(WCHAR), RB_POOL_TAG);
+        copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, qs + sizeof(WCHAR), RB_POOL_TAG);
         if (copy) {
             RtlCopyMemory(copy, qd, qs);
             ((PWCHAR)copy)[qs / sizeof(WCHAR)] = L'\0';
@@ -477,7 +477,8 @@ NTSTATUS RbEnsureEngine(VOID)
     if (g_Rb.Engine == NULL) {
         rb_config cfg;
         RtlZeroMemory(&cfg, sizeof(cfg));
-        cfg.max_bytes   = ((rb_u64)g_Rb.Config.CacheSizeMB) << 20;
+        rb_u64 initMb   = (g_Rb.Config.CacheSizeMB > 0) ? (rb_u64)g_Rb.Config.CacheSizeMB : (rb_u64)RB_DEFAULT_CACHE_MB;
+        cfg.max_bytes   = initMb << 20;
         cfg.block_size  = g_Rb.Config.BlockSize;
         cfg.user_ctx    = NULL;
         cfg.writeback   = RbWritebackCb;

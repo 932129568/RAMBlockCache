@@ -123,7 +123,7 @@ NTSTATUS RbRegQueryValue(PUNICODE_STRING Path, PCWSTR Name,
     if (!NT_SUCCESS(st)) return st;
     for (;;) {
         if (buf) ExFreePoolWithTag(buf, RB_POOL_TAG);
-        buf = ExAllocatePool2(POOL_FLAG_PAGED, need, RB_POOL_TAG);
+        buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, need, RB_POOL_TAG);
         if (!buf) { ZwClose(h); return STATUS_INSUFFICIENT_RESOURCES; }
         st = ZwQueryValueKey(h, &v, KeyValuePartialInformation, buf, need, &need);
         if (st == STATUS_BUFFER_OVERFLOW || st == STATUS_BUFFER_TOO_SMALL) continue;
@@ -137,7 +137,7 @@ NTSTATUS RbRegQueryValue(PUNICODE_STRING Path, PCWSTR Name,
              * ExAllocatePool2(0) 返回 NULL 被误报 INSUFFICIENT_RESOURCES */
             if (OutType) *OutType = kv->Type;
         } else {
-            copy = ExAllocatePool2(POOL_FLAG_PAGED, kv->DataLength, RB_POOL_TAG);
+            copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, kv->DataLength, RB_POOL_TAG);
             if (copy) {
                 RtlCopyMemory(copy, kv->Data, kv->DataLength);
                 *OutData = copy;

@@ -23,7 +23,8 @@ NTSTATUS RbCreateEngineOnly(ULONG newBs)
     ExAcquireFastMutex(&g_Rb.EngineMutex);
     if (g_Rb.Engine) { ExReleaseFastMutex(&g_Rb.EngineMutex); return STATUS_SUCCESS; }
     RtlZeroMemory(&cfg, sizeof(cfg));
-    cfg.max_bytes         = ((rb_u64)g_Rb.Config.CacheSizeMB) << 20;
+    rb_u64 initMb         = (g_Rb.Config.CacheSizeMB > 0) ? (rb_u64)g_Rb.Config.CacheSizeMB : (rb_u64)RB_DEFAULT_CACHE_MB;
+    cfg.max_bytes         = initMb << 20;
     cfg.block_size        = newBs;
     cfg.user_ctx          = NULL;
     cfg.writeback         = RbWritebackCb;

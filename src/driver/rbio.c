@@ -16,9 +16,10 @@
 
 PVOID RbMapIrpBuffer(PIRP irp)
 {
-    if (irp->MdlAddress)
-        if (!irp || !irp->MdlAddress) return NULL;
-    return MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority);
+    if (!irp) return NULL;
+    if (irp->MdlAddress) {
+        return MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+    }
     return irp->AssociatedIrp.SystemBuffer;
 }
 
@@ -476,7 +477,7 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      * worker 又放行并命中缓存（124 号 T4 实测 MSMPENG.EXE 仍 18/18 命中）。
      * 本版把结果存入 RB_IOCTX.Admitted 随 IRP 传递，worker 直接消费，
      * 每条 IRP 的 Rb2Count(15,1) 也恰好只计一次。 */
-    admitted = RbFeatAdmit(ext);
+    admitted = ((irp->Flags & IRP_PAGING_IO) && KeGetCurrentIrql() > PASSIVE_LEVEL) ? TRUE : RbFeatAdmit(ext);
     /* [OPT 2026-11-01] 内联写吸收快路径（回写模式）：rb_write_ex 吸收成功且无
      * direct 区间时就地完成（省 dispatch→worker 往返）。pre=NULL = 无写前快照
      * （core 契约 "mask==NULL 视为 0 容量"）：吸收成功则快照本就不需要（无失败
@@ -521,7 +522,8 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      * （4K 随机读的主要成本）。任一 miss → 回退 worker 路径。
      * 特征钩子/遥测与 worker 路径对齐（准入语义不绕过）。 */
     if (sp->MajorFunction == IRP_MJ_READ &&
-        KeGetCurrentIrql() <= APC_LEVEL && len <= (1u << 20)) {
+        ((irp->Flags & IRP_PAGING_IO) ? (KeGetCurrentIrql() == PASSIVE_LEVEL) : (KeGetCurrentIrql() <= APC_LEVEL)) &&
+        len <= (1u << 20)) {
         PVOID tgt;
         LARGE_INTEGER lat0;
         BOOLEAN latS, allHit;

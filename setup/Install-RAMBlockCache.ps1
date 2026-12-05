@@ -334,6 +334,17 @@ function Initialize-BootGuardSafeBaseline {
     New-ItemProperty -Path $paramKey -Name "LastBootHealthy" -PropertyType DWord -Value 0 -Force | Out-Null
     New-ItemProperty -Path $paramKey -Name "BootReachedUser" -PropertyType DWord -Value 0 -Force | Out-Null
     New-ItemProperty -Path $paramKey -Name "BootGuardVersion" -PropertyType DWord -Value 11 -Force | Out-Null
+    foreach ($defKv in @(
+        @{ Name = "Enabled";           Value = 1 },
+        @{ Name = "ReadCacheEnabled";  Value = 1 },
+        @{ Name = "WriteCacheEnabled"; Value = 1 },
+        @{ Name = "AutoMemory";        Value = 1 },
+        @{ Name = "CacheSizeMB";       Value = 2048 }
+    )) {
+        if ($null -eq (Get-ItemProperty -Path $paramKey -Name $defKv.Name -ErrorAction SilentlyContinue)) {
+            New-ItemProperty -Path $paramKey -Name $defKv.Name -PropertyType DWord -Value $defKv.Value -Force | Out-Null
+        }
+    }
     Write-Log "OK" ("Initialized A4 BootLoopGuard baseline: HasConfiguredVolumes=0, BootFailCount=0, " +
                     "FilterArmed=1, DeploySeq={0}, DeployAck=0 (grace). " -f ($prevSeq + 1) +
                     "An all-zero FilterArmed/DeploySeq/DeployAck would be read as a half-install " +
@@ -357,8 +368,9 @@ function Install-KernelDriverIfPresent {
     Import-RootCertIfPresent -Root $Root
 
     $sig = Get-AuthenticodeSignature -LiteralPath $sysFile.FullName
-    Write-Log "INFO" "Driver signature status: $($sig.Status)"
-    if ($sig.Status -ne "Valid") {
+    $isSelfSigned = $sig.SignerCertificate -and ($sig.SignerCertificate.Subject -eq $sig.SignerCertificate.Issuer)
+    Write-Log "INFO" "Driver signature status: $($sig.Status) (selfSigned=$isSelfSigned)"
+    if ($sig.Status -ne "Valid" -or $isSelfSigned) {
         if (Test-SecureBootEnabled) {
             throw "Secure Boot is ENABLED on this machine. Test-signed kernel driver ($($sysFile.Name)) cannot load until Secure Boot is disabled in BIOS/UEFI."
         }
@@ -375,6 +387,8 @@ function Install-KernelDriverIfPresent {
 
     $driverDest = Join-Path $TargetDir "driver"
     New-Item -ItemType Directory -Force -Path $driverDest | Out-Null
+    Get-ChildItem -LiteralPath $driverDest -Include *.inf,*.sys,*.cat,ramboostsetup.exe -File -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
     # [FIX 2026-12-05] -LiteralPath 不支持通配符：原来写
     #     Copy-Item -LiteralPath "$driverSrc\*" -Destination $driverDest -Recurse -Force
     # 这里 "*" 被当作字面文件名，复制静默失败（一个文件都没拷）。实测：
@@ -558,8 +572,15 @@ function Register-BridgeDaemonTask {
             $td.Settings.AllowDemandStart = $true
             $td.Settings.DisallowStartIfOnBatteries = $false
             $td.Settings.StopIfGoingOnBatteries = $false
+            $td.Settings.MultipleInstances = 2
+            $td.Settings.ExecutionTimeLimit = "PT0S"
             $trg = $td.Triggers.Create(8)
             $trg.Enabled = $true
+            $trg2 = $td.Triggers.Create(1)
+            $trg2.StartBoundary = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss")
+            $trg2.Repetition.Interval = "PT5M"
+            $trg2.Repetition.Duration = "P3650D"
+            $trg2.Enabled = $true
             $act = $td.Actions.Create(0)
             $act.Path = $daemonExe
             $act.WorkingDirectory = $TargetDir

@@ -12,16 +12,18 @@
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-06 03:05 → 见 §0.55**：**自签名方案文档（337）** ——
-> 用户问「自用+朋友电脑，不对外发布，要不要申请签名」→ **答：完全不用**。
-> 只需三件事：**`testsigning on`** + **证书进 `Root` 和 `TrustedPublisher` 两个存储区** + **关 Secure Boot**。
-> **关键证据**：本机 `TestSigned=1` 已跑 7 次部署 / 6 次蓝屏恢复，自签名路径早已走通。
-> **绝对不要拷 `.pfx`**（私钥），只拷 `.cer`。
-> **风险**：Windows 大版本更新可能重置 `testsigning`；关 Secure Boot 有安全代价；杀软可能拦截；
-> **蓝屏无微软兜底**（今天已体验 6 次）；朋友电脑不要开回写。
+> **最新状态 = 2026-12-06 04:10 → 见 §0.58**：**V12 minifilter 首次编译成功** ——
+> **`RAMBlockCacheFlt.sys` 54,272 B / `9688e125`**（未签名），**13 个源文件全部 `[ok]` + `BUILD OK`**。
+> **环境前提**：装了**完整 WDK**（`winget install Microsoft.WindowsWDK.10.0.26100`），
+> `Include\10.0.26100.0\km` 出现；NuGet 包仍被裁剪，但 SDK 的 `shared` 补上了头文件。
+> **修掉 8 类臆造 API** + `PsTerminateSystemThread` 不可用 + `RbFeatOnEvict` 未解析，
+> **加 `NTDDI_VERSION=0x0A000008`**（数值而非宏 —— `sdkddkger.h` 也被 `_NTIFS_` 跳过）。
+> **记一处我自己的 bug**：改 `set_budget` 时多写一个 `}`，让函数提前闭合，`:95` 的报错误导我以为是宏问题。
+> **下一步**：签名 → `.inf` 安装 → 虚拟机验 `ReadFile` / `mmap` / Oplock。
 >
+> **（2026-12-06 03:35 → §0.57）** V12 首次真编卡在 WDK 缺 FSFilter 头（NuGet 裁剪）。
+> **（2026-12-06 03:05 → §0.55）** 337：自签名方案（自用+朋友电脑，不用申请签名）。
 > **（2026-12-06 03:00 → §0.54）** V12.0.0：新增 FltMgr minifilter（代码就绪，未编译）。
-> **（2026-12-06 02:00 → §0.53）** 315：分页硬边界封死 + `grace` 修复。
 > **（2026-12-06 01:45 → §0.52）** 334：全程全部问题与根因总表。
 > **（2026-12-06 01:40 → §0.51）** `=1` 成功（5.54x）/ `=2` 不可行。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
@@ -3459,6 +3461,77 @@ Get-ChildItem ".nuget\packages\microsoft.windows.wdk.x64\*\c\Include\*\km" -Filt
 | 编译 | **❌ 卡在缺 `fltUserStructures.h`** |
 | 部署脚本 | `RB-friend-deploy.cmd/.ps1` 已就绪（私钥门 / SecureBoot 预检 / V11-V12 互斥 / testsigning 修复） |
 | V11 | **完全不受影响**（哈希 `0971aa26` 未变） |
+
+---
+
+## §0.58 **V12 minifilter 首次编译成功**（2026-12-06 04:10）
+
+**这是 V12 从「代码就绪，从未编译」到「真的产出 .sys」的第一步。**
+
+```
+BUILD OK
+RAMBlockCacheFlt.sys | size=54272 | sha256=9688e1258c009e1b1ce1b3793671fb20e3344e9ef0e8f906e02e46c3833d63a2
+```
+
+**13 个源文件全部 `[ok]`**：`rb_flt_main` / `_io` / `_ctx` / `_port` / `_l2` / `_pref`
++ `core/cache.c` / `cache_stats` / `cache_read` / `cache_write` / `cache_flush` / `cache_evict` / `read_plan`。
+
+### 编译前必须解决的环境前提
+
+| 项 | 状态 |
+|---|---|
+| **完整 WDK（非 NuGet）** | ✅ **已装**（`winget install Microsoft.WindowsWDK.10.0.26100`）<br>`C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\km` 出现 |
+| 关键头文件 | `km/fltKernel.h` / `shared/fltUserStructures.h` / `shared/ntstatus.h` **全部可见** |
+
+**注意**：**NuGet 的 `microsoft.windows.wdk.x64` 包被裁剪**（缺 `fltUserStructures.h`），
+但 `wdkRoot` 仍指向它 —— 现在能编是因为 **SDK 的 `shared` 补上了那些头**。
+`build.ps1` 的 `INCLUDE` 组合是：`$sdkInc\shared;$sdkInc\ucrt;$wdkInc\km;$wdkInc\shared;$Msvc\include`。
+
+### 修掉的 8 类问题（全部带 `[FIX 2026-12-06 338-compile]`）
+
+| # | 问题 | 修法 |
+|---|---|---|
+| 1 | `rb_engine_stats` 不存在（`main.c:72` / `port.c:62`） | → **`rb_engine_get_stats`**（`cache.h:138`） |
+| 2 | `rb_engine_cfg` 不存在 | → **`rb_config`**（`cache.h:73`） |
+| 3 | `rb_config.cb_ctx` 不存在 | → **`rb_config.user_ctx`**（`cache.h:85`） |
+| 4 | **`rb_engine_set_budget` 完全不存在**（3 处） | → **`rb_engine_flush(eng,1)`**（等效回收） |
+| 5 | `FLTFL_CALLBACK_DATA_PAGING_IO` 不存在（2 处） | → **只保留 `IrpFlags & (IRP_PAGING_IO\|IRP_SYNCHRONOUS_PAGING_IO)`** |
+| 6 | `rb_stream_invalidate` 不存在（2 处） | → **`rb_stream_invalidate_range`**（`cache.h:237`） |
+| 7 | `rb_stream_view_begin/end` 不存在（`ctx.c:296/321`） | → **`rb_stream_set_view_mutating(s,1/0)`**（`cache_read.c:298`） |
+| 8 | `RB_VERSION_PACKED` 不存在（`port.c:82`） | → **`(MAJOR<<24)\|(MINOR<<16)\|(PATCH<<8)`** |
+
+**外加两处**：
+- **`PsTerminateSystemThread` 不可用**（`fltKernel.h → ntifs.h` 定义 `_NTIFS_`，`ntddk.h` 整块被跳过，
+  连带跳过 `#include <wdm.h>`）⇒ **删掉该调用**（线程函数返回即等价退出）
+- **`RbFeatOnEvict` 未解析**（`cache.c:628` 空桩带 `!defined(RB_KERNEL_BUILD)` 守卫，
+  而 minifilter 有 `RB_KERNEL_BUILD`）⇒ **`rb_flt_main.c` 提供等价空桩**
+
+### 一处**我自己引入**的 bug（必须记下）
+
+改 `rb_flt_main.c` 的 `rb_engine_set_budget` 时，`Edit` 的 `new_string` **多写了一个 `}`**，
+导致 **`:94` 的 `}` 提前闭合了 `ThreadStart` 函数** ⇒ `:100` 的 `return;` 落到全局作用域 ⇒ `C2059`。
+**教训**：替换"函数体 + 注释"时，`}` 的配对必须回读确认 —— 光看编译错误 `:95` 会误判成宏未定义。
+
+### 还需要一个 define 才能编
+
+**`sources.manifest.json` 的 `minifilter.compile.defines` 加了 `NTDDI_VERSION=0x0A000008`**：
+`fltUserStructures.h:27` 的 `#if FLT_MGR_BASELINE` 依赖 `NTDDI_VERSION`，
+未定义时 `FLTAPI`（`:33 #define FLTAPI NTAPI`）永远不生效。
+**必须用数值而不是 `NTDDI_WIN10_VB`** —— 因为 `sdkddkver.h` 也被那个 `_NTIFS_` 跳过，宏本身不可用。
+
+### 下一步
+
+1. **签名** `RAMBlockCacheFlt.sys`（自签名即可，`337` 的三前提）
+2. **`RAMBlockCacheFlt.inf` 安装**（测试 Altitude `370030`）
+3. **虚拟机验证**：普通 `ReadFile` / `mmap` / Oplock 三组
+4. **`SyncReadFill` 保持 0**：V12 是独立驱动，与 V11 的开关无关
+
+### 仍存在的风险（未验证）
+
+- **`.inf` 从未被 `InfVerif` / 实际安装验证过**
+- **`RbFeatOnEvict` 空桩**意味着 **V12 不参与 core 的淘汰回调**（L2 晋升走 `RbFltL2Promote`，独立路径）
+- **`SyncReadFill=2` 的硬边界在 V12 里是否真的被绕过** —— 这正是 minifilter 要解决的问题，
+  但要等真机跑起来才知道（`FLT_PREOP_COMPLETE` 由 `FltMgr` 完成的路径与 V11 的 `IoCompleteRequest` 不同）
 
 ---
 

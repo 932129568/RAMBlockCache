@@ -118,8 +118,10 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
         !g_RbFlt.ReadEnabledDefault) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-    if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO) ||
-        FlagOn(Data->Flags, FLTFL_CALLBACK_DATA_PAGING_IO)) {
+    /* [FIX 2026-12-06 338-compile] FLTFL_CALLBACK_DATA_PAGING_IO 不存在
+     * （fltKernel.h 只定义 IRP_OPERATION/FAST_IO_OPERATION/FS_FILTER_OPERATION/
+     * SYSTEM_BUFFER/GENERATED_IO）。分页 IO 判定由 IrpFlags 完成即可。 */
+    if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
     if (KeGetCurrentIrql() > APC_LEVEL) {
@@ -296,8 +298,10 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreWrite(
     if (InterlockedCompareExchange(&g_RbFlt.Unloading, 0, 0) != 0) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-    if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO) ||
-        FlagOn(Data->Flags, FLTFL_CALLBACK_DATA_PAGING_IO)) {
+    /* [FIX 2026-12-06 338-compile] FLTFL_CALLBACK_DATA_PAGING_IO 不存在
+     * （fltKernel.h 只定义 IRP_OPERATION/FAST_IO_OPERATION/FS_FILTER_OPERATION/
+     * SYSTEM_BUFFER/GENERATED_IO）。分页 IO 判定由 IrpFlags 完成即可。 */
+    if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
     if (FLT_IS_FASTIO_OPERATION(Data)) {
@@ -343,7 +347,9 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreWrite(
             if (rb_stream_has_dirty_range(sctx->Stream, (rb_u64)off, (size_t)len)) {
                 rb_stream_flush(sctx->Stream, 1);
             }
-            rb_stream_invalidate(sctx->Stream, (rb_u64)off, (rb_u64)len);
+            /* [FIX 2026-12-06 338-compile] rb_stream_invalidate 不存在，
+             * cache.h:237 的真实名字是 rb_stream_invalidate_range。 */
+            rb_stream_invalidate_range(sctx->Stream, (rb_u64)off, (rb_u64)len);
             sctx->KnownFileSize = off + (LONGLONG)len;
         }
         FltReleaseContext(ictx);
@@ -374,7 +380,8 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreWrite(
         if (rb_stream_has_dirty_range(sctx->Stream, (rb_u64)off, (size_t)len)) {
             rb_stream_flush(sctx->Stream, 1);
         }
-        rb_stream_invalidate(sctx->Stream, (rb_u64)off, (rb_u64)len);
+        /* [FIX 2026-12-06 338-compile] 同上：真实名字是 rb_stream_invalidate_range。 */
+        rb_stream_invalidate_range(sctx->Stream, (rb_u64)off, (rb_u64)len);
     }
 
     FltReleaseContext(ictx);

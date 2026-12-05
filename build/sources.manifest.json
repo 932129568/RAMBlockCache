@@ -34,7 +34,8 @@
         "defines": [
           "_AMD64_",
           "_WIN64",
-          "RB_KERNEL_BUILD"
+          "RB_KERNEL_BUILD",
+          "NTDDI_VERSION=0x0A000008"
         ],
         "includes": [
           "src/core",

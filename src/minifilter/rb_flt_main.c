@@ -86,13 +86,17 @@ static VOID NTAPI RbFltFlushThreadProc(PVOID StartContext)
                  * 预算在 rb_engine_create 时由 rb_config.max_bytes 决定，运行时无调整 API；
                  * 恢复路径无需操作（下一次 create 会用新的 max_bytes）。 */
             }
-            }
             if (g_RbFlt.Engine) {
                 rb_engine_flush(g_RbFlt.Engine, 0);
             }
         }
     }
-    PsTerminateSystemThread(STATUS_SUCCESS);
+    /* [FIX 2026-12-06 338-compile] 删除 PsTerminateSystemThread(STATUS_SUCCESS)。
+     * 理由：FSFilter 只包含 fltKernel.h -> ntifs.h（先定义 _NTIFS_）-> ntddk.h 跳过整块
+     * （含 #include <wdm.h>），而 PsTerminateSystemThread 只在 wdm.h 里；
+     * 若强行先包含 wdm.h 又会撞 ntifs.h:85 PEPROCESS 重定义（两头不能共存）。
+     * 系统线程的 ThreadStart 函数返回本身就等价于线程退出，此调用是冗余的。 */
+    return;
 }
 
 static NTSTATUS FLTAPI RbFltInstanceSetup(
@@ -316,4 +320,18 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
 
     return STATUS_SUCCESS;
+}
+
+/* [FIX 2026-12-06 338-compile] RbFeatOnEvict 提供者。
+ * cache.c:628 的空桩带 guard `#if RB_WIRED_L2_ON_EVICT && !defined(RB_KERNEL_BUILD)`，
+ * 而 minifilter 定义了 RB_KERNEL_BUILD，所以空桩被排除、core 的淘汰路径成了未解析符号。
+ * V11 卷过滤侧由 driver/rbfeat.c 提供真实实现；V12 这里给等价空桩
+ * （L2 淘汰晋升由 rb_flt_l2.c 的 RbFltL2Promote 另行驱动，不依赖本回调）。 */
+void RbFeatOnEvict(PVOID Ext, ULONG64 LbaBytes, ULONG Len, PVOID SrcVa, ULONG64 Hits)
+{
+    UNREFERENCED_PARAMETER(Ext);
+    UNREFERENCED_PARAMETER(LbaBytes);
+    UNREFERENCED_PARAMETER(Len);
+    UNREFERENCED_PARAMETER(SrcVa);
+    UNREFERENCED_PARAMETER(Hits);
 }

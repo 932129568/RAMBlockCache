@@ -293,7 +293,9 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreSetInfo(
             sctx->KnownFileSize = eofInfo->EndOfFile.QuadPart;
         }
         if (sctx->Stream) {
-            rb_stream_view_begin(sctx->Stream);
+            /* [FIX 2026-12-06 338-compile] rb_stream_view_begin 不存在；
+             * cache_read.c:298 的真实 API 是 rb_stream_set_view_mutating(s, v)。 */
+            rb_stream_set_view_mutating(sctx->Stream, 1);
             rb_stream_flush(sctx->Stream, 1);
             rb_stream_discard_clean(sctx->Stream);
         }
@@ -318,7 +320,8 @@ FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostSetInfo(
     if (sctx) {
         if (sctx->Stream) {
             rb_stream_view_gen_bump(sctx->Stream);
-            rb_stream_view_end(sctx->Stream);
+            /* [FIX 2026-12-06 338-compile] rb_stream_view_end 不存在，对应清 0。 */
+            rb_stream_set_view_mutating(sctx->Stream, 0);
         }
         if (InterlockedDecrement(&sctx->MutatingDepth) == 0 && !sctx->PermanentBypass) {
             InterlockedCompareExchange(&sctx->State,

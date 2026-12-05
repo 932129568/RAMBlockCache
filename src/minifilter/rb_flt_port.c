@@ -79,7 +79,12 @@ static NTSTATUS FLTAPI RbFltPortMessage(
         break;
 
     case RB_FLT_CMD_GET_CONFIG:
-        outMsg->u.Config.Version          = RB_VERSION_PACKED;
+        /* [FIX 2026-12-06 338-compile] RB_VERSION_PACKED 不存在
+         * （version.h 只有 MAJOR/MINOR/PATCH/BUILD）。这里按 8-8-8 位打包；
+         * BUILD=300 超出 8 位，故不参与打包（与 GET_VERSION 语义一致即可）。 */
+        outMsg->u.Config.Version          = ((ULONG)RB_VERSION_MAJOR << 24) |
+                                            ((ULONG)RB_VERSION_MINOR << 16) |
+                                            ((ULONG)RB_VERSION_PATCH << 8);
         outMsg->u.Config.CacheSizeMB      = g_RbFlt.CacheSizeMB;
         outMsg->u.Config.BlockSize        = g_RbFlt.BlockSize;
         outMsg->u.Config.WriteBackDefault = g_RbFlt.WriteBackDefault ? 1u : 0u;

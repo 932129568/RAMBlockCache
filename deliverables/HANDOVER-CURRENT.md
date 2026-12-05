@@ -6,23 +6,23 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 318**
+> **下一个可用编号 = 319**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 16:50 → 见 §0.34**：306 覆盖 —— 上游**逐项回应了 316 的 U-1..U-9**。
-> 最有价值的是 `cache_internal.h` 给**所有** `ERESOURCE` 补了 `KeEnterCriticalRegion`（真根因，
-> 比 304 改池类型更深），并新增 **`CachePagingIo=2`（仅 PASSIVE 分页进缓存）**——正是缺的第三档。
-> **但默认仍是 0** ⇒ 装完读缓存仍不存在；`P1` 的 4 GB 对齐未解释（H2 疑点保留）。
-> 驱动 205,312 B / `086a1ce2`，**未签名未部署**。
-> **316 的 P2-2（`FilterArmed` 路径分裂）经核实是误判，已就地更正**（`$svc` 本身就含 `Parameters`）。
+> **最新状态 = 2026-12-05 17:30 → 见 §0.35**：**306 已部署上线并稳定**（`4BF9B015` / 207,584 B /
+> 锚点三处一致 / `BootFailCount=0`），但**读缓存仍不工作** —— `CachePagingIo=0`，普通文件读全是
+> 分页 I/O 被全透传（实测 128 MB 读 `dReadReq=0`，15× 加速全来自 OS 页缓存）。
+> **306 修的是"开就崩"的根因，不是"打开"这个动作。** 要工作必须 `CachePagingIo=2`。
+> 全问题 18 项 + 一次性解决 8 步 = `deliverables/318-all-issues-and-closure-plan-2026-12-05.md`。
+> 卷：`E/F/N` 已挂，`D` 待重启（`ResumeLetters='EFND'` 已就位）。
 >
+> **（2026-12-05 16:50 → §0.34）** 306：`ERESOURCE` 补临界区（真根因）+ `CachePagingIo=2` 第三档。
 > **（2026-12-05 16:05 → §0.33）** 304：修 0xA 的 H1 侧（PAGED→NON_PAGED + IRQL 守卫）。
 > **（2026-12-05 15:35 → §0.32）** 内核崩溃分析（`CachePagingIo=1` 必现 0xA）。
 > **（2026-12-05 15:00 → §0.31）** 303 零回退；**L-2 已真机闭合**。
-> **（2026-12-05 14:20 → §0.30）** 全功能测试：用户态全通，读缓存零参与。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -1910,6 +1910,56 @@ static FORCEINLINE VOID rb_k_m_unlock(ERESOURCE *m) { ExReleaseResourceLite(m); 
 1. **签名 + 部署 306 驱动，仍先把 `CachePagingIo` 留 0** —— 证 306 本身稳定。
 2. 稳定后再**单点设 `CachePagingIo=2`**（不是 1）复验 —— 这是风险最低的功能验证路径。
 3. 若 2 仍崩，则 H2 疑点升级为主攻方向。
+
+---
+
+## §0.35 318：全问题清单 + 一次性解决路径（2026-12-05 17:30）
+
+**`deliverables/318-all-issues-and-closure-plan-2026-12-05.md`**
+（用户称"317 文档"，但 317 已被上游 `317-full-root-cause-closure` 占用，故记 318）
+
+### 核心结论（回答"修了为什么还没用"）
+
+**306 修的是"开读缓存会崩"的根因，不是"打开读缓存"。**
+
+读缓存三条件：① 驱动+卷+Stream ✔ ② 引擎 ✔（`EngineBlockSize=4096`）
+③ **`CachePagingIo` 允许分页 IO 进缓存 → 仍是 0 ❌**。
+
+普通文件读全是 `IRP_PAGING_IO`，`=0` 时 `rbio.c:452` 全部 `RbDispatchPassthrough`
+⇒ `ReadReq/ChunkCount` 恒 0。**这是设计，不是缺陷。**
+
+实测铁证：读 128 MB → 447 MB/s → 6,810 MB/s（15×），但 `dReadReq=0/dReadHit=0/dChunk=0`
+⇒ 加速全来自 Windows 页缓存。
+
+### 当前状态（17:15 重启后）
+
+驱动 `4BF9B015` / 207,584 B（签名后）；锚点三处一致；`BootFailCount=0`；
+`CachePagingIo=0`；`EngineBlockSize=4096`；卷 `C:a0 E:a1 F:a1 N:a1 D:a0`；
+**`ResumeLetters='EFND'`**（手动 attach D 后写入 ⇒ 下次重启 D 应能挂）。
+
+### 全部问题 18 项（318 §3）
+
+P0 2 项（INF 复制已修待复验 / 自签名策略待客户机验）
+P1 6 项（**读缓存需 =2 未开** / H2 未排他 / Parameters 重置 / 引擎 NULL 真因 /
+daemon 自愈本机任务未重注册 / **新：`ResumeLetters` 17:15 后变空，原因未定位**）
+P2 7 项（`SET_CONFIG` 驱动侧仍清字段 / ~~FilterArmed 误判~~ / AutoMemory 优先级 /
+两套安装路径 / J-1 已修待验 / 直读准入已核实 / 安装器静默点已修待验）
+D 4 项（红线目录 / 禁开 1 / PSModulePath / **只认驱动统计**）
+
+### 一次性解决 8 步（318 §5）
+
+0 验 306 稳定 → 1 **重启让 D 挂上**（`ResumeLetters='EFND'` 已就位）→ 2 **备 PE/WinRE 退路**
+→ 3 设 `CachePagingIo=2` 验 `ReadReq/ReadHit/ChunkCount` → 4 通过后写进安装器默认 →
+5 客户机复验 → 6 查三条未知原因（Parameters / 引擎 NULL / ResumeLetters）→ 7 分析 3GB
+`MEMORY.DMP` 排 H2 → 8 打包分发。
+
+**任何一步失败都停在原地；没有第 2 步的退路，不要做第 3 步。**
+
+### 关键操作纪律
+
+- 设 `=2` 必须 `SET_CONFIG` **传全量 23 字段**，否则 P2-1 会把读写方向清 0。
+- **永不用 `=1`**（315 已证 2 分钟内 0xA）。
+- 判据只认 `ReadReq`/`ReadHit`/`ChunkCount`，**不认吞吐比**。
 
 ---
 

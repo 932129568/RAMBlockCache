@@ -6,27 +6,24 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 337**
+> **下一个可用编号 = 338**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-06 03:00 → 见 §0.54**：**V12.0.0 新增 `src/minifilter/`（FltMgr 微过滤，8 文件）** ——
-> **V11（`src/driver`）一个字节没动**，minifilter 是**新架构**，目标覆盖普通 `ReadFile`。
-> **解法**：命中时 `PreRead` 返回 **`FLT_PREOP_COMPLETE`**，**把 IRP 完成权交给 `FltMgr`** ——
-> 它替我们处理了 335 补证的「APC 级 `IoCompleteRequest` 排队」时序，绕开那个死结。
-> **分页 IO 一律 `FLT_PREOP_SUCCESS_NO_CALLBACK` 透传**（尊重 `Cc` 契约）。
-> **本轮未编译**：`build.ps1` 不认识 minifilter（需 `.vcxproj` + WDK MSBuild），
-> 且未登记进 `sources.manifest.json` ⇒ **V11 构建完全不受影响**（门禁全绿）。
-> **未采**：`.gitignore`（包是旧版，删了我们的 335 例外）。
-> **V12 上线前必须**：申请正式 Altitude（现用测试值 370030）/ WHQL 或 Attestation 签名 /
-> 虚拟机验 `ReadFile`+`mmap`+Oplock。**V11 与 V12 应二选一，不要同时装**（双层缓存）。
+> **最新状态 = 2026-12-06 03:05 → 见 §0.55**：**自签名方案文档（337）** ——
+> 用户问「自用+朋友电脑，不对外发布，要不要申请签名」→ **答：完全不用**。
+> 只需三件事：**`testsigning on`** + **证书进 `Root` 和 `TrustedPublisher` 两个存储区** + **关 Secure Boot**。
+> **关键证据**：本机 `TestSigned=1` 已跑 7 次部署 / 6 次蓝屏恢复，自签名路径早已走通。
+> **绝对不要拷 `.pfx`**（私钥），只拷 `.cer`。
+> **风险**：Windows 大版本更新可能重置 `testsigning`；关 Secure Boot 有安全代价；杀软可能拦截；
+> **蓝屏无微软兜底**（今天已体验 6 次）；朋友电脑不要开回写。
 >
-> **（2026-12-06 02:00 → §0.53）** 315：分页硬边界封死 + `grace` 修复 + `=2`/`=1` 永久禁用。
+> **（2026-12-06 03:00 → §0.54）** V12.0.0：新增 FltMgr minifilter（代码就绪，未编译）。
+> **（2026-12-06 02:00 → §0.53）** 315：分页硬边界封死 + `grace` 修复。
 > **（2026-12-06 01:45 → §0.52）** 334：全程全部问题与根因总表。
 > **（2026-12-06 01:40 → §0.51）** `=1` 成功（5.54x）/ `=2` 不可行。
-> **（2026-12-06 00:30 → §0.50）** 314：方案 B 落地（`SyncReadFill` 三态 + `rbio_fill.c`）。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -3286,6 +3283,81 @@ return FLT_PREOP_COMPLETE;        // ← FltMgr 负责完成，它知道怎么�
 
 **可以同时装吗？** **不建议** —— 两层缓存会重复占用内存（334 §8.9 的 R5），
 且两者的失效/一致性协议不互通。**应当二选一。**
+
+---
+
+## §0.55 **自签名部署方案**（自用 + 朋友电脑，不对外发布）（2026-12-06 03:05）
+
+完整文档 = `deliverables/337-self-signed-deployment-for-personal-use-2026-12-06.md`
+
+### 用户的问题
+
+> 这个东西只在我自己电脑和朋友电脑用，不会对外发布，应该不用申请什么签名吧？我全部自签名。
+
+### 答案：**自签名完全够用，不需要向微软申请任何东西**
+
+| 项 | 是否需要 |
+|---|---|
+| WHQL 签名 | ❌ 不需要（那是公开发行/Windows Update 分发用的） |
+| Attestation 签名 | ❌ 不需要 |
+| Microsoft 正式 Altitude | ❌ 不需要（`Altitude` 只是 `FltMgr` 的排序命名空间，测试值 `370030` 可用） |
+| **自签名证书** | ✅ 需要（已有 `CN=RAMBoostFS Root`） |
+| **`testsigning on`** | ✅ 需要 |
+| **Secure Boot 关闭** | ⚠️ 取决于机器（开着则 `testsigning` 不生效） |
+
+### **关键证据：你本机已经在这么跑了**
+
+`TestSigned=1`（`rbdriver.c` 启动日志）+ `CN=RAMBoostFS Root` + **7 次部署 / 6 次蓝屏恢复 / 多次重启后驱动仍能加载**。
+**自签名路径在你机器上已经走通**，剩下的是把流程复制到朋友电脑。
+
+### 三个前提（缺一不可）
+
+1. **`bcdedit /set testsigning on`** + 重启（桌面右下角出现「测试模式」水印属正常）
+2. **证书进两个存储区**：
+   ```
+   certutil -addstore -f Root             RAMBoostFS_Root.cer
+   certutil -addstore -f TrustedPublisher RAMBoostFS_Root.cer
+   ```
+   **两个都要** —— 少 `TrustedPublisher` 会报「发布者不受信任」
+3. **Secure Boot 关闭**（`Confirm-SecureBootUEFI` 返回 `True` 时必须进 BIOS 关）
+
+### 朋友电脑部署（337 §3 有完整步骤 + 错误码表）
+
+```
+1. bcdedit /set testsigning on
+2. certutil 导入 Root + TrustedPublisher
+3. 重启
+4. pnputil /add-driver RAMBlockCache.inf /install
+5. sc query RAMBlockCache   → 期望 RUNNING
+```
+
+**常见错误码**：`0x800B0109`（证书没进 Root）/ `0x800B010A`（没进 TrustedPublisher）/
+`0xC0000428`（Secure Boot 还开着）/ `577`（签名与证书不匹配）。
+
+### 风险（337 §4 诚实版）
+
+| 风险 | 说明 |
+|---|---|
+| **Windows 大版本更新可能重置 `testsigning`** | 更新后需重跑 `bcdedit /set testsigning on` |
+| **关 Secure Boot 有真实安全代价** | 只在自用/朋友个人机器上做 |
+| **杀软可能拦截** | 360/火绒/Defender 会把无 WHQL 的内核驱动标记可疑，需加白名单 |
+| **蓝屏无微软兜底** | 你今天体验了 6 次，朋友电脑上要提前告知 |
+| **朋友电脑不要开回写** | 杀软环境不可控（R9） |
+
+### **绝对不要做的事**
+
+**不要拷 `.pfx`** —— 那是私钥，拷出去等于把签名权交出去。**只拷 `.cer`（公钥）。**
+
+### 当前状态（337 §5）
+
+| | V11（`src/driver`） | V12（`src/minifilter`） |
+|---|---|---|
+| 驱动 | 209,920 B / `0971aa26`（315 编译件，**未签名**） | 8 文件已入库，**从未编译** |
+| 已部署 | **314 签名件 `9991E395`** | — |
+| 可用能力 | **`SyncReadFill=1` + `NO_BUFFERING`：5.54x 已验证** | 目标覆盖普通 `ReadFile` |
+| 待做 | 部署 315（封堵 `=2`/`CachePagingIo=1`/修 `grace`） | 需 WDK 环境编译 |
+
+**V11 与 V12 二选一，不要同时装**（双层缓存重复占用内存）。
 
 ---
 

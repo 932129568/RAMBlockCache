@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{9A7E4C12-3B51-4D88-A214-7F3E9C10B201}</ProjectGuid>
+    <RootNamespace>RAMBlockCacheFlt</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformMinVersion>10.0.17763.0</WindowsTargetPlatformMinVersion>
+    <ProjectName>RAMBlockCacheFlt</ProjectName>
+    <ResolveNuGetPackages>false</ResolveNuGetPackages>
+    <DisableNuGetAudit>true</DisableNuGetAudit>
+    <GenerateManifest>false</GenerateManifest>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <DriverType>WDM</DriverType>
+    <TargetVersion>Windows10</TargetVersion>
+    <SpectreLibs>false</SpectreLibs>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <DriverType>WDM</DriverType>
+    <TargetVersion>Windows10</TargetVersion>
+    <SpectreLibs>false</SpectreLibs>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <OutDir>$(ProjectDir)x64\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)x64\$(Configuration)\obj\</IntDir>
+    <TargetName>RAMBlockCacheFlt</TargetName>
+    <TargetExt>.sys</TargetExt>
+    <NugetPkg Condition="'$(NUGET_PACKAGES)' != ''">$(NUGET_PACKAGES)</NugetPkg>
+    <NugetPkg Condition="'$(NUGET_PACKAGES)' == ''">$(ProjectDir)..\..\.nuget\packages</NugetPkg>
+    <WdkVerDir>$([System.IO.Directory]::GetDirectories($([System.IO.Path]::Combine('$(NugetPkg)','microsoft.windows.wdk.x64'))).GetValue(0))</WdkVerDir>
+    <WDKNugetRoot>$(WdkVerDir)\c</WDKNugetRoot>
+    <WDKInc>$([System.IO.Directory]::GetDirectories($([System.IO.Path]::Combine('$(WDKNugetRoot)','Include'))).GetValue(0))</WDKInc>
+    <WDKLib>$([System.IO.Directory]::GetDirectories($([System.IO.Path]::Combine('$(WDKNugetRoot)','Lib'))).GetValue(0))\km\x64</WDKLib>
+    <IncludePath>$(WDKInc)\km;$(WDKInc)\km\crt;$(WDKInc)\shared;$(IncludePath)</IncludePath>
+    <LibraryPath>$(WDKLib);$(LibraryPath)</LibraryPath>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>false</TreatWarningAsError>
+      <PreprocessorDefinitions>_WIN64;_AMD64_;AMD64;NDEBUG;_KERNEL_MODE;POOL_NX_OPTIN=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <Optimization>MaxSpeed</Optimization>
+      <BufferSecurityCheck>false</BufferSecurityCheck>
+      <ControlFlowGuard>false</ControlFlowGuard>
+      <CallingConvention>StdCall</CallingConvention>
+      <CompileAs>CompileAsC</CompileAs>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)..\core;$(ProjectDir)..\common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <DisableSpecificWarnings>4201;4204;4214;4100;4127;4244;4267;4819;4189;4101;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>fltmgr.lib;ntoskrnl.lib;hal.lib;wdmsec.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <SubSystem>Native</SubSystem>
+      <Driver>Driver</Driver>
+      <EntryPointSymbol>GsDriverEntry</EntryPointSymbol>
+      <GenerateManifest>false</GenerateManifest>
+      <AdditionalOptions>/DRIVER /NODEFAULTLIB /MANIFEST:NO /INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="rb_flt_main.c" />
+    <ClCompile Include="rb_flt_io.c" />
+    <ClCompile Include="rb_flt_ctx.c" />
+    <ClCompile Include="rb_flt_port.c" />
+    <ClCompile Include="rb_flt_l2.c" />
+    <ClCompile Include="..\core\cache.c">
+      <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="..\core\cache_stats.c">
+      <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="..\core\cache_read.c">
+      <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="..\core\cache_write.c">
+      <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="..\core\cache_flush.c">
+      <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="..\core\cache_evict.c">
+      <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="..\core\cache_lfu.c">
+      <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="..\core\cache_io.c">
+      <PreprocessorDefinitions>RB_KERNEL_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

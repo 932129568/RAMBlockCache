@@ -6,25 +6,27 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 336**
+> **下一个可用编号 = 337**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-06 02:00 → 见 §0.53**：**315 把硬边界彻底封死** ——
-> `rbio.c` 分页 IRP **无条件透传**（`=2` 放行分支移除）；`rbdriver.c` **移除 `!grace`** +
-> `CachePagingIo==1` 强制 0 + **`SyncReadFill>=2` 强制 0**；`rbctl.c` 的 `SET_CONFIG` 也归零。
-> **335 补证了 `=2` 的精确机制**：`IoCompleteRequest` 在 **APC 级不能就地执行会排队成内核 APC**，
-> 但调用方已收到 `STATUS_SUCCESS` 并提前复用 `IRP->UserEvent` ⇒ 这就是「同步下发也不行」的原因。
-> 驱动 **209,920 B / `0971aa26`**（未签名）。
-> **下一步**：部署 + 重启 + 手工写 `=2`/`CachePagingIo=1` 验封堵 → 若验 `=1` 用 `RB-test-nobuf-read.ps1`。
+> **最新状态 = 2026-12-06 03:00 → 见 §0.54**：**V12.0.0 新增 `src/minifilter/`（FltMgr 微过滤，8 文件）** ——
+> **V11（`src/driver`）一个字节没动**，minifilter 是**新架构**，目标覆盖普通 `ReadFile`。
+> **解法**：命中时 `PreRead` 返回 **`FLT_PREOP_COMPLETE`**，**把 IRP 完成权交给 `FltMgr`** ——
+> 它替我们处理了 335 补证的「APC 级 `IoCompleteRequest` 排队」时序，绕开那个死结。
+> **分页 IO 一律 `FLT_PREOP_SUCCESS_NO_CALLBACK` 透传**（尊重 `Cc` 契约）。
+> **本轮未编译**：`build.ps1` 不认识 minifilter（需 `.vcxproj` + WDK MSBuild），
+> 且未登记进 `sources.manifest.json` ⇒ **V11 构建完全不受影响**（门禁全绿）。
+> **未采**：`.gitignore`（包是旧版，删了我们的 335 例外）。
+> **V12 上线前必须**：申请正式 Altitude（现用测试值 370030）/ WHQL 或 Attestation 签名 /
+> 虚拟机验 `ReadFile`+`mmap`+Oplock。**V11 与 V12 应二选一，不要同时装**（双层缓存）。
 >
-> **（2026-12-06 01:45 → §0.52）** 334：全程全部问题与根因总表（单一入口）。
+> **（2026-12-06 02:00 → §0.53）** 315：分页硬边界封死 + `grace` 修复 + `=2`/`=1` 永久禁用。
+> **（2026-12-06 01:45 → §0.52）** 334：全程全部问题与根因总表。
 > **（2026-12-06 01:40 → §0.51）** `=1` 成功（5.54x）/ `=2` 不可行。
 > **（2026-12-06 00:30 → §0.50）** 314：方案 B 落地（`SyncReadFill` 三态 + `rbio_fill.c`）。
-> **（2026-12-06 00:05 → §0.49）** 331 扩写：方案 B 完整设计。
-> **（2026-12-05 23:55 → §0.48）** 313 验证：不崩但零覆盖。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -3201,6 +3203,89 @@ fails >= 1 || uncleanRuntime    -> 无 !grace
 
 **这是 334 §5 的边界，不是缺陷。** 但产品叙事需要明确：
 **这个缓存是「重 IO 负载加速器」，不是「通用读缓存」。**
+
+---
+
+## §0.54 V12.0.0 覆盖：**新增 FltMgr minifilter 架构**（代码就绪，未编译）（2026-12-06 03:00）
+
+上游报告 = `deliverables/336-v12-minifilter-architecture-2026-12-06.md`（包里自带，已采）
+
+### 这是架构级新增，不是修 bug
+
+| 项 | 内容 |
+|---|---|
+| **V11 保留** | `src/driver/`（卷过滤，315 基线）**一个字节没动** |
+| **V12 新增** | **`src/minifilter/` 8 个文件**（FltMgr 微过滤） |
+| 目的 | **绕开 335 补证的 `Cc` 分页契约**（`IoCompleteRequest` 在 APC 级排队那条路） |
+
+### **为什么 minifilter 能解 335 的死结**
+
+335 定的死结是：**在 `DispatchRead` 里 `IoCompleteRequest` + `return STATUS_SUCCESS`，
+APC 级的完成会被推迟成内核 APC，而同步契约不允许**。
+
+minifilter 的解法不是"更小心地完成 IRP"，而是**把完成权交给框架**：
+
+```c
+// PreRead 命中时
+Data->IoStatus.Status = STATUS_SUCCESS;
+Data->IoStatus.Information = len;
+return FLT_PREOP_COMPLETE;        // ← FltMgr 负责完成，它知道怎么处理 APC
+```
+
+**`FltMgr` 是微软自己的框架，它替我们处理了 IRP 完成的所有时序细节。**
+
+### 实现要点（已审查）
+
+| 机制 | 做法 |
+|---|---|
+| **分页 IO** | **`FLTFL_CALLBACK_DATA_PAGING_IO` → `FLT_PREOP_SUCCESS_NO_CALLBACK` 一律透传**（尊重 `Cc` 契约） |
+| **FastIo** | `FLT_PREOP_DISALLOW_FASTIO` → 强制走 IRP 路径 |
+| **命中** | `PreRead` 就地 `FLT_PREOP_COMPLETE`（L1 自旋命中 / PASSIVE 级 L2 命中） |
+| **未命中** | `PostRead` 拷入非分页临时缓冲 → `FltQueueGenericWorkItem` 回填（含 L2 晋升） |
+| **四态状态机** | `ACTIVE_CACHED` / `MUTATING` / `BYPASS_MMAP` / `BYPASS_CONCURRENT` |
+| **mmap 一致性** | `PreAcquireForSectionSync` → `SyncTypeCreateSection` 刷脏清缓存 + `BYPASS_MMAP` |
+| **Oplock** | `PreFsctl` 识别 Oplock 请求 / Break 降级 |
+| **VDL 保护** | 记录 `KnownFileSize`，超 EOF 的扩展写透传交 NTFS 推进 VDL |
+| **L2 持久缓存** | `(VolumeId, FileId, Offset)` + CRC32 |
+| **控制面** | `\RAMBlockCacheFltPort`（`FltCreateCommunicationPort`） |
+
+**`RbFltFillWorker` 的保护也到位**：`Unloading` / `State == ACTIVE_CACHED` / `PermanentBypass` /
+`Stream` / `view_mutating` 五重校验 + `rb_read_commit_gen(Gen)` + `FltReleaseContext`。
+
+### **本轮未编译（明确说明）**
+
+| 原因 | 说明 |
+|---|---|
+| **`build.ps1` 不认识 minifilter** | 它用 `cl.exe`/`link.exe` 直接编 `src/driver`；minifilter 需要 `.vcxproj` + WDK 工具集（MSBuild） |
+| **`build/sources.manifest.json` 未登记** | 所以 V11 构建**完全不受影响**（已验证：门禁全绿） |
+| **336 也自述** | "需在 Windows + WDK 环境下用 MSBuild 编译 `RAMBlockCacheFlt.sys`" |
+
+**所以 V12 的 8 个文件是「代码就绪，待编译」**，不是「已可用」。
+
+### 采了什么 / 没采什么
+
+| 项 | 采 | 理由 |
+|---|---|---|
+| `src/minifilter/` 8 文件 | ✅ | 新增，不影响 V11 |
+| `deliverables/336-*.md` | ✅ | 架构文档 |
+| **`.gitignore`** | ❌ **不采** | 包里是旧版（删了我们加的 `!deliverables/335-*.md`） |
+| `AGENTS.md` | ❌ 不采 | 包里编号落后（= 12946 字节但内容旧） |
+
+### V12 上线前必须解决的三件事（336 自己列了）
+
+1. **正式 Altitude**：现在用的是测试值 `370030`，正式发布需向 Microsoft 申请
+2. **WHQL / Attestation 签名**：`FSFilter` 类驱动不能用自签名上生产
+3. **虚拟机一致性验证**：普通 `ReadFile` / `mmap` / Oplock 三组场景
+
+### 与 V11 的关系（重要）
+
+**V11 和 V12 不是替代关系，是并存**：
+
+- **V11（`src/driver`）**：卷过滤，`SyncReadFill=1` 已验证 5.54x（`NO_BUFFERING` 负载）
+- **V12（`src/minifilter`）**：文件系统过滤，目标是覆盖**普通 `ReadFile`**
+
+**可以同时装吗？** **不建议** —— 两层缓存会重复占用内存（334 §8.9 的 R5），
+且两者的失效/一致性协议不互通。**应当二选一。**
 
 ---
 

@@ -5,7 +5,11 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$RepoRoot = (Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "..")).Path,
+    # [FIX 2026-12-05] Was $MyInvocation.MyCommand.Path: that is null when this
+    # script is started with `-File` from another script (the V11 delegate path in
+    # build_setup.ps1), so the default evaluated to null and Split-Path threw.
+    # $PSScriptRoot is always populated for a script file at param-default time.
+    [string]$RepoRoot = (Resolve-Path (Join-Path (Split-Path -Parent $PSScriptRoot) "..")).Path,
     [switch]$IncludeRedistributables
 )
 
@@ -27,6 +31,16 @@ foreach ($dstDir in @($OutBundle, (Join-Path $OutBundle "setup"))) {
     Copy-Item -LiteralPath (Join-Path $RepoRoot "setup\OneClick_Uninstall.cmd") -Destination (Join-Path $dstDir "OneClick_Uninstall.cmd") -Force
 }
 Copy-Item -LiteralPath (Join-Path $RepoRoot "setup\Install-RAMBlockCache.ps1") -Destination (Join-Path $OutBundle "setup\Install-RAMBlockCache.ps1") -Force
+
+# [2026-12-05] User-facing install guide, staged at root AND under setup\ (the guide
+# documents both locations). Fail-closed: a bundle shipped without its install
+# instructions is a defect, not a warning, so a missing source aborts the build.
+$guideSrc = Join-Path $RepoRoot "setup\INSTALL-GUIDE.md"
+if (-not (Test-Path -LiteralPath $guideSrc)) {
+    throw "INSTALL-GUIDE.md missing: $guideSrc (the offline bundle must ship install instructions)."
+}
+Copy-Item -LiteralPath $guideSrc -Destination (Join-Path $OutBundle "INSTALL-GUIDE.md") -Force
+Copy-Item -LiteralPath $guideSrc -Destination (Join-Path $OutBundle "setup\INSTALL-GUIDE.md") -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "setup\Uninstall-RAMBlockCache.ps1") -Destination (Join-Path $OutBundle "setup\Uninstall-RAMBlockCache.ps1") -Force
 
 $buildPs1 = Join-Path $RepoRoot "build\build.ps1"

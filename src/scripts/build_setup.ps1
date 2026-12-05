@@ -61,9 +61,21 @@ function Resolve-Node27 {
     throw "Node 27 + npm 12.2.1 not found. Set RBC_NODE27=<path to node.exe>; refusing to package a Node 22 runtime."
 }
 if (-not (Test-Path -LiteralPath $ctl)) {
+    # [FIX 2026-12-05] V11 removed src\ui\controller\RAMBlockCache.Controller, so
+    # this delegate branch is ALWAYS taken and two defects were live in it:
+    #   1) The callee's param default used $MyInvocation.MyCommand.Path, which is
+    #      null when invoked via `-File` from another script => $RepoRoot became
+    #      null => "Split-Path: Path is null" at Build-OfflineInstallerBundle.ps1:8.
+    #      Now $RepoRoot is passed explicitly (and the callee default was also
+    #      switched to $PSScriptRoot as belt-and-braces).
+    #   2) powershell.exe (5.1) was hardcoded; prefer pwsh 7 to match the build pin.
     Write-Host "== V11 native mode: delegating to setup\Build-OfflineInstallerBundle.ps1 =="
     $v11Bundle = Join-Path $root "setup\Build-OfflineInstallerBundle.ps1"
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $v11Bundle
+    $v11Ps = 'powershell.exe'
+    $v11Pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+    if ($v11Pwsh -and $v11Pwsh.Source) { $v11Ps = $v11Pwsh.Source }
+    Write-Host ("  interpreter: {0}" -f $v11Ps)
+    & $v11Ps -NoProfile -ExecutionPolicy Bypass -File $v11Bundle -RepoRoot $root
     exit $LASTEXITCODE
 }
 $tool = Resolve-Node27

@@ -437,9 +437,18 @@ VOID RbBootFailLoad(VOID)
     g_Rb.BootLoopGuard = (fails >= 2);
 
     /* [V10.2 语义保留] 自断环：armed 且确认上次引导失败且非宽限首启 */
-    if (fails >= 1 && !grace && RbRegGetDW(L"CachePagingIo", 0) != 0) {
-        RbRegSetDW(L"CachePagingIo", 0);
-        RbLog(2, __LINE__, 0, L"boot fail guard: reset CachePagingIo=0");
+    {
+        BOOLEAN uncleanRuntime = (BOOLEAN)((healthy == 1 || ticket == 1) && clean == 0 &&
+                                           RbRegGetDW(L"LastCleanWithheld", 0) == 0);
+        if ((fails >= 1 || uncleanRuntime) && !grace &&
+            (RbRegGetDW(L"CachePagingIo", 0) != 0 || g_Rb.Config.CachePagingIo != 0)) {
+            RbRegSetDW(L"CachePagingIo", 0);
+            g_Rb.Config.CachePagingIo = 0;
+            RbLog(2, __LINE__, 0,
+                  uncleanRuntime
+                      ? L"runtime crash guard: previous session unclean (clean=0), reset CachePagingIo=0"
+                      : L"boot fail guard: reset CachePagingIo=0");
+        }
     }
     if (armed && fails >= 1 && !grace) {
         InterlockedExchange(&s_selfDisable, 1);   /* [150] 原子置位（读侧见 RbSelfDisabled） */

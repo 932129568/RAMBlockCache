@@ -423,7 +423,7 @@ static VOID RbReadWorker(PRB_IOCTX ctx, PRB_IOWORKER w)
             KeGetCurrentIrql() == PASSIVE_LEVEL &&
             rb_stream_has_dirty_range(ext->Stream, cur, remaining))
             rb_stream_flush(ext->Stream, 1);
-        RbForward(ext->FilterDevice, irp);
+        RbForwardPendingIrp(ext->FilterDevice, irp);
         RbIoCompleteMark();
         RbCtxFree(ctx);
         RbDerefExt(ext);
@@ -592,7 +592,7 @@ static VOID RbWriteWorker(PRB_IOCTX ctx, PRB_IOWORKER w)
              * 代价：每次旁路写升一次 view_gen，命中率下降；正确性优先。 */
             RbInvalidateAfterFlush(ext->Stream, (rb_u64)off, (rb_u64)len);
         }
-        RbForward(ext->FilterDevice, irp);
+        RbForwardPendingIrp(ext->FilterDevice, irp);
         if (NT_SUCCESS(irp->IoStatus.Status))
             rb_engine_note_direct_write(g_Rb.Engine, len);   /* [100 §1] 直写记账 */
         RbIoCompleteMark();  /* [96 §2] C3：透传写完成出口 */
@@ -610,7 +610,7 @@ static VOID RbWriteWorker(PRB_IOCTX ctx, PRB_IOWORKER w)
                 rb_stream_flush(ext->Stream, 1);
             RbInvalidateAfterFlush(ext->Stream, (rb_u64)off, (rb_u64)len);
         }
-        RbForward(ext->FilterDevice, irp);
+        RbForwardPendingIrp(ext->FilterDevice, irp);
         RbIoCompleteMark();
         RbCtxFree(ctx);
         RbDerefExt(ext);

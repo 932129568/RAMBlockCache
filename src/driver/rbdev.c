@@ -117,6 +117,21 @@ NTSTATUS RbForward(PDEVICE_OBJECT dev, PIRP irp)
     return IoCallDriver(ext->LowerDevice, irp);
 }
 
+/* [321 R4] Worker-thread forward for IRPs that already had IoMarkIrpPending + STATUS_PENDING:
+ * copy stack location to next so our SL_PENDING_RETURNED bit is isolated from lower drivers. */
+NTSTATUS RbForwardPendingIrp(PDEVICE_OBJECT dev, PIRP irp)
+{
+    PRB_DEV_EXT ext = (PRB_DEV_EXT)dev->DeviceExtension;
+    if (!ext || !ext->LowerDevice) {
+        irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        irp->IoStatus.Information = 0;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    IoCopyCurrentIrpStackLocationToNext(irp);
+    return IoCallDriver(ext->LowerDevice, irp);
+}
+
 /* ===== 同步盘 I/O（worker/flusher PASSIVE 调用） =====
  * [FIX O9-SYNCIO 2026-11-09 真正修复] 原「永不停止等待」在设备消失时
  *   让 worker/flusher 线程永久驻留；直接加超时返回又会让 late IRP 写回

@@ -6,22 +6,22 @@
 > **上一版完整快照** = `deliverables/307-handover-2026-11-30.md`（279,115 B / sha256 `5131e3d3…`，
 > 内含 11-22 → 11-30 全部时间倒序段与旧 §0–§7，需追溯历史时读它）。
 >
-> **下一个可用编号 = 321**
+> **下一个可用编号 = 322**
 
 ---
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 17:50 → 见 §0.37**：320 文档记录 **IRQL 边界说明**（`=2` 只拦
-> APC 及以上的分页 IO，用户读在 PASSIVE 仍进缓存 ⇒ 覆盖面完整）**+ 307 残留风险 6 条**
-> （最高是 **R1 熔断不覆盖运行期崩溃**）。
-> 驱动 `f8a64fdb` / 205,824 B 仍未签名未部署。**下一步：跑 `RB-deploy-306.cmd` 签+部署+重启，
-> 然后按 320 §5 四条判据验读缓存。**
+> **最新状态 = 2026-12-05 18:05 → 见 §0.38**：**309 闭环了 320 的三条**：
+> ① APC 级 readahead **放行但下推 PASSIVE worker**（`rbio.c:458`，既恢复预读又不冒 0xA）；
+> ② **运行期崩溃熔断**（`rbdriver.c:441` `uncleanRuntime`：到过用户态+未干净关机 ⇒ 自动复位 0）
+> —— 这是我标"最高"的 R1；③ `RbForwardPendingIrp` 保护 `SL_PENDING_RETURNED`（R4）。
+> 驱动 **205,824 B / `065d781b`**（未签名）。**下一步：部署 309 + 重启 + 按 320 §5 四条判据验。**
 >
+> **（2026-12-05 17:50 → §0.37）** 320：IRQL 边界 + 307 风险 6 条（含初版错误谓词修正）。
 > **（2026-12-05 17:45 → §0.36）** 307：`CachePagingIo=2` 成默认 + 内核熔断 + ResumeLetters 修复。
 > **（2026-12-05 17:30 → §0.35）** 318：18 项全问题 + 一次性解决 8 步。
 > **（2026-12-05 16:50 → §0.34）** 306：`ERESOURCE` 补临界区（真根因）+ 第三档。
-> **（2026-12-05 16:05 → §0.33）** 304：修 0xA 的 H1 侧。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
@@ -2062,6 +2062,75 @@ APC/DISPATCH 不可挂起 ⇒ 碰分页内存直接 0xA ⇒ 只能透传。
 引导期崩 → 熔断自动复位 0 → 第二次引导安全 → 跑 `RB-restore-paging.cmd` 确认。
 运行期崩（熔断不覆盖）→ **先跑 `RB-restore-paging.cmd`（改 0 + `Enabled=0`）再重启**。
 完全进不了系统 → WinRE/PE 改离线 hive。
+
+---
+
+## §0.38 309 覆盖：闭环 320 的三条（APC 预读 + 运行期熔断 + PendingIrp）（2026-12-05 18:05）
+
+上游报告 = `deliverables/321-apc-readahead-and-runtime-guard-2026-12-05.md`（包里自带，已采）
+
+### 三项修复，逐条对上 320
+
+**① 闭环 §2.1 / §3.3：APC 级 readahead 放行（但下推 worker）**
+
+`rbio.c:458-460`：
+
+```c
+(g_Rb.Config.CachePagingIo == 2 &&
+ !(curIrql == PASSIVE_LEVEL ||
+   (curIrql == APC_LEVEL && sp->MajorFunction == IRP_MJ_READ)))   // ← 透传条件
+```
+
+- **放行**：`PASSIVE`（任意 IO）+ **`APC` + `IRP_MJ_READ`**（`CcScheduleReadAhead`）
+- **仍透传**：`APC` + 写、所有 `DISPATCH`
+- **关键**：`rbio.c:526` 的内联守卫要求**恰好 PASSIVE** ⇒ APC 读**被下推到 PASSIVE worker 池**执行，
+  **不在 APC 级碰缓存** ⇒ 既恢复预读，又不冒 0xA 风险
+
+**② 闭环 §4 R1（最高风险）：运行期崩溃熔断**
+
+`rbdriver.c:441-448`：
+
+```c
+BOOLEAN uncleanRuntime = (healthy == 1 || ticket == 1) && clean == 0 && (LastCleanWithheld == 0);
+if ((fails >= 1 || uncleanRuntime) && !grace && 注册表值 != 0) {
+    RbRegSetDW("CachePagingIo", 0);   // 注册表 + 内存同步复位
+}
+```
+
+⇒ **到过用户态 + 未干净关机** = 运行期崩溃/异常掉电 ⇒ 自动复位 0
+⇒ **彻底切断运行期蓝屏重启循环**（这正是我 320 里标"最高"的那条）
+
+**③ 闭环 §4 R4：Pending IRP 栈隔离**
+
+`rbdev.c:122` 新增 `RbForwardPendingIrp`：用 `IoCopyCurrentIrpStackLocationToNext`
+（**替代** `IoSkipCurrentIrpStackLocation`）保护 `SL_PENDING_RETURNED`；
+`rbio_worker.c:426/595/613` 三处透传出口全部改用它。
+
+### 编译
+
+| 项 | 值 |
+|---|---|
+| 驱动 | **205,824 B / `065d781b…`**（未签名；307 是 `f8a64fdb`，体积相同 —— 逻辑替换不改体积） |
+| 栈帧预算 | OK |
+| 门禁 | 待跑 |
+
+### 320 的风险清单现状
+
+| # | 风险 | 309 后 |
+|---|---|---|
+| **R1** | 运行期崩溃不在熔断范围 | ✅ **已闭环**（`uncleanRuntime`） |
+| R2 | 未经真机验证 | ❌ 仍成立（需部署） |
+| R3 | `ResumeLetters` 修复未验证 | ❌ 仍成立 |
+| R4 | MDL 透传 IRP 生命周期 | ✅ **已闭环**（`RbForwardPendingIrp`） |
+| R5 | `AutoMemory` 优先级 | ❌ 仍成立 |
+| R6 | 客户机未复验 | ❌ 仍成立 |
+
+### 下一步
+
+**部署 309（`RB-deploy-306.cmd` 签的是当前 Release 件）+ 重启**，然后按 320 §5 四条判据验：
+`CachePagingIo=2` / `ReadReq` 增长 / `ChunkCount>0` / 二次读 `ReadHit>0`。
+
+**风险比 307 更低**：运行期崩溃现在也有熔断兜底。
 
 ---
 

@@ -449,12 +449,18 @@ NTSTATUS RbDispatchReadWrite(PDEVICE_OBJECT dev, PIRP irp)
      * （rbdriver.c）从无消费者——事故（微信"无法定位程序输入点"×2，重启
      * 自愈）实锤驱动装配层存在间歇错服务，根因未定位前先把最敏感的
      * 分页流移出缓存爆炸半径（配置语义本就承诺此行为）。 */
-    /* [317 U-1] CachePagingIo=0: 全透传; =1: 全分页IO; =2: 仅 PASSIVE 分页IO进缓存。 */
-    if ((irp->Flags & IRP_PAGING_IO) &&
-        (g_Rb.Config.CachePagingIo == 0 ||
-         (g_Rb.Config.CachePagingIo == 2 && KeGetCurrentIrql() != PASSIVE_LEVEL))) {
-        RbNoteBypass(ext, RB_BYPASS_PAGING);
-        return RbDispatchPassthrough(ext, dev, irp);
+    /* [321] CachePagingIo=0: 全透传; =1: 全分页IO;
+     * =2: PASSIVE 分页读写 + APC 级分页读（Cc readahead，仅走 PASSIVE worker 池，不走内联）；
+     * DISPATCH 级分页 IO 与 APC 级分页写仍透传。 */
+    if (irp->Flags & IRP_PAGING_IO) {
+        KIRQL curIrql = KeGetCurrentIrql();
+        if (g_Rb.Config.CachePagingIo == 0 ||
+            (g_Rb.Config.CachePagingIo == 2 &&
+             !(curIrql == PASSIVE_LEVEL ||
+               (curIrql == APC_LEVEL && sp->MajorFunction == IRP_MJ_READ)))) {
+            RbNoteBypass(ext, RB_BYPASS_PAGING);
+            return RbDispatchPassthrough(ext, dev, irp);
+        }
     }
     /* [FIX 2026-11-06 变更窗] 元数据钩子窗口（改名/删除/截断/TRIM 的
      * flush→discard→forward 期间）：读写一律透传。窗口内吸收的写会在

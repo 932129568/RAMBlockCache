@@ -514,6 +514,7 @@ ULONG RbLogQueryPair(RB_LOGQ_RESP *out, ULONG64 fromSeq, ULONG maxCount);   /* [
 
 /* ---- rbio.c ---- */
 NTSTATUS RbForward(PDEVICE_OBJECT dev, PIRP irp);
+NTSTATUS RbForwardPendingIrp(PDEVICE_OBJECT dev, PIRP irp);
 NTSTATUS RbSyncIo(PRB_DEV_EXT ext, BOOLEAN doWrite, PLARGE_INTEGER off,
                   PVOID buf, ULONG len, PULONG_PTR pInfo);
 /* [FIX DATA-7 R7] flush 后失效的结果复核：范围内残留脏（flush 未收敛，坏盘）

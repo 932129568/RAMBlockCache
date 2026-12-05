@@ -12,16 +12,16 @@
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-05 13:30 → 见 §0.28**：11.0.302 覆盖的**修订包**（`...(1).zip`）是
-> 用旧快照打的，**9 个文件是回退**，只采了 `src/host-native/` 5 个真新增（UI 健壮性）。
-> 新增 **`tools/overwrite_pkg_diff.py`**（覆盖包比对 + 回退自动检测，退出码 1 = 有回退）
-> 与 **`AGENTS.md §8`** 覆盖包纪律 —— **以后任何覆盖包先跑比对，禁止无脑 `unzip -o`**。
-> 驱动 `ed55cbd5` / 207,072 B 仍在跑；安装目录 Host 仍旧版（待跑 `RB-swap-host.cmd`）；
-> `/api/volumes` 为 0，需重配加速卷。
+> **最新状态 = 2026-12-05 14:05 → 见 §0.29**：BootGuard disarm 缺陷**已修且真机验证通过**
+> （重启后 `UpperFilters` 保留 / `BootFailCount=0` / 票齐 / `seq==ack`）。但缓存仍未工作：
+> **引擎未初始化 `EngineBlockSize=0`**，因安装器重置后 `Parameters` 只剩 4 个基线值。
+> 分发包已重打（28,387,856 B / `28383ce8…`），安装说明加了「五、安装后的首次配置（必做）」。
+> **本机仍需在界面里设缓存大小 + 勾加速卷。**
 >
-> **（2026-12-05 12:35 → §0.27）** 签名部署完成 + setup 离线包已出。
-> **（2026-12-05 12:30 → §0.26）** 11.0.302 覆盖审查。**包名 302，版本号仍 11.0.300**。
-> **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归（蓝屏级）/ 记录池泄漏已修。
+> **（2026-12-05 13:30 → §0.28）** 覆盖包回退事故 + `tools/overwrite_pkg_diff.py` + `AGENTS §8`。
+> **（2026-12-05 12:35 → §0.27）** 签名部署 + setup 离线包。
+> **（2026-12-05 12:30 → §0.26）** 11.0.302 覆盖。**包名 302，版本号仍 11.0.300**。
+> **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
 
 **（以下为 2026-12-04 01:46 存档，已被 §0.25 取代。）**
 
@@ -1513,6 +1513,95 @@ WriteReq=236 WriteBytes=1,455,104 DirtyBytes=0 WriteBackMode=0
    `boot_guard.ps1:68` 写服务键根 `$svc\FilterArmed`，驱动读 `Parameters\`。
 6. **L-2 已确认**：`/api/health` 的 `version` 硬编码 `11.0.0`，应改 `env!("CARGO_PKG_VERSION")`。
 7. **J-1 仍未定**（312 遗留）：`rbio.c` 命中路径不喂 `RbPrefStream`。
+
+---
+
+## §0.29 BootGuard disarm 缺陷：根因 + 修复 + **真机验证通过**（2026-12-05 14:05）
+
+### 缺陷（真机事故，非理论）
+
+13:51 重启后：驱动 `ed55cbd5` 已加载，但 **`UpperFilters` 被摘成只剩 `volsnap`**，
+`ReadReq=0` / `EffectiveCacheMB=0` → 缓存完全不工作，且用户侧无任何报错。
+
+### 根因：安装器只写孤立基线值，两个判定方同时落空
+
+`Install-RAMBlockCache.ps1` 的 `Initialize-BootGuardSafeBaseline` 原只写
+`HasConfiguredVolumes=0` / `BootFailCount=0` / `BootGuardVersion=11`，
+把 `FilterArmed` / `DeploySeq` / `DeployAck` 留成「键缺失 = 0」。
+
+| 判定方 | 需要的条件 | seq/ack 缺失时 | 后果 |
+|---|---|---|---|
+| `boot_guard.ps1`「未武装」分支 | `seq > 0 && seq == ack` 才算健康已确认 | 判为**真半装 B-2** | **摘 `UpperFilters`** + `FilterArmed=0` |
+| `rbdriver.c` `RbBootFailLoad` | `depSeq != 0 && depSeq != depAck` 才宽限 | 不进 grace，且无 `healthy`/`ticket` 票 | 落 `else` → **`BootFailCount += 1`** |
+
+`BootFailCount=1` 又让 guard 拒绝置 `BootReachedUser` 票 ⇒ **自我维持的失败循环**
+（每次引导 +1，三次进 SafeMode + self-disable）。
+
+### 修复
+
+安装器基线改成与 `deploy.ps1` 同型的**自洽武装态**：
+`FilterArmed=1` / `DeploySeq=(上次+1)` / `DeployAck=0`（一次宽限）/
+`BootFailCount=0` / `LastBootHealthy=0` / `BootReachedUser=0`。
+
+### 真机验证（`RB-recover-cache.cmd` → deploy.ps1 → 重启 13:59:45）
+
+deploy 写的是同一套值，故这次恢复即为对该修复的验证。重启后六项判据：
+
+| 判据 | 实测 | 结论 |
+|---|---|---|
+| `UpperFilters` | **`volsnap,RAMBlockCache`** | ✔ 没被摘 |
+| `BootFailCount` | **0** | ✔ 没 +1 |
+| `BootReachedUser` | **1** | ✔ 票写上了 |
+| `LastBootHealthy` | **1** | ✔ |
+| `DeploySeq` / `DeployAck` | **2 / 2** | ✔ 收敛到健康态 |
+| `SafeMode` / `Enabled` | 0 / 1 | ✔ |
+
+驱动 mtime `12:31:28` < 启动 `13:59:45`，哈希 `ed55cbd5` ⇒ 新映像已加载。
+**⇒ 该缺陷的修复方向已验证成立。**
+
+### 但缓存仍未工作：**引擎未初始化**（与上者独立的第二个缺陷）
+
+```
+EngineBlockSize = 0   ← 0 ⟺ eng == NULL，引擎根本没建
+EffectiveCacheMB = 0 / ChunkCount = 0 / ReadReq = WriteReq = 0
+/api/volumes = 0 卷
+```
+
+原因：建引擎要读 `CacheSizeMB` / `AutoMemory` / `MemReserveMB` / `AutoUsePct`，
+而安装器重置后 `Parameters` 只剩 4 个基线值 ⇒ 引擎大小算成 0 ⇒ 不建引擎。
+（13:06 时 `EffectiveCacheMB=39365`，因为当时配置还在。）
+
+**这是「安装后不工作」的真正主因，比 BootGuard 更根本。本轮未修**（用户选择直接打包）。
+
+### 处置选择：不补默认配置，改为强制手动配置
+
+安装说明新增**「五、安装后的首次配置（必做）」**（后续章节顺延至十一）：
+四步 = 打开界面 → 设置缓存大小（引擎初始化开关）→ 勾选加速卷 → 按
+`EngineBlockSize != 0` / `ChunkCount > 0` / `ReadReq·ReadHit` 增长 三条判据确认。
+并写明「这不是故障，是还没配置」。
+
+### 包（本次重打）
+
+`28,387,856 B` / `28383ce898bae55a46e01f22dd10c675…`，桌面副本已同步。
+`SHA256SUMS.txt` **47 项 0 mismatch**；驱动 `ed55cbd5`；Host `3e4e551c` / 375,808 B。
+
+### 新增工具
+
+`deliverables/RB-recover-cache.cmd` —— 一次 UAC：打印前后 `UpperFilters` 与六项基线 →
+跑 `deploy.ps1`（哈希+签名闸 fail-closed）→ 提示必须重启。
+下次再遇 `UpperFilters` 被摘，用它恢复。
+
+### 待办（更新）
+
+1. **本机仍未配卷** —— 界面里设缓存大小 + 勾卷，否则 `EngineBlockSize` 恒 0。
+2. **待查（仍未定位）**：`Parameters` 原有 50+ 配置在安装后消失，安装器零
+   `Remove-ItemProperty`、驱动无删键调用、日志无卸载步骤。
+3. **可选**：安装器补默认配置（`AutoMemory=1` / `AutoUsePct=80` / `BlockSize=4096`），
+   把「装完要手动配」变成「装完即用」。
+4. **FilterArmed 路径分裂**：`deploy.ps1` 写 `Parameters\FilterArmed`，
+   `boot_guard.ps1:68` 写服务键根 `$svc\FilterArmed`，驱动读 `Parameters\`。
+5. **L-2 已确认**：`/api/health` `version` 硬编码 `11.0.0` → 应改 `env!("CARGO_PKG_VERSION")`。
+6. **J-1 仍未定**（312 遗留）：`rbio.c` 命中路径不喂 `RbPrefStream`。
 
 ---
 

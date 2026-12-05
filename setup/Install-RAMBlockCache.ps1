@@ -302,9 +302,42 @@ function Initialize-BootGuardSafeBaseline {
     if ($null -eq (Get-ItemProperty -Path $paramKey -Name "HasConfiguredVolumes" -ErrorAction SilentlyContinue)) {
         New-ItemProperty -Path $paramKey -Name "HasConfiguredVolumes" -PropertyType DWord -Value 0 -Force | Out-Null
     }
-    New-ItemProperty -Path $paramKey -Name "BootFailCount" -PropertyType DWord -Value 0 -Force | Out-Null
+    # [FIX 2026-12-05] 原实现只写 3 个孤立值（HasConfiguredVolumes / BootFailCount /
+    # BootGuardVersion），把 FilterArmed / DeploySeq / DeployAck 留成「键缺失 = 0」。
+    # 后果是真机事故（2026-12-05 13:51 重启后驱动直接脱离 IO 路径）：
+    #   · boot_guard.ps1「未武装」分支的健康判据是
+    #         $seq -gt 0 -and $seq -eq $ack
+    #     seq=0 让它把这次部署判成「真半装（B-2）」，于是
+    #         Set-ItemProperty UpperFilters  (摘掉 RAMBlockCache)
+    #         Set-ItemProperty FilterArmed = 0
+    #     ⇒ 下一次引导 PnP 不再对卷类调用 RbAddDevice ⇒ volumes:0 / ReadReq:0 /
+    #       EffectiveCacheMB:0，缓存彻底不工作，且用户看不到任何报错。
+    #   · 驱动侧 rbdriver.c RbBootFailLoad 的宽限判据是
+    #         depSeq != 0 && depSeq != depAck
+    #     depSeq=0 不进 grace；healthy/ticket 又都是 0 ⇒ 落到 else，BootFailCount += 1
+    #     ⇒ boot_guard 见 BootFailCount>=1 继续 disarm，形成自我维持的失败循环，
+    #       三次引导后进 SafeMode + self-disable。
+    # 正确基线必须与 deploy.ps1 的武装态同型且自洽：
+    #   FilterArmed=1（明确宣告「本机参与筛选」）
+    #   DeploySeq = 上次值 + 1，DeployAck = 0（一次宽限：驱动不加 fails 且回写 ack）
+    #   BootFailCount=0 / LastBootHealthy=0 / BootReachedUser=0（宽限窗口的诚实起点）
+    # 这样一次引导即收敛：guard 见 BootFailCount=0 立即置票退出，驱动走 grace。
+    $prevSeq = 0
+    $curSeq = Get-ItemProperty -Path $paramKey -Name "DeploySeq" -ErrorAction SilentlyContinue
+    if ($null -ne $curSeq -and $null -ne $curSeq.DeploySeq) {
+        $prevSeq = [int]$curSeq.DeploySeq
+    }
+    New-ItemProperty -Path $paramKey -Name "FilterArmed"     -PropertyType DWord -Value 1 -Force | Out-Null
+    New-ItemProperty -Path $paramKey -Name "DeploySeq"       -PropertyType DWord -Value ($prevSeq + 1) -Force | Out-Null
+    New-ItemProperty -Path $paramKey -Name "DeployAck"       -PropertyType DWord -Value 0 -Force | Out-Null
+    New-ItemProperty -Path $paramKey -Name "BootFailCount"   -PropertyType DWord -Value 0 -Force | Out-Null
+    New-ItemProperty -Path $paramKey -Name "LastBootHealthy" -PropertyType DWord -Value 0 -Force | Out-Null
+    New-ItemProperty -Path $paramKey -Name "BootReachedUser" -PropertyType DWord -Value 0 -Force | Out-Null
     New-ItemProperty -Path $paramKey -Name "BootGuardVersion" -PropertyType DWord -Value 11 -Force | Out-Null
-    Write-Log "OK" "Initialized A4 BootLoopGuard safe registry baseline (HasConfiguredVolumes=0, BootFailCount=0)."
+    Write-Log "OK" ("Initialized A4 BootLoopGuard baseline: HasConfiguredVolumes=0, BootFailCount=0, " +
+                    "FilterArmed=1, DeploySeq={0}, DeployAck=0 (grace). " -f ($prevSeq + 1) +
+                    "An all-zero FilterArmed/DeploySeq/DeployAck would be read as a half-install " +
+                    "and boot_guard.ps1 would strip UpperFilters.")
 }
 
 function Install-KernelDriverIfPresent {

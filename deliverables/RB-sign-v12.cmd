@@ -37,6 +37,9 @@ rem the file itself. %~dp0 is expanded at run time by the shell.
 set "SYS=%~dp0..\src\minifilter\x64\Release\RAMBlockCacheFlt.sys"
 set "ST=C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
 set "THUMB=DF1A0ADA2F2CD6E5778EA937C079CB0A035BA431"
+rem The catalog (.cat) is produced by Inf2Cat and MUST also be signed;
+rem an unsigned catalog makes the INF install fail with "catalog is not signed".
+set "CAT=%~dp0..\src\minifilter\ramblockcacheflt.cat"
 
 if not exist "%SYS%" (
     echo [ERROR] sys not found: !SYS!
@@ -57,6 +60,15 @@ echo.
 
 "%ST%" sign /v /fd sha256 /sha1 %THUMB% /s My /sm "%SYS%"
 set "RC=%ERRORLEVEL%"
+echo.
+echo === sign catalog ===
+if exist "%CAT%" (
+    "%ST%" sign /v /fd sha256 /sha1 %THUMB% /s My /sm "%CAT%"
+    echo cat sign exit = %ERRORLEVEL%
+) else (
+    echo [WARN] catalog not found: !CAT!
+    echo        run Inf2Cat first: see HANDOVER section 0.60
+)
 echo.
 echo signtool exit = %RC%
 echo.

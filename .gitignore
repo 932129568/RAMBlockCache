@@ -166,6 +166,7 @@ deliverables/*
 !deliverables/RB-friend-deploy.ps1
 !deliverables/RB-install-wdk.cmd
 !deliverables/RB-sign-v12.cmd
+!deliverables/RB-install-v12.cmd
 !deliverables/RB-v11-open-console.cmd
 !deliverables/RB-v11-start.cmd
 !deliverables/RB-diag-guard.cmd

@@ -284,7 +284,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         return st;
     }
 
-#if 1
+#if 0
+    /* [DIAG 2026-12-06] B2a = B0 + L2Init only. PortInit off to isolate. */
     st = RbFltPortInit();
     if (!NT_SUCCESS(st)) {
         FltUnregisterFilter(g_RbFlt.Filter);

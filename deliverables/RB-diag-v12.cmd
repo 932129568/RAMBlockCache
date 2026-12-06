@@ -31,7 +31,7 @@ set "THUMB=DF1A0ADA2F2CD6E5778EA937C079CB0A035BA431"
 set "SVC=RAMBlockCacheFlt"
 
 echo ==================================================================
-echo   V12 B0 diagnostic  --  register+start only
+echo   V12 B2a diagnostic  --  L2Init only, no port, no thread
 echo ==================================================================
 echo.
 

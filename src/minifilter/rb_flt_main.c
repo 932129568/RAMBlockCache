@@ -298,7 +298,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
 #endif
 
-#if 0
+#if 1
+    /* [DIAG 2026-12-06] B1 = B0 + 刷脏线程。B0 已证明 Register+Start+InstanceSetup 不卡。 */
     st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, RbFltFlushThreadProc, NULL);
     if (NT_SUCCESS(st)) {
         ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
@@ -306,7 +307,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         ZwClose(th);
     }
 #endif
-    UNREFERENCED_PARAMETER(th);
+    UNREFERENCED_PARAMETER(st);
 
     st = FltStartFiltering(g_RbFlt.Filter);
     if (!NT_SUCCESS(st)) {

@@ -27,6 +27,10 @@ if not "%ERRORLEVEL%"=="0" (
 set "INF=%~dp0..\src\minifilter\RAMBlockCacheFlt.inf"
 set "SYS=%~dp0..\src\minifilter\RAMBlockCacheFlt.sys"
 set "CAT=%~dp0..\src\minifilter\ramblockcacheflt.cat"
+rem signtool is NOT on PATH on this machine; RB-sign-v12.cmd already worked
+rem around that with an absolute path -- this script must do the same, otherwise
+rem the gate below fails with exit 9009 ("not recognized as a command").
+set "ST=C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
 
 echo ==================================================================
 echo   V12 minifilter install
@@ -56,13 +60,13 @@ if "%ERRORLEVEL%"=="0" (
 echo [ok] V11 service absent.
 
 rem ---- gate 2: signature sanity ----
-signtool verify /pa /q "%SYS%" >nul 2>&1
+"!ST!" verify /pa /q "%SYS%" >nul 2>&1
 if not "%ERRORLEVEL%"=="0" (
     echo [BLOCK] sys signature failed verify /pa. Run RB-sign-v12.cmd first.
     pause
     exit /b 4
 )
-signtool verify /pa /q "%CAT%" >nul 2>&1
+"!ST!" verify /pa /q "%CAT%" >nul 2>&1
 if not "%ERRORLEVEL%"=="0" (
     echo [BLOCK] cat signature failed verify /pa. Run RB-sign-v12.cmd first.
     pause

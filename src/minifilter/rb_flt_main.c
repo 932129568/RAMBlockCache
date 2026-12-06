@@ -268,7 +268,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     /* [DIAG 2026-12-06] 二分法定位挂死点，B0 只留 Register+Start。
      * 若本版能加载 => 卡点在 L2Init / PortInit / 刷脏线程之一。 */
-#if 0
+#if 1
+    /* [DIAG 2026-12-06] B2 = B0 + L2Init + PortInit，线程仍关。 */
     (void)RbFltL2Init(NULL, (ULONG64)RB_FLT_L2_INDEX_SLOTS * RB_FLT_L2_BLOCK_SIZE);
 #endif
 
@@ -283,7 +284,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         return st;
     }
 
-#if 0
+#if 1
     st = RbFltPortInit();
     if (!NT_SUCCESS(st)) {
         FltUnregisterFilter(g_RbFlt.Filter);
@@ -298,8 +299,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
 #endif
 
-#if 1
-    /* [DIAG 2026-12-06] B1 = B0 + 刷脏线程。B0 已证明 Register+Start+InstanceSetup 不卡。 */
+#if 0
+    /* [DIAG 2026-12-06] 刷脏线程已证实导致挂死（B1 卡死、关机都关不掉），B2 关闭。 */
     st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, RbFltFlushThreadProc, NULL);
     if (NT_SUCCESS(st)) {
         ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,

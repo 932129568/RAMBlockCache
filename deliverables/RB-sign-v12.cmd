@@ -22,7 +22,11 @@ if not "%ERRORLEVEL%"=="0" (
     exit /b 0
 )
 
-if defined PSModulePath set "PSModulePath=C:\Program Files\WindowsPowerShell\Modules;C:\Windows\system32\WindowsPowerShell\v1.0\Modules"
+rem NOTE: no PSModulePath juggling here. An earlier version had
+rem   if defined PSModulePath set "PSModulePath=...;..."
+rem which cmd.exe mis-parses (the semicolons split it into separate commands,
+rem producing "\\Windows was unexpected at this time"). signtool does not read
+rem PSModulePath, so the line was pointless anyway.
 
 rem Relative to this script (deliverables\), so no non-ASCII path is written into
 rem the file itself. %~dp0 is expanded at run time by the shell.
@@ -58,7 +62,9 @@ echo === verify ===
 echo verify exit = %ERRORLEVEL%
 echo.
 
-powershell -NoProfile -Command "$s = Get-AuthenticodeSignature '%SYS%'; Write-Host ('  Status   = ' + $s.Status); Write-Host ('  Signer   = ' + $s.SignerCertificate.Subject); Write-Host ('  SHA256   = ' + (Get-FileHash '%SYS%' -Algorithm SHA256).Hash)"
+echo === final file sha256 (certutil, no PowerShell needed) ===
+certutil -hashfile "%SYS%" SHA256
+echo.
 
 echo.
 echo Next: install with RAMBlockCacheFlt.inf (test altitude 370030) on a VM.

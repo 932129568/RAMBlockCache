@@ -46,7 +46,7 @@ sc stop RAMBlockCache >nul 2>&1
 if "%ERRORLEVEL%"=="0" (
     echo [ok] service stopped.
 ) else (
-    echo [info] stop refused (expected for BOOT_START); delete + reboot will clear it.
+    echo [info] stop refused [expected for BOOT_START]; delete + reboot will clear it.
 )
 
 rem ---- 2: delete service ----

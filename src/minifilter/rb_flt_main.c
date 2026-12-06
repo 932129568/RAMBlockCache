@@ -266,7 +266,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    /* [DIAG 2026-12-06] 二分法定位挂死点，B0 只留 Register+Start。
+     * 若本版能加载 => 卡点在 L2Init / PortInit / 刷脏线程之一。 */
+#if 0
     (void)RbFltL2Init(NULL, (ULONG64)RB_FLT_L2_INDEX_SLOTS * RB_FLT_L2_BLOCK_SIZE);
+#endif
 
     st = FltRegisterFilter(DriverObject, &g_FltRegistration, &g_RbFlt.Filter);
     if (!NT_SUCCESS(st)) {
@@ -279,6 +283,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         return st;
     }
 
+#if 0
     st = RbFltPortInit();
     if (!NT_SUCCESS(st)) {
         FltUnregisterFilter(g_RbFlt.Filter);
@@ -291,13 +296,17 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         ExDeleteNPagedLookasideList(&g_RbFlt.FillCtxLa);
         return st;
     }
+#endif
 
+#if 0
     st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, RbFltFlushThreadProc, NULL);
     if (NT_SUCCESS(st)) {
         ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
                                   (PVOID *)&g_RbFlt.FlushThread, NULL);
         ZwClose(th);
     }
+#endif
+    UNREFERENCED_PARAMETER(th);
 
     st = FltStartFiltering(g_RbFlt.Filter);
     if (!NT_SUCCESS(st)) {

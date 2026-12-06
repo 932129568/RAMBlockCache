@@ -169,6 +169,7 @@ deliverables/*
 !deliverables/RB-install-v12.cmd
 !deliverables/RB-uninstall-v11.cmd
 !deliverables/RB-load-v12.cmd
+!deliverables/RB-diag-v12.cmd
 !deliverables/RB-v11-open-console.cmd
 !deliverables/RB-v11-start.cmd
 !deliverables/RB-diag-guard.cmd

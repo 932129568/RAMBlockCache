@@ -12,18 +12,19 @@
 
 ## §0 一句话状态
 
-> **最新状态 = 2026-12-06 04:10 → 见 §0.58**：**V12 minifilter 首次编译成功** ——
-> **`RAMBlockCacheFlt.sys` 54,272 B / `9688e125`**（未签名），**13 个源文件全部 `[ok]` + `BUILD OK`**。
-> **环境前提**：装了**完整 WDK**（`winget install Microsoft.WindowsWDK.10.0.26100`），
-> `Include\10.0.26100.0\km` 出现；NuGet 包仍被裁剪，但 SDK 的 `shared` 补上了头文件。
-> **修掉 8 类臆造 API** + `PsTerminateSystemThread` 不可用 + `RbFeatOnEvict` 未解析，
-> **加 `NTDDI_VERSION=0x0A000008`**（数值而非宏 —— `sdkddkger.h` 也被 `_NTIFS_` 跳过）。
-> **记一处我自己的 bug**：改 `set_budget` 时多写一个 `}`，让函数提前闭合，`:95` 的报错误导我以为是宏问题。
-> **下一步**：签名 → `.inf` 安装 → 虚拟机验 `ReadFile` / `mmap` / Oplock。
+> **最新状态 = 2026-12-06 16:40 → 见 §0.59**：**V12 签名必须提权** ——
+> 私钥在 **`LocalMachine\My`**（`CN=RAMBoostFS Root` / `EKU=代码签名` / `HasPrivateKey=True`），
+> **不需要 `.pfx`**；但**非提升进程读不到机器库私钥** ⇒ `signtool`（No certificates found）与
+> `Set-AuthenticodeSignature`（没有为存储或对象指定提供程序）双双失败。
+> **解法**：`deliverables/RB-sign-v12.cmd`（自提权，一次 UAC）。
+> **签名前状态干净**：`CachePagingIo=0` / `SyncReadFill=0` / `BootFailCount=0` /
+> 已部署 V11 `9991E395` / 待签 V12 `9688e125` / `testsigning=True`。
+> **签名后**：`.inf` 安装（Altitude 370030，**从未验证过**）→ 虚拟机验 `ReadFile`/`mmap`/Oplock；
+> **装 V12 前必须卸 V11**（重复缓存 + `RB-friend-deploy` 已实现互斥）。
 >
-> **（2026-12-06 03:35 → §0.57）** V12 首次真编卡在 WDK 缺 FSFilter 头（NuGet 裁剪）。
-> **（2026-12-06 03:05 → §0.55）** 337：自签名方案（自用+朋友电脑，不用申请签名）。
-> **（2026-12-06 03:00 → §0.54）** V12.0.0：新增 FltMgr minifilter（代码就绪，未编译）。
+> **（2026-12-06 04:10 → §0.58）** V12 minifilter 首次编译成功（`RAMBlockCacheFlt.sys` 54,272 B）。
+> **（2026-12-06 03:35 → §0.57）** V12 首次真编卡在 WDK 缺 FSFilter 头。
+> **（2026-12-06 03:05 → §0.55）** 337：自签名方案（不用申请签名）。
 > **（2026-12-06 01:45 → §0.52）** 334：全程全部问题与根因总表。
 > **（2026-12-06 01:40 → §0.51）** `=1` 成功（5.54x）/ `=2` 不可行。
 > **（2026-12-05 11:50 → §0.25）** 11.0.301 覆盖 + `RbL2RecPut` 自递归 / 记录池泄漏已修。
@@ -3532,6 +3533,65 @@ RAMBlockCacheFlt.sys | size=54272 | sha256=9688e1258c009e1b1ce1b3793671fb20e3344
 - **`RbFeatOnEvict` 空桩**意味着 **V12 不参与 core 的淘汰回调**（L2 晋升走 `RbFltL2Promote`，独立路径）
 - **`SyncReadFill=2` 的硬边界在 V12 里是否真的被绕过** —— 这正是 minifilter 要解决的问题，
   但要等真机跑起来才知道（`FLT_PREOP_COMPLETE` 由 `FltMgr` 完成的路径与 V11 的 `IoCompleteRequest` 不同）
+
+---
+
+## §0.59 V12 签名：**必须提权**（私钥在 LocalMachine\My）（2026-12-06 16:40）
+
+### 证书本身没问题
+
+```
+Get-ChildItem Cert:\LocalMachine\My | ? Thumbprint -eq DF1A0ADA…
+  Subject       = CN=RAMBoostFS Root, O=RAMBoostFS, C=CN
+  NotAfter      = 2126/10/10
+  HasPrivateKey = True
+  EKU           = 代码签名 (1.3.6.1.5.5.7.3.3)
+```
+
+**私钥在机器证书库里，不需要 `.pfx`。**
+
+### 但非管理员签不了 —— 两种工具都失败，原因同一个
+
+| 工具 | 结果 |
+|---|---|
+| `signtool sign /sha1 …/s My /sm` | `Error: No certificates were found that met all the given criteria` |
+| `Set-AuthenticodeSignature -Certificate $cert` | `UnknownError: 没有为存储或对象指定提供程序` |
+
+**根因**：**`LocalMachine\My` 的私钥，非提升进程读不到**。
+`signtool` 表现为"找不到证书"（它静默跳过私钥不可用的项），
+`Set-AuthenticodeSignature` 表现为"没有 provider"（CAPI 拿不到 KSP）。
+
+**这不是脚本写法问题** —— 我先试了 `/a`→去 `/a`、`/sm`、`/s My`、PowerShell 原生 API，全部同一结果。
+
+### 解法：`deliverables/RB-sign-v12.cmd`（自提权）
+
+```
+双击 → 一次 UAC → signtool sign /fd sha256 /sha1 DF1A0ADA… /s My /sm
+     → signtool verify /pa /v
+     → Get-AuthenticodeSignature 复核
+```
+
+**纯 ASCII / 66 CRLF / 2,513 B**。路径用 `%~dp0..\src\minifilter\x64\Release\RAMBlockCacheFlt.sys`
+（**不把中文路径写进 `.cmd`**）。
+
+### 签名前的当前状态（干净基线）
+
+| 项 | 值 |
+|---|---|
+| boot | 2026-12-06 16:31:05 |
+| `CachePagingIo` / `SyncReadFill` | **0 / 0** |
+| `BootFailCount` / `FilterArmed` | **0 / 0** |
+| 已部署 V11 | **`9991E395` / 211,680 B**（314，签名件） |
+| 待签 V12 | **`9688e125` / 54,272 B**（**未签名**） |
+| `testsigning` | **True** |
+| `Trusted Root` 有 RAMBoostFS | **True** |
+
+### 签名之后的下一步（未做）
+
+1. **`RAMBlockCacheFlt.inf` 安装**（测试 Altitude `370030`）—— **`.inf` 从未被 `InfVerif` 或实际安装验证过**
+2. **虚拟机验证** `ReadFile` / `mmap` / Oplock
+3. **V11 与 V12 互斥**：装 V12 前必须先卸 V11（两套都挂文件系统会重复缓存，
+   且 `RB-friend-deploy` 已实现互斥检查）
 
 ---
 

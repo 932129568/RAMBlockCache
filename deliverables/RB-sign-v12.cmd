@@ -1,0 +1,66 @@
+@echo off
+rem ===========================================================================
+rem  RB-sign-v12.cmd   [one double-click, one UAC]
+rem
+rem  Signs src\minifilter\x64\Release\RAMBlockCacheFlt.sys with the existing
+rem  RAMBoostFS Root certificate (local machine store, has private key).
+rem
+rem  Why this needs elevation: the private key lives in LocalMachine\My, and a
+rem  non-elevated process cannot read the machine-store private key. Both
+rem  signtool ("No certificates were found") and Set-AuthenticodeSignature
+rem  ("No provider specified for store or object") fail for exactly that reason.
+rem
+rem  ASCII only.
+rem ===========================================================================
+setlocal EnableExtensions
+title RAMBlockCache - sign V12 minifilter
+
+net session >nul 2>&1
+if not "%ERRORLEVEL%"=="0" (
+    echo [info] not elevated, requesting UAC ...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    exit /b 0
+)
+
+if defined PSModulePath set "PSModulePath=C:\Program Files\WindowsPowerShell\Modules;C:\Windows\system32\WindowsPowerShell\v1.0\Modules"
+
+rem Relative to this script (deliverables\), so no non-ASCII path is written into
+rem the file itself. %~dp0 is expanded at run time by the shell.
+set "SYS=%~dp0..\src\minifilter\x64\Release\RAMBlockCacheFlt.sys"
+set "ST=C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
+set "THUMB=DF1A0ADA2F2CD6E5778EA937C079CB0A035BA431"
+
+if not exist "%SYS%" (
+    echo [ERROR] sys not found: %SYS%
+    pause
+    exit /b 2
+)
+if not exist "%ST%" (
+    echo [ERROR] signtool not found: %ST%
+    pause
+    exit /b 3
+)
+
+echo ==================================================================
+echo   signing: %SYS%
+echo   cert   : RAMBoostFS Root  thumb=%THUMB%
+echo ==================================================================
+echo.
+
+"%ST%" sign /v /fd sha256 /sha1 %THUMB% /s My /sm "%SYS%"
+set "RC=%ERRORLEVEL%"
+echo.
+echo signtool exit = %RC%
+echo.
+
+echo === verify ===
+"%ST%" verify /pa /v "%SYS%"
+echo verify exit = %ERRORLEVEL%
+echo.
+
+powershell -NoProfile -Command "$s = Get-AuthenticodeSignature '%SYS%'; Write-Host ('  Status   = ' + $s.Status); Write-Host ('  Signer   = ' + $s.SignerCertificate.Subject); Write-Host ('  SHA256   = ' + (Get-FileHash '%SYS%' -Algorithm SHA256).Hash)"
+
+echo.
+echo Next: install with RAMBlockCacheFlt.inf (test altitude 370030) on a VM.
+pause
+exit /b %RC%

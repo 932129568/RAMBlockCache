@@ -24,10 +24,11 @@ static NTSTATUS FLTAPI RbFltPortConnect(
 static VOID FLTAPI RbFltPortDisconnect(PVOID ConnectionCookie)
 {
     UNREFERENCED_PARAMETER(ConnectionCookie);
-    if (g_RbFlt.ClientPort) {
-        FltCloseClientPort(g_RbFlt.Filter, &g_RbFlt.ClientPort);
-        g_RbFlt.ClientPort = NULL;
-    }
+    /* [FIX 2026-12-06 340-portinit] 这里原本调 FltCloseClientPort(g_RbFlt.Filter, &g_RbFlt.ClientPort)。
+     * FltCloseClientPort 是「客户端」侧关闭自己那条连接的 API，而本函数是「服务端」的
+     * 断开通知回调：FltMgr 在调用它之前已经完成连接的收尾，服务端再关一次属于双重关闭，
+     * 会造成 PFLT_PORT 悬空后 UAF。服务端只需把自己记录的句柄清空即可。 */
+    g_RbFlt.ClientPort = NULL;
 }
 
 static NTSTATUS FLTAPI RbFltPortMessage(

@@ -12,7 +12,11 @@ rem  ("No provider specified for store or object") fail for exactly that reason.
 rem
 rem  ASCII only.
 rem ===========================================================================
-setlocal EnableExtensions
+rem EnableDelayedExpansion is REQUIRED, not cosmetic:
+rem   ST contains "C:\Program Files (x86)\..." and the "(x86)" breaks cmd's
+rem   if-( ) block paren matching when expanded with %ST% inside a block.
+rem   Using !ST! defers expansion to run time so the parens are just text.
+setlocal EnableExtensions EnableDelayedExpansion
 title RAMBlockCache - sign V12 minifilter
 
 net session >nul 2>&1
@@ -35,12 +39,12 @@ set "ST=C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe
 set "THUMB=DF1A0ADA2F2CD6E5778EA937C079CB0A035BA431"
 
 if not exist "%SYS%" (
-    echo [ERROR] sys not found: %SYS%
+    echo [ERROR] sys not found: !SYS!
     pause
     exit /b 2
 )
 if not exist "%ST%" (
-    echo [ERROR] signtool not found: %ST%
+    echo [ERROR] signtool not found: !ST!
     pause
     exit /b 3
 )

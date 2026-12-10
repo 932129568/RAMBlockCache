@@ -1,3 +1,6 @@
+# Inf2Cat 需要 .sys 与 .inf 同目录，但 src/ 下不得入库 .sys（GATE15）
+src/minifilter/RAMBlockCacheFlt.sys
+
 # Build artifacts
 *.obj
 *.err
@@ -162,6 +165,7 @@ deliverables/*
 !deliverables/338-*.md
 !deliverables/339-*.md
 !deliverables/340-*.md
+!deliverables/341-*.md
 !deliverables/RB-friend-deploy.cmd
 !deliverables/RB-friend-deploy.ps1
 !deliverables/RB-install-wdk.cmd

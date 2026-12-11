@@ -46,14 +46,39 @@ function Get-Stem([string]$Path) {
 # Toolchain env for the compiler/linker.
 #   Mode=user   : SDK ucrt/um/shared (cl.exe for user-mode exes)
 #   Mode=kernel : WDK km + SDK shared/ucrt (WDM driver)
-function Set-ToolchainEnv([ValidateSet('user', 'kernel')][string]$Mode) {
+function Set-ToolchainEnv([ValidateSet('user', 'kernel', 'minifilter')][string]$Mode) {
+    if ($Mode -eq 'minifilter' -and -not (Test-Path -LiteralPath $Msvc) -and $env:VCToolsInstallDir) {
+        $script:Msvc = $env:VCToolsInstallDir.TrimEnd('\')
+    }
     Assert-Path $Msvc 'MSVC root'
     Assert-Path $WinSdk 'Windows SDK root'
     Assert-Path (Join-Path $Msvc 'bin\Hostx64\x64\cl.exe') 'cl.exe'
 
     $sdkInc = Join-Path $WinSdk "Include\$SdkVer"
     $sdkLib = Join-Path $WinSdk "Lib\$SdkVer"
-    if ($Mode -eq 'kernel') {
+    if ($Mode -eq 'minifilter') {
+        # [FIX 2026-12-11] The NuGet WDK can omit fltUserStructures.h.
+        # Prefer a complete installed WDK for the pinned SDK version.
+        $filterKit = $null
+        foreach ($candidate in $WinSdk, $Wdk) {
+            $km = Join-Path $candidate "Include\$SdkVer\km"
+            $lib = Join-Path $candidate "Lib\$SdkVer\km\x64"
+            if ((Test-Path -LiteralPath (Join-Path $km 'fltKernel.h')) -and
+                (Test-Path -LiteralPath (Join-Path $km 'fltUserStructures.h')) -and
+                (Test-Path -LiteralPath (Join-Path $lib 'fltmgr.lib'))) {
+                $filterKit = $candidate
+                break
+            }
+        }
+        if (-not $filterKit) {
+            throw "Complete WDK $SdkVer with Filter Manager headers and x64 libraries is required."
+        }
+        $filterInc = Join-Path $filterKit "Include\$SdkVer"
+        $filterLib = Join-Path $filterKit "Lib\$SdkVer\km\x64"
+        $env:INCLUDE = "$sdkInc\shared;$sdkInc\ucrt;$filterInc\km;$filterInc\shared;$Msvc\include"
+        $env:LIB = "$filterLib;$Msvc\lib\x64"
+    }
+    elseif ($Mode -eq 'kernel') {
         Assert-Path $Wdk 'WDK package root'
         $wdkInc = Join-Path $Wdk "Include\$SdkVer"
         $wdkLib = Join-Path $Wdk "Lib\$SdkVer\km\x64"

@@ -11,7 +11,31 @@
 
 ---
 
-## §0 一句话状态
+## §0 当前工作树（2026-12-11）
+
+GitHub 基线为 `5560323`。本轮修改位于工作树，尚待 Windows/WDK 实机验证。下方 12-10 记录保留用于追溯，B2a 的旧部署指令已被新的 L1 基线流程取代。
+
+- **默认 L1 基线**只对符合条件的 NTFS 文件进行实验性 RAM 读缓存。需独占、只读、无缓冲、异步句柄和对齐显式偏移。普通缓冲读、映射、写入、文件变更和锁操作继续由 Windows 处理。回写、预读和磁盘 L2 当前未开放，设置变更接口返回明确的状态。
+- **部署**以 `deliverables/RB-diag-v12.cmd` 为入口。用 `-StageOnly` 生成并验签，再用 `-PackageDir` 指定该目录复用同一映像。加载前校验已登记映像的完整 SHA-256 与签名包一致。构建要求固定 SDK 版本的完整 WDK，缺 Filter Manager 头或库时会明确失败。Windows 验证应从可回滚快照开始，V11 与 V12 分开运行。
+- **初始化排查**通过服务键下的 DWORD `EnableTelemetry` 与 `EnableMaintenance` 独立测试，每次只开一项，对应 `-Profile Telemetry` 或 `-Profile Maintenance`。默认 `-Profile Baseline` 两项均关。低内存维护按节拍检查事件并调整有效容量，驱动的实际加载、卸载和低内存恢复仍需实测。
+- **验收顺序**为包验签与实际加载、读回内容及写入后的一致性、卸载重载、最后执行性能对照。普通读、映射、Oplock、休眠恢复、断电持久性、安装与回滚仍要覆盖。
+
+### Windows 读性能对照
+
+`tests/e2e/v12_read_benchmark.py` 对已有文件只读，每轮校验完整 SHA-256，记录首轮和热读吞吐以及 p95 延迟。请使用同一台机器、同一个非稀疏且 64 KiB 对齐的 NTFS 测试文件，以及同样的缓存预算。分别记录原生 Windows、V12 和 PrimoCache。原生 Windows 和竞品测量时卸载 V12，V12 测量时停用竞品。无缓冲测试文件应预先准备，避免在同一次启动中通过缓冲方式先读取文件，导致 Windows 已建立数据映射而 V12 旁路。各轮加载前将缓存恢复至等同起点，首轮读耗时只有在起点可证实时才可解释为冷读。
+
+```powershell
+python tests/e2e/v12_read_benchmark.py run D:\bench\fixture.bin --label Windows --mode direct --sha256 <预先记录的 SHA256> > windows.json
+python tests/e2e/v12_read_benchmark.py run D:\bench\fixture.bin --label V12 --mode direct --sha256 <预先记录的 SHA256> --require-hit > v12.json
+python tests/e2e/v12_read_benchmark.py run D:\bench\fixture.bin --label PrimoCache --mode direct --sha256 <预先记录的 SHA256> > primocache.json
+python tests/e2e/v12_read_benchmark.py compare windows.json v12.json primocache.json
+```
+
+V12 的 `--require-hit` 需要启用遥测，并在同一轮报告驱动实际命中。另用 `--mode buffered` 对照普通缓冲读，并单独记录真实应用启动、内存开销和宿主磁盘读写量。磁盘寿命指标使用同负载的宿主写入量，分别覆盖磁盘 L2、回写及临时文件迁移。功能对比需验证竞品也支持的 RAM 缓存、SSD 二级缓存和延迟写，以及兼容性和故障恢复。当前无 Windows 动态证据或竞品实测成绩。Linux 下 V12 门禁及其反例、PowerShell 语法、WDK 查找逻辑模拟、核心 C 语法和基准报告比对均通过。完整门禁停在需要 Windows 编译产物的 V11 栈帧检查。
+
+---
+
+## §0.1 2026-12-10 交接快照
 
 > **最新状态 = 2026-12-10 23:10**
 >

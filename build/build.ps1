@@ -409,6 +409,7 @@ function Invoke-Gates {
             # [Gate23 2026-11-14] C <-> TS protocol parity for Web/Bridge layer.
             @('src/scripts/check_ts_proto_sync.py', @()),
             @('src/scripts/check_l2_contract.py', @()),
+            @('src/scripts/check_v12_minifilter_contract.py', @()),
             # [Gate21 2026-11-13] Whole-repo heuristic sweep: 30 defect classes
             # (C01-08 / T01-08 / S01-08 / P01-06). Fails on HIGH only: MED/LOW are
             # leads for human triage, not build blockers. Rules are heuristic, so
@@ -813,7 +814,7 @@ function Build-Minifilter {
     $outRel = ($t.outDir.Substring($t.workDir.Length).TrimStart('/') -replace '/', '\')
     $objRel = Join-Path $outRel 'obj'
 
-    Set-ToolchainEnv 'kernel'
+    Set-ToolchainEnv 'minifilter'
     Push-Location $wd
     try {
         New-Item -ItemType Directory -Force -Path $objRel | Out-Null
@@ -853,8 +854,7 @@ function Build-Minifilter {
             Write-Host "  [ok] $srcRel"
         }
 
-        $libRel = (Get-RelFrom $t.workDir ($t.link.libDir))
-        $linkArgs = @($t.link.flags) + @("/LIBPATH:$libRel") + $t.link.libs +
+        $linkArgs = @($t.link.flags) + $t.link.libs +
                     @("/OUT:$outRel\$($t.output)") + $objs
         $linkLog = Join-Path $outRel 'link.log'
         $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\link.exe') $linkArgs $linkLog

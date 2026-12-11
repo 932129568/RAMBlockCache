@@ -1,13 +1,6 @@
 /*
- * RAMBlockCache V12.2 FltMgr Minifilter — 极致架构版公共契约
- *
- * 对标并超越国际一流存储缓存标准的核心设计：
- *   1) 64B 对齐 per-CPU 零伪共享计数槽（消除多核原子乒乓，RFO 零争用）
- *   2) FastIo <= 64KB 零 IRP 极速命中（NonPaged Lookaside Staging + __try 安全写回）
- *   3) 自适应阶梯异步顺序预读（256KB -> 512KB -> 1MB 动态爬坡）
- *   4) 16 路分片 L2 持久缓存 + 跨重启索引头持久化（Magic 'RBL2' + 双 CRC32 校验）
- *   5) 系统低内存事件（\KernelObjects\LowMemoryCondition）自动收缩 + 后台周期刷脏
- *   6) 四态流一致性状态机 + VDL/EOF 保护 + 原生路径/扩展名过滤 + PAGING_IO 绝对透传
+ * RAMBlockCache V12 FltMgr Minifilter contracts.
+ * The enabled data path is a bounded RAM read cache for admitted NTFS opens.
  */
 #ifndef RB_FLT_COMMON_H
 #define RB_FLT_COMMON_H
@@ -20,7 +13,8 @@
 #define RB_FLT_POOL_TAG        'tlFR'   /* 'RFlt' */
 #define RB_FLT_FILL_MAX_LEN    (1u << 20)
 #define RB_FLT_FILL_POOL_CAP   (64u << 20)
-#define RB_FLT_FASTIO_MAX_LEN  65536u   /* FastIo 零 IRP 命中上限扩至 64KB */
+#define RB_FLT_FASTIO_MAX_LEN  65536u   /* Read staging block size */
+#define RB_FLT_STREAM_LIMIT    64
 #define RB_FLT_PORT_NAME       L"\\RAMBlockCacheFltPort"
 #define RB_FLT_L2_BLOCK_SIZE   65536u
 #define RB_FLT_L2_INDEX_SLOTS  65536u   /* 覆盖 4GB L2 数据块 */
@@ -73,6 +67,7 @@ typedef struct _RB_FLT_PORT_STATS {
     ULONG64 PrefetchIssued;
     ULONG64 VdlPassthroughs;
     ULONG64 LowMemTrims;
+    ULONG64 ReadHitBytes;
 } RB_FLT_PORT_STATS, *PRB_FLT_PORT_STATS;
 
 typedef struct _RB_FLT_PORT_MSG {
@@ -85,6 +80,8 @@ typedef struct _RB_FLT_PORT_MSG {
         ULONG             ShrinkPct;
     } u;
 } RB_FLT_PORT_MSG, *PRB_FLT_PORT_MSG;
+C_ASSERT(sizeof(RB_FLT_PORT_MSG) == 264);
+C_ASSERT(FIELD_OFFSET(RB_FLT_PORT_MSG, u) == 8);
 
 /* 64B 独占缓存行 per-CPU 统计槽，消除多核伪共享 */
 typedef struct DECLSPEC_ALIGN(64) _RB_FLT_CPU_SLOT {
@@ -97,11 +94,10 @@ C_ASSERT(sizeof(RB_FLT_CPU_SLOT) == 64);
 
 typedef struct _RB_FLT_STREAM_CTX {
     volatile LONG   State;
-    volatile LONG   OpenWriteCount;
-    volatile LONG   ActiveSectionCount;
-    volatile LONG   MutatingDepth;
     BOOLEAN         PermanentBypass;
     LONGLONG        KnownFileSize;
+    ULONG           SectorSize;
+    ULONG           AlignmentMask;
     LONGLONG        LastReadEnd;
     volatile LONG   SeqStreak;
     volatile LONG   PrefetchInFlight;
@@ -110,7 +106,6 @@ typedef struct _RB_FLT_STREAM_CTX {
     rb_stream      *Stream;
     ULONG64         VolumeId;
     ULONG64         FileId;
-    FAST_MUTEX      StateLock;
 } RB_FLT_STREAM_CTX, *PRB_FLT_STREAM_CTX;
 
 typedef struct _RB_FLT_INSTANCE_CTX {
@@ -122,8 +117,6 @@ typedef struct _RB_FLT_INSTANCE_CTX {
 } RB_FLT_INSTANCE_CTX, *PRB_FLT_INSTANCE_CTX;
 
 typedef struct _RB_FLT_READ_FILL_CTX {
-    PFLT_GENERIC_WORKITEM WorkItem;
-    PFLT_INSTANCE         Instance;
     PRB_FLT_STREAM_CTX    StreamCtx;
     rb_u64                Gen;
     LONGLONG              Offset;
@@ -138,7 +131,11 @@ typedef struct _RB_FLT_GLOB {
     rb_engine            *Engine;
     volatile LONG         Unloading;
     volatile LONG         FillInFlightBytes;
+    volatile LONG         ReadStreams;
     volatile LONG         LowMemActive;
+    volatile LONG64       ReadRequests;
+    volatile LONG64       L1Hits;
+    volatile LONG64       L1HitBytes;
     volatile LONG64       L2Promotes;
     volatile LONG64       VdlPassthroughs;
     volatile LONG64       LowMemTrims;
@@ -158,7 +155,7 @@ typedef struct _RB_FLT_GLOB {
     HANDLE                LowMemHandle;
     PETHREAD              FlushThread;
     NPAGED_LOOKASIDE_LIST FillCtxLa;
-    NPAGED_LOOKASIDE_LIST FastIoBufLa;   /* 64KB 非分页 FastIo 暂存池 */
+    NPAGED_LOOKASIDE_LIST FastIoBufLa;   /* 64 KiB nonpaged read staging */
 } RB_FLT_GLOB;
 
 extern RB_FLT_GLOB g_RbFlt;
@@ -191,8 +188,7 @@ VOID RbFltMaybePrefetch(PRB_FLT_STREAM_CTX sctx, LONGLONG off, ULONG len);
 /* 上下文与一致性回调（rb_flt_ctx.c） */
 VOID NTAPI RbFltStreamCtxCleanup(PFLT_CONTEXT Context, FLT_CONTEXT_TYPE ContextType);
 VOID NTAPI RbFltInstanceCtxCleanup(PFLT_CONTEXT Context, FLT_CONTEXT_TYPE ContextType);
-NTSTATUS RbFltEnsureStreamCtx(PFLT_RELATED_OBJECTS FltObjects, PRB_FLT_STREAM_CTX *OutCtx);
-NTSTATUS RbFltTransitionBypass(PRB_FLT_STREAM_CTX ctx, RB_FLT_STREAM_STATE targetState);
+VOID RbFltRevokeStreamCache(PCFLT_RELATED_OBJECTS FltObjects, RB_FLT_STREAM_STATE state);
 
 FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreCreate(
     PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext);
@@ -205,9 +201,8 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreFsctl(
     PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext);
 FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreSetInfo(
     PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext);
-FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostSetInfo(
-    PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects,
-    PVOID CompletionContext, FLT_POST_OPERATION_FLAGS Flags);
+FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreLockControl(
+    PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext);
 FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreCleanup(
     PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext);
 

@@ -24,11 +24,9 @@ static NTSTATUS FLTAPI RbFltPortConnect(
 static VOID FLTAPI RbFltPortDisconnect(PVOID ConnectionCookie)
 {
     UNREFERENCED_PARAMETER(ConnectionCookie);
-    /* [FIX 2026-12-06 340-portinit] 这里原本调 FltCloseClientPort(g_RbFlt.Filter, &g_RbFlt.ClientPort)。
-     * FltCloseClientPort 是「客户端」侧关闭自己那条连接的 API，而本函数是「服务端」的
-     * 断开通知回调：FltMgr 在调用它之前已经完成连接的收尾，服务端再关一次属于双重关闭，
-     * 会造成 PFLT_PORT 悬空后 UAF。服务端只需把自己记录的句柄清空即可。 */
-    g_RbFlt.ClientPort = NULL;
+    /* [FIX 2026-12-11] Release the kernel-side client handle in the
+     * Filter Manager disconnect callback. MaxConnections is one. */
+    FltCloseClientPort(g_RbFlt.Filter, &g_RbFlt.ClientPort);
 }
 
 static NTSTATUS FLTAPI RbFltPortMessage(
@@ -39,108 +37,95 @@ static NTSTATUS FLTAPI RbFltPortMessage(
     ULONG OutputBufferLength,
     PULONG ReturnOutputBufferLength)
 {
-    PRB_FLT_PORT_MSG inMsg;
-    PRB_FLT_PORT_MSG outMsg;
+    RB_FLT_PORT_MSG reply;
+    ULONG command;
     ULONG i;
     UNREFERENCED_PARAMETER(PortCookie);
 
+    if (!ReturnOutputBufferLength) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *ReturnOutputBufferLength = 0;
+    if (InterlockedCompareExchange(&g_RbFlt.Unloading, 0, 0) != 0) {
+        return STATUS_FLT_DELETING_OBJECT;
+    }
     if (!InputBuffer || InputBufferLength < sizeof(RB_FLT_PORT_MSG)) {
         return STATUS_INVALID_PARAMETER;
     }
-    inMsg = (PRB_FLT_PORT_MSG)InputBuffer;
-    if (!OutputBuffer || OutputBufferLength < sizeof(RB_FLT_PORT_MSG)) {
+    if (!OutputBuffer || OutputBufferLength < sizeof(reply)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    outMsg = (PRB_FLT_PORT_MSG)OutputBuffer;
-    RtlZeroMemory(outMsg, sizeof(*outMsg));
-    outMsg->Command = inMsg->Command;
 
-    switch (inMsg->Command) {
+    /* The port's buffers belong to the caller and may be unaligned or alias. */
+    __try {
+        RtlCopyMemory(&command, InputBuffer, sizeof(command));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return GetExceptionCode();
+    }
+
+    RtlZeroMemory(&reply, sizeof(reply));
+    reply.Command = command;
+    switch (command) {
     case RB_FLT_CMD_GET_STATS:
         if (g_RbFlt.Engine) {
             rb_stats st;
             RtlZeroMemory(&st, sizeof(st));
             /* [FIX 2026-12-06 338-compile] rb_engine_stats -> rb_engine_get_stats。 */
             rb_engine_get_stats(g_RbFlt.Engine, &st);
-            outMsg->u.Stats.ReadReq    = st.read_req;
-            outMsg->u.Stats.ReadHit    = st.read_hit;
-            outMsg->u.Stats.WriteReq   = st.write_req;
-            outMsg->u.Stats.DirtyBytes = st.dirty_bytes;
-            outMsg->u.Stats.CacheBytes = st.cur_bytes;
+            reply.u.Stats.WriteReq   = st.write_req;
+            reply.u.Stats.DirtyBytes = st.dirty_bytes;
+            reply.u.Stats.CacheBytes = st.cur_bytes;
         }
         for (i = 0; i < RB_FLT_MAX_CPUS; i++) {
-            outMsg->u.Stats.FastIoHits     += (ULONG64)g_RbFlt.CpuSlots[i].FastIoHits;
-            outMsg->u.Stats.L2Hits         += (ULONG64)g_RbFlt.CpuSlots[i].L2Hits;
-            outMsg->u.Stats.PrefetchIssued += (ULONG64)g_RbFlt.CpuSlots[i].PrefetchIssued;
+            reply.u.Stats.FastIoHits     += (ULONG64)g_RbFlt.CpuSlots[i].FastIoHits;
+            reply.u.Stats.L2Hits         += (ULONG64)g_RbFlt.CpuSlots[i].L2Hits;
+            reply.u.Stats.PrefetchIssued += (ULONG64)g_RbFlt.CpuSlots[i].PrefetchIssued;
         }
-        outMsg->u.Stats.L2Promotes      = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.L2Promotes, 0, 0);
-        outMsg->u.Stats.VdlPassthroughs = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.VdlPassthroughs, 0, 0);
-        outMsg->u.Stats.LowMemTrims     = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.LowMemTrims, 0, 0);
-        outMsg->Status = (ULONG)STATUS_SUCCESS;
+        reply.u.Stats.ReadReq = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.ReadRequests, 0, 0);
+        reply.u.Stats.ReadHit = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.L1Hits, 0, 0);
+        reply.u.Stats.ReadHitBytes = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.L1HitBytes, 0, 0);
+        reply.u.Stats.L2Promotes      = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.L2Promotes, 0, 0);
+        reply.u.Stats.VdlPassthroughs = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.VdlPassthroughs, 0, 0);
+        reply.u.Stats.LowMemTrims     = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.LowMemTrims, 0, 0);
+        reply.Status = (ULONG)STATUS_SUCCESS;
         break;
 
     case RB_FLT_CMD_GET_CONFIG:
         /* [FIX 2026-12-06 338-compile] RB_VERSION_PACKED 不存在
          * （version.h 只有 MAJOR/MINOR/PATCH/BUILD）。这里按 8-8-8 位打包；
          * BUILD=300 超出 8 位，故不参与打包（与 GET_VERSION 语义一致即可）。 */
-        outMsg->u.Config.Version          = ((ULONG)RB_VERSION_MAJOR << 24) |
+        reply.u.Config.Version          = ((ULONG)RB_VERSION_MAJOR << 24) |
                                             ((ULONG)RB_VERSION_MINOR << 16) |
                                             ((ULONG)RB_VERSION_PATCH << 8);
-        outMsg->u.Config.CacheSizeMB      = g_RbFlt.CacheSizeMB;
-        outMsg->u.Config.BlockSize        = g_RbFlt.BlockSize;
-        outMsg->u.Config.WriteBackDefault = g_RbFlt.WriteBackDefault ? 1u : 0u;
-        outMsg->u.Config.L2Enabled        = g_RbFlt.L2Enabled ? 1u : 0u;
-        outMsg->u.Config.ReadEnabled      = g_RbFlt.ReadEnabledDefault ? 1u : 0u;
-        outMsg->u.Config.WriteEnabled     = g_RbFlt.WriteEnabledDefault ? 1u : 0u;
-        outMsg->u.Config.PrefetchEnabled  = g_RbFlt.PrefetchEnabled ? 1u : 0u;
-        outMsg->u.Config.FlushIntervalMs  = g_RbFlt.FlushIntervalMs;
-        outMsg->Status = (ULONG)STATUS_SUCCESS;
+        reply.u.Config.CacheSizeMB      = g_RbFlt.CacheSizeMB;
+        reply.u.Config.BlockSize        = g_RbFlt.BlockSize;
+        reply.u.Config.WriteBackDefault = g_RbFlt.WriteBackDefault ? 1u : 0u;
+        reply.u.Config.L2Enabled        = g_RbFlt.L2Enabled ? 1u : 0u;
+        reply.u.Config.ReadEnabled      = g_RbFlt.ReadEnabledDefault ? 1u : 0u;
+        reply.u.Config.WriteEnabled     = g_RbFlt.WriteEnabledDefault ? 1u : 0u;
+        reply.u.Config.PrefetchEnabled  = g_RbFlt.PrefetchEnabled ? 1u : 0u;
+        reply.u.Config.FlushIntervalMs  = g_RbFlt.FlushIntervalMs;
+        reply.Status = (ULONG)STATUS_SUCCESS;
         break;
 
     case RB_FLT_CMD_SET_CONFIG:
-        g_RbFlt.WriteBackDefault    = (inMsg->u.Config.WriteBackDefault != 0);
-        g_RbFlt.L2Enabled           = (inMsg->u.Config.L2Enabled != 0);
-        g_RbFlt.ReadEnabledDefault  = (inMsg->u.Config.ReadEnabled != 0);
-        g_RbFlt.WriteEnabledDefault = (inMsg->u.Config.WriteEnabled != 0);
-        g_RbFlt.PrefetchEnabled     = (inMsg->u.Config.PrefetchEnabled != 0);
-        if (inMsg->u.Config.FlushIntervalMs >= 100 && inMsg->u.Config.FlushIntervalMs <= 30000) {
-            g_RbFlt.FlushIntervalMs = inMsg->u.Config.FlushIntervalMs;
-        }
-        outMsg->Status = (ULONG)STATUS_SUCCESS;
-        break;
-
     case RB_FLT_CMD_FLUSH_ALL:
-        if (g_RbFlt.Engine) {
-            rb_engine_flush(g_RbFlt.Engine, 1);
-        }
-        outMsg->Status = (ULONG)STATUS_SUCCESS;
-        break;
-
     case RB_FLT_CMD_SET_EXCL:
-        RtlCopyMemory(g_RbFlt.ExcludePrefix, inMsg->u.ExcludePrefix,
-                      sizeof(g_RbFlt.ExcludePrefix));
-        g_RbFlt.ExcludePrefix[RB_FLT_EXCL_PREFIX_LEN - 1] = L'\0';
-        outMsg->Status = (ULONG)STATUS_SUCCESS;
-        break;
-
     case RB_FLT_CMD_SHRINK:
-        if (g_RbFlt.Engine && inMsg->u.ShrinkPct > 0 && inMsg->u.ShrinkPct <= 90) {
-            /* [FIX 2026-12-06 338-compile] rb_engine_set_budget 在 cache.h 里不存在。
-             * 用强制 flush 代替：清掉脏块与可回收干净块，等效于把占用压到最小。
-             * 真正的预算调整只能在 rb_engine_create 时通过 rb_config.max_bytes 指定。 */
-            rb_engine_flush(g_RbFlt.Engine, 1);
-        }
-        outMsg->Status = (ULONG)STATUS_SUCCESS;
+        reply.Status = (ULONG)STATUS_NOT_SUPPORTED;
         break;
 
     default:
-        outMsg->Status = (ULONG)STATUS_INVALID_DEVICE_REQUEST;
+        reply.Status = (ULONG)STATUS_INVALID_DEVICE_REQUEST;
         break;
     }
 
-    if (ReturnOutputBufferLength) {
-        *ReturnOutputBufferLength = sizeof(RB_FLT_PORT_MSG);
+    __try {
+        RtlCopyMemory(OutputBuffer, &reply, sizeof(reply));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return GetExceptionCode();
     }
+    *ReturnOutputBufferLength = sizeof(reply);
     return STATUS_SUCCESS;
 }
 
@@ -168,7 +153,7 @@ NTSTATUS RbFltPortInit(VOID)
                                     RbFltPortConnect,
                                     RbFltPortDisconnect,
                                     RbFltPortMessage,
-                                    8);
+                                    1);
     FltFreeSecurityDescriptor(sd);
     return st;
 }

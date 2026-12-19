@@ -26,15 +26,20 @@ import { LEVEL_COLOR, LEVEL_TEXT, OP_TEXT, PHASE_TEXT, STATUS_TONE_COLOR, status
 
 export function EventPanel({
   events,
+  driverOnline,
   isPending,
   isError,
   errorMessage,
 }: {
   events: RbEventRec[];
+  driverOnline: boolean;
   isPending: boolean;
   isError: boolean;
   errorMessage: string | null;
 }) {
+  if (!driverOnline) {
+    return <p role="status">驱动连接就绪后读取事件环。</p>;
+  }
   if (isPending) {
     return (
       <p className="text-sm" style={{ color: 'var(--rbc-text-secondary)' }}>
@@ -83,6 +88,7 @@ export function EventPanel({
 
 export function LogPanel({
   logs,
+  driverOnline,
   isPending,
   isError,
   errorMessage,
@@ -90,6 +96,7 @@ export function LogPanel({
   onOpenDir,
 }: {
   logs: RbLogRec[];
+  driverOnline: boolean;
   isPending: boolean;
   isError: boolean;
   errorMessage: string | null;
@@ -162,6 +169,7 @@ export function LogPanel({
           icon={<Icons.refresh size={14} />}
           onClick={onRefresh}
           ariaLabel="刷新驱动日志"
+          disabled={!driverOnline}
         >
           刷新
         </Button>
@@ -170,7 +178,9 @@ export function LogPanel({
         </Button>
       </div>
 
-      {isPending ? (
+      {!driverOnline ? (
+        <p role="status">驱动连接就绪后读取环形日志。</p>
+      ) : isPending ? (
         <p className="text-sm" style={{ color: 'var(--rbc-text-secondary)' }}>
           正在读取环形日志…
         </p>
@@ -314,6 +324,8 @@ export interface LogFileBody {
 export function ArchivePanel({
   files,
   filesPending,
+  filesError,
+  onRetry,
   fileOpen,
   filePending,
   fileError,
@@ -322,6 +334,8 @@ export function ArchivePanel({
 }: {
   files: LogFileEntry[] | undefined;
   filesPending: boolean;
+  filesError: string | null;
+  onRetry: () => void;
   fileOpen: string | null;
   filePending: boolean;
   fileError: string | null;
@@ -330,13 +344,19 @@ export function ArchivePanel({
 }) {
   return (
     <>
+      {filesError && (
+        <div role="alert" className="mb-2 text-xs" style={{ color: 'var(--rbc-danger-fg)' }}>
+          读取日志列表失败（{filesError}）{files?.length ? '。下方保留上次的列表。' : ''}
+          <button type="button" className="ml-2 underline" onClick={onRetry}>重试</button>
+        </div>
+      )}
       {filesPending ? (
         <p className="text-xs" style={{ color: 'var(--rbc-text-tertiary)' }}>
           正在读取…
         </p>
-      ) : (files?.length ?? 0) === 0 ? (
+      ) : filesError && !files?.length ? null : (files?.length ?? 0) === 0 ? (
         <p className="text-xs" style={{ color: 'var(--rbc-text-tertiary)' }}>
-          暂无落盘日志文件。桥接启动后会自动把驱动日志增量写入该目录。
+          暂无落盘日志文件。
         </p>
       ) : (
         <ul className="mb-3 flex flex-wrap gap-2" aria-label="落盘日志文件列表">
@@ -376,7 +396,7 @@ export function ArchivePanel({
         <>
           {fileBody.truncated && (
             <p className="mb-1 text-xs" style={{ color: 'var(--rbc-warning-fg)' }}>
-              文件较大（{(fileBody.size / 1024).toFixed(0)} KB），仅显示尾部 512 KB。
+              文件较大（{(fileBody.size / 1024).toFixed(0)} KiB），仅显示末尾最多 64 KiB。
             </p>
           )}
           <pre

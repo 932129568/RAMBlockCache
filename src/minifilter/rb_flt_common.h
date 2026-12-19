@@ -8,14 +8,24 @@
 #include <fltKernel.h>
 #include <ntstrsafe.h>
 #include "../core/cache.h"
-#include "../common/version.h"
+
+/* Four octets, most significant first. Must match this minifilter's INF. */
+#ifndef RB_FLT_PACKAGE_VERSION
+#define RB_FLT_PACKAGE_VERSION 0x0C00000Cu
+#endif
 
 #define RB_FLT_POOL_TAG        'tlFR'   /* 'RFlt' */
 #define RB_FLT_FILL_MAX_LEN    (1u << 20)
 #define RB_FLT_FILL_POOL_CAP   (64u << 20)
-#define RB_FLT_FASTIO_MAX_LEN  65536u   /* Read staging block size */
+#define RB_FLT_FASTIO_MAX_LEN  65536u   /* Maximum admitted read and per-read quota charge */
+#define RB_FLT_STAGE_SMALL    4096u
+#define RB_FLT_STAGE_MEDIUM   16384u
 #define RB_FLT_STREAM_LIMIT    64
+#ifdef RB_V13_LAB
+#define RB_FLT_PORT_NAME       L"\\RAMBlockCacheV13FltPort"
+#else
 #define RB_FLT_PORT_NAME       L"\\RAMBlockCacheFltPort"
+#endif
 #define RB_FLT_L2_BLOCK_SIZE   65536u
 #define RB_FLT_L2_INDEX_SLOTS  65536u   /* 覆盖 4GB L2 数据块 */
 #define RB_FLT_L2_STRIPES      16u
@@ -25,6 +35,13 @@
 #define RB_FLT_PREF_MAX        (1024u << 10)
 #define RB_FLT_EXCL_PREFIX_LEN 128
 #define RB_FLT_MAX_CPUS        64u
+
+typedef enum _RB_FLT_STAGE_CLASS {
+    RbFltStageSmall,
+    RbFltStageMedium,
+    RbFltStageLarge,
+    RbFltStageCount
+} RB_FLT_STAGE_CLASS;
 
 /* 四态流一致性状态机 */
 typedef enum _RB_FLT_STREAM_STATE {
@@ -40,8 +57,37 @@ typedef enum _RB_FLT_PORT_CMD {
     RB_FLT_CMD_SET_CONFIG = 3,
     RB_FLT_CMD_FLUSH_ALL  = 4,
     RB_FLT_CMD_SET_EXCL   = 5,
-    RB_FLT_CMD_SHRINK     = 6
+    RB_FLT_CMD_SHRINK     = 6,
+    RB_FLT_CMD_GET_ADMISSION = 7
 } RB_FLT_PORT_CMD;
+
+typedef enum _RB_FLT_ADMISSION_COUNTER {
+    RbFltDiagOpenOptions,
+    RbFltDiagOpenSections,
+    RbFltDiagOpenFilesystem,
+    RbFltDiagOpenName,
+    RbFltDiagOpenMetadata,
+    RbFltDiagOpenCapacity,
+    RbFltDiagOpenAllocation,
+    RbFltDiagOpenContext,
+    RbFltDiagOpenAdmitted,
+    RbFltDiagReadFlags,
+    RbFltDiagReadRange,
+    RbFltDiagReadContext,
+    RbFltDiagReadStream,
+    RbFltDiagReadBuffer,
+    RbFltDiagOpenBasic,
+    RbFltDiagOpenAttributes,
+    RbFltDiagOpenStandard,
+    RbFltDiagOpenFileState,
+    RbFltDiagOpenAlignment,
+    RbFltDiagOpenVolume,
+    RbFltDiagReadNoFullBlock,
+    RbFltDiagOpenSectionPointersMissing,
+    RbFltDiagOpenDataSection,
+    RbFltDiagOpenImageSection,
+    RbFltDiagCount
+} RB_FLT_ADMISSION_COUNTER;
 
 typedef struct _RB_FLT_PORT_CFG {
     ULONG Version;
@@ -78,6 +124,7 @@ typedef struct _RB_FLT_PORT_MSG {
         RB_FLT_PORT_STATS Stats;
         WCHAR             ExcludePrefix[RB_FLT_EXCL_PREFIX_LEN];
         ULONG             ShrinkPct;
+        ULONG64           Admission[RbFltDiagCount];
     } u;
 } RB_FLT_PORT_MSG, *PRB_FLT_PORT_MSG;
 C_ASSERT(sizeof(RB_FLT_PORT_MSG) == 264);
@@ -88,7 +135,10 @@ typedef struct DECLSPEC_ALIGN(64) _RB_FLT_CPU_SLOT {
     volatile LONG64 FastIoHits;
     volatile LONG64 L2Hits;
     volatile LONG64 PrefetchIssued;
-    UCHAR           Pad[40];
+    volatile LONG64 ReadRequests;
+    volatile LONG64 L1Hits;
+    volatile LONG64 L1HitBytes;
+    UCHAR           Pad[16];
 } RB_FLT_CPU_SLOT;
 C_ASSERT(sizeof(RB_FLT_CPU_SLOT) == 64);
 
@@ -119,9 +169,12 @@ typedef struct _RB_FLT_INSTANCE_CTX {
 typedef struct _RB_FLT_READ_FILL_CTX {
     PRB_FLT_STREAM_CTX    StreamCtx;
     rb_u64                Gen;
-    LONGLONG              Offset;
-    ULONG                 Len;
+    LONGLONG              FillOffset;
+    ULONG                 ReadLength;
+    ULONG                 FillPrefix;
+    ULONG                 FillLength;
     PVOID                 TmpBuf;
+    PNPAGED_LOOKASIDE_LIST StageList;
 } RB_FLT_READ_FILL_CTX, *PRB_FLT_READ_FILL_CTX;
 
 typedef struct _RB_FLT_GLOB {
@@ -133,9 +186,7 @@ typedef struct _RB_FLT_GLOB {
     volatile LONG         FillInFlightBytes;
     volatile LONG         ReadStreams;
     volatile LONG         LowMemActive;
-    volatile LONG64       ReadRequests;
-    volatile LONG64       L1Hits;
-    volatile LONG64       L1HitBytes;
+    volatile LONG64       Admission[RbFltDiagCount];
     volatile LONG64       L2Promotes;
     volatile LONG64       VdlPassthroughs;
     volatile LONG64       LowMemTrims;
@@ -155,16 +206,21 @@ typedef struct _RB_FLT_GLOB {
     HANDLE                LowMemHandle;
     PETHREAD              FlushThread;
     NPAGED_LOOKASIDE_LIST FillCtxLa;
-    NPAGED_LOOKASIDE_LIST FastIoBufLa;   /* 64 KiB nonpaged read staging */
+    NPAGED_LOOKASIDE_LIST ReadStageLa[RbFltStageCount];
 } RB_FLT_GLOB;
 
 extern RB_FLT_GLOB g_RbFlt;
 
+static __inline VOID RbFltCountAdmission(RB_FLT_ADMISSION_COUNTER counter)
+{
+    if (g_RbFlt.ServerPort) {
+        InterlockedIncrement64(&g_RbFlt.Admission[counter]);
+    }
+}
+
 static __inline ULONG RbFltCpuIdx(VOID)
 {
-    PROCESSOR_NUMBER pn;
-    ULONG idx = KeGetCurrentProcessorNumberEx(&pn);
-    return (idx < RB_FLT_MAX_CPUS) ? idx : 0u;
+    return KeGetCurrentProcessorNumberEx(NULL) % RB_FLT_MAX_CPUS;
 }
 
 /* 引擎回调 */
@@ -190,8 +246,6 @@ VOID NTAPI RbFltStreamCtxCleanup(PFLT_CONTEXT Context, FLT_CONTEXT_TYPE ContextT
 VOID NTAPI RbFltInstanceCtxCleanup(PFLT_CONTEXT Context, FLT_CONTEXT_TYPE ContextType);
 VOID RbFltRevokeStreamCache(PCFLT_RELATED_OBJECTS FltObjects, RB_FLT_STREAM_STATE state);
 
-FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreCreate(
-    PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext);
 FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostCreate(
     PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects,
     PVOID CompletionContext, FLT_POST_OPERATION_FLAGS Flags);

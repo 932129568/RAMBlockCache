@@ -4,13 +4,8 @@
 
 Why this file exists
 --------------------
-The project has 74k lines of first-party source across four languages
-(C, C#, TypeScript, Python).  A "30 round" review cannot be honest if it is
-narrated from memory; every round has to be re-runnable so that a later
-reader can reproduce the finding or prove it was fixed.
-
-This tool implements 30 defect classes (C01..C08, T01..T08, S01..S08,
-P01..P06).  Each class is a *high precision* heuristic, not a compiler:
+Run with --all --include-tests --coverage inventory.json to record the
+exact source snapshot examined by each language group. Rules are heuristics:
 every hit still needs a human to confirm or dismiss it.  The tool therefore
 prints the source line so that triage needs no second lookup.
 
@@ -23,11 +18,12 @@ Usage
     python tools/audit_sweep.py --all --fail-on-high   # exit 1 if HIGH left
 
 Exit codes: 0 clean/swept, 1 --fail-on-high and a HIGH hit remains,
-            2 usage error.
+            2 usage or incomplete scan.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -38,7 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 EXCLUDE_DIRS = {
     "node_modules", "obj", "bin", "dist", "build", "__pycache__",
-    "x64", ".git", ".vs", "archive", "packages",
+    "x64", ".git", ".vs", "archive", "packages", "target",
 }
 # Generated / third-party sources are never ours to fix.
 EXCLUDE_NAMES = {
@@ -46,34 +42,63 @@ EXCLUDE_NAMES = {
     "AssemblyInfo.cs",
 }
 
-GROUPS = {
-    "c":  [ROOT / "src" / "driver", ROOT / "src" / "core", ROOT / "src" / "ctl"],
-    "cs": [ROOT / "src" / "ui" / "controller"],
-    "ts": [ROOT / "src" / "ui" / "web" / "src"],
-    "py": [ROOT / "src" / "scripts", ROOT / "tools"],
+SUFFIX = {
+    "c": {".c", ".h", ".cpp", ".hpp", ".cc", ".cxx"},
+    "cs": {".cs"}, "ts": {".ts", ".tsx", ".js", ".cjs", ".mjs"},
+    "py": {".py"}, "rs": {".rs"}, "ps": {".ps1", ".psm1"}, "cmd": {".cmd", ".bat"},
 }
-SUFFIX = {"c": {".c", ".h"}, "cs": {".cs"}, "ts": {".ts", ".tsx"}, "py": {".py"}}
+RULE_GROUP = dict(C="c", S="cs", T="ts", P="py", R="rs", W="ps", B="cmd")
+SOURCES: dict[str, dict[Path, list[str]]] = {}
+
+
+def _walk_error(error):
+    raise error
+
+
+def snapshot(selected, include_tests):
+    """Discover once. Do not mix file revisions across rules or skip read errors."""
+    SOURCES.clear()
+    for rule in selected:
+        SOURCES.setdefault(RULE_GROUP[rule[0]], {})
+    groups = {ext: k for k in SOURCES for ext in SUFFIX[k]}
+    roots = ["src", "tools", "build", "setup"]
+    if include_tests:
+        roots.append("tests")
+    # Missing release components must not look like zero findings.
+    required = {"c": ["src/minifilter/rb_flt_io.c", "src/host-native/src/main.cpp"],
+                "rs": ["src/bridge-daemon/src/main.rs", "src/bridge-daemon/src/v12.rs"],
+                "ts": ["src/ui/web/src/main.tsx"], "ps": ["build/build.ps1"]}
+    files = []
+    for root in roots:
+        for directory, dirs, names in os.walk(ROOT / root, onerror=_walk_error):
+            dirs[:] = sorted(d for d in dirs if d.lower() not in EXCLUDE_DIRS)
+            for name in sorted(names):
+                path = Path(directory) / name
+                group = groups.get(path.suffix.lower())
+                if not group or name in EXCLUDE_NAMES:
+                    continue
+                raw = path.read_bytes()
+                lines = raw.decode("utf-8-sig").splitlines()
+                SOURCES[group][path] = lines
+                files.append(dict(path=rel(path), group=group, lines=len(lines),
+                                  sha256=hashlib.sha256(raw).hexdigest()))
+    for group, paths in SOURCES.items():
+        if not paths:
+            raise ValueError(f"no sources for {group}")
+        for entry in required.get(group, []):
+            if not paths.get(ROOT / entry):
+                raise ValueError(f"missing or empty source {entry}")
+    return dict(roots=roots, groups={k: len(v) for k, v in SOURCES.items()},
+                rules={k: RULE_GROUP[k[0]] for k in selected}, files=files,
+                excluded_dirs=sorted(EXCLUDE_DIRS), excluded_names=sorted(EXCLUDE_NAMES))
 
 
 def iter_files(group: str):
-    for base in GROUPS[group]:
-        if not base.exists():
-            continue
-        for p in sorted(base.rglob("*")):
-            if not p.is_file() or p.suffix not in SUFFIX[group]:
-                continue
-            if p.name in EXCLUDE_NAMES:
-                continue
-            if any(part in EXCLUDE_DIRS for part in p.parts):
-                continue
-            yield p
+    return iter(SOURCES[group])
 
 
 def read(path: Path) -> list[str]:
-    try:
-        return path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    except OSError:
-        return []
+    return next(files[path] for files in SOURCES.values() if path in files)
 
 
 def rel(path: Path) -> str:
@@ -111,8 +136,7 @@ def emit(cls, path, i, lines, sev, note=""):
 def _blank_comments(lines):
     """Yield (index, line) with // and /* */ comment bodies blanked.
 
-    Only used for structural checks; string literals are left intact, which is
-    intentional -- a format string inside a literal is exactly what we want.
+    Mask quoted C literals too, since braces and URLs inside them are data.
     """
     in_block = False
     for i, ln in enumerate(lines):
@@ -127,7 +151,16 @@ def _blank_comments(lines):
                 in_block = False
                 j = k + 2
                 continue
+            if ln[j] in ("'", '"'):
+                quote = ln[j]
+                j += 1
+                while j < len(ln) and ln[j] != quote:
+                    j += 2 if ln[j] == "\\" else 1
+                j += 1
+                out.append("literal")
+                continue
             if ln.startswith("/*", j):
+                out.append(" ")
                 in_block = True
                 j += 2
                 continue
@@ -205,43 +238,46 @@ def c03_assign_in_if():
 
 
 def c04_switch_fallthrough():
-    """case body ending without break/return/goto and without a fallthrough comment."""
+    """Check transitions to another case at the same brace depth."""
+    label = re.compile(r"^\s*(?:case\s+.+?|default)\s*:(?!:)\s*(.*)$")
+    exit_stmt = re.compile(r"(?:^|[;}])\s*(?:return\b[^;]*|break|continue|goto\s+\w+)\s*;\s*$")
     for p in iter_files("c"):
         lines = read(p)
-        n = len(lines)
-        for i, ln in enumerate(lines):
-            if not re.match(r"\s*case\s+[^:]+:\s*$", ln) and \
-               not re.match(r"\s*default\s*:\s*$", ln):
-                continue
-            # find next case/default at same indent
-            j = i + 1
-            body = []
-            while j < n:
-                if re.match(r"\s*(case\s+[^:]+:|default\s*:|\})", lines[j]):
-                    break
-                body.append(lines[j])
-                j += 1
-            if not body:
-                continue            # empty case, intentional stack
-            tail = [b for b in body if b.strip() and not b.strip().startswith(("/*", "//", "*", "}"))]
-            if not tail:
-                continue
-            last = tail[-1].rstrip()
-            if last.endswith(("break;", "return;", "goto", "continue;", "}", "return;")):
-                continue
-            blob = "\n".join(body)
-            if "fall through" in blob.lower() or "fallthrough" in blob.lower():
-                continue
-            emit("C04", p, j - 1, lines, "MED", "case body may fall through")
+        depth = 0
+        pending = {}
+        for i, code in _blank_comments(lines):
+            match = label.match(code)
+            if match:
+                if depth in pending:
+                    start, last, parts = pending[depth]
+                    body = " ".join(parts).strip()
+                    # A case-scoped compound statement can end in a jump.
+                    if body.startswith("{") and body.endswith("}"):
+                        body = body[1:-1].strip()
+                    annotated = re.search(r"\bfall[ -]?through\b", "\n".join(lines[start:i]), re.I)
+                    if body and not annotated and not exit_stmt.search(body):
+                        emit("C04", p, last, lines, "MED", "case body may fall through")
+                pending[depth] = [i, i, []]
+                code = match[1]
+            if code.strip():
+                for entry in pending.values():
+                    entry[1] = i
+                    entry[2].append(code.strip())
+            for brace in re.findall(r"[{}]", code):
+                if brace == "}":
+                    pending.pop(depth, None)
+                    depth -= 1
+                else:
+                    depth += 1
 
 
 def c05_size_mult_overflow():
     """size = a * b * c used as an allocation/copy length with no overflow guard."""
-    rx = re.compile(r"(?:len|size|bytes|total|cb|sz)\w*\s*=\s*[^;\n]*\*[^;\n]*\*")
+    rx = re.compile(r"(?:len|size|bytes|total|cb|sz)\w*\s*=\s*[^;\n]*\*[^;\n]*\*", re.I)
     for p in iter_files("c"):
         lines = read(p)
         for i, ln in enumerate(lines):
-            if rx.search(ln, re.I):
+            if rx.search(ln):
                 window = "\n".join(lines[max(0, i - 3):i + 4])
                 if re.search(r"MAXULONG|SIZE_T_MAX|_UI64_MAX|overflow|RtlSizeTMult|"
                              r"RtlULongLongMult|>=\s*\(?.*\)?\s*/\s*", window, re.I):
@@ -380,7 +416,7 @@ def t06_number_nan():
     for p in iter_files("ts"):
         lines = read(p)
         for i, ln in enumerate(lines):
-            if re.search(r"(parseInt|parseFloat|Number)\s*\(", ln):
+            if re.search(r"\b(parseInt|parseFloat|Number)\s*\(", ln):
                 window = "\n".join(lines[i:min(len(lines), i + 6)])
                 if re.search(r"isNaN|Number\.isFinite|isFinite", window):
                     continue
@@ -557,7 +593,41 @@ def p06_assert_guard():
                      "assert as a runtime guard disappears under python -O")
 
 
+def r01_lock_panic():
+    for p in iter_files("rs"):
+        lines = read(p)
+        for i, ln in enumerate(lines):
+            if re.search(r"\.(?:lock|read|write)\(\)\s*\.\s*(?:unwrap|expect)\(", ln.split("//")[0]):
+                emit("R01", p, i, lines, "MED", "poisoned lock can propagate panic; review test context")
+
+
+def r02_dropped_io():
+    for p in iter_files("rs"):
+        lines = read(p)
+        for i, ln in enumerate(lines):
+            if re.search(r"\blet\s+_\s*=\s*[\w.]+\.(?:set_(?:read|write)_timeout|write_all|flush|sync_all)\(", ln.split("//")[0]):
+                emit("R02", p, i, lines, "MED", "I/O result discarded")
+
+
+def w01_empty_catch():
+    for p in iter_files("ps"):
+        lines = read(p)
+        for i, ln in enumerate(lines):
+            if re.search(r"\bcatch(?:\s+\[[^]]+\])?\s*\{\s*\}", ln.split("#")[0], re.I):
+                emit("W01", p, i, lines, "MED", "empty PowerShell catch")
+
+
+def b01_errorlevel():
+    for p in iter_files("cmd"):
+        lines = read(p)
+        for i, ln in enumerate(lines):
+            if re.match(r"\s*@?if\s+(?:not\s+)?errorlevel\s+0\b", ln, re.I):
+                emit("B01", p, i, lines, "MED", "if errorlevel 0 accepts all nonnegative exits")
+
+
 CHECKS = {
+    "R01": r01_lock_panic, "R02": r02_dropped_io,
+    "W01": w01_empty_catch, "B01": b01_errorlevel,
     "C01": c01_unchecked_alloc, "C02": c02_unsafe_string, "C03": c03_assign_in_if,
     "C04": c04_switch_fallthrough, "C05": c05_size_mult_overflow,
     "C06": c06_ulong_truncation, "C07": c07_ioctl_input_len, "C08": c08_free_then_use,
@@ -572,6 +642,10 @@ CHECKS = {
 }
 
 TITLES = {
+    "R01": "Rust: unchecked lock result",
+    "R02": "Rust: discarded I/O result",
+    "W01": "PowerShell: empty catch",
+    "B01": "Batch: errorlevel zero comparison",
     "C01": "C: allocation result dereferenced without NULL test",
     "C02": "C: unbounded string function",
     "C03": "C: assignment inside if condition",
@@ -606,8 +680,11 @@ TITLES = {
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="30-class defect sweep")
-    ap.add_argument("--list", action="store_true", help="list the 30 classes")
+    RESULTS.clear()
+    ap = argparse.ArgumentParser(description="Source defect sweep")
+    ap.add_argument("--list", action="store_true", help="list all classes")
+    ap.add_argument("--include-tests", action="store_true", help="also scan the tests tree")
+    ap.add_argument("--coverage", help="write paths, SHA-256, rules and line counts as JSON")
     ap.add_argument("--round", action="append", default=[],
                     help="run one class (repeatable)")
     ap.add_argument("--all", action="store_true", help="run every class")
@@ -628,6 +705,11 @@ def main(argv=None):
             print("unknown class %r (use --list)" % r, file=sys.stderr)
             return 2
 
+    try:
+        inventory = snapshot(sel, args.include_tests)
+    except (OSError, ValueError) as error:
+        print(f"incomplete scan: {error}", file=sys.stderr)
+        return 2
     for r in sel:
         n_before = len(RESULTS)
         CHECKS[r]()
@@ -651,6 +733,9 @@ def main(argv=None):
     for k in sel:
         print("  %-4s %3d  %s" % (k, by_cls.get(k, 0), TITLES[k]))
 
+    print(f"SNAPSHOT files={len(inventory['files'])} {inventory['groups']}")
+    if args.coverage:
+        Path(args.coverage).write_text(json.dumps(inventory, ensure_ascii=False, indent=2), encoding="utf-8")
     if args.json:
         Path(args.json).write_text(
             json.dumps([h.as_dict() for h in RESULTS], ensure_ascii=False, indent=2),

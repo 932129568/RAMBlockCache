@@ -4,7 +4,11 @@
 #   driver     RAMBlockCache.sys        (cl+link, reads sources.manifest.json)
 #   core       tests/core regression    (Release + ASan, build + run)
 #   core-asan  ASan only
+#   v13-core  compare Rust and C read planning + run engine integration hosts
+#   v13-minifilter  verify v13-core, then link that object into an unsigned SYS
+#   -CoreHost  select named core regression hosts instead of the whole suite
 #   ctl        ramboostctl.exe / rbfeatctl.exe (+ contract string check)
+#   app-prewarm rbprewarm.exe (Windows file prefetch and application launcher)
 #   setup      ramboostsetup.exe to temp (never overwrites the signed one)
 #   ui         dotnet solution build/RAMBlockCache.sln
 #   web        npm run build in src/ui/web
@@ -21,10 +25,11 @@
 # ASCII only (PS 5.1 GBK console lesson). Requires PowerShell 5.1+.
 [CmdletBinding()]
 param(
-    [ValidateSet('all', 'driver', 'minifilter', 'core', 'core-asan', 'ctl', 'setup', 'ui', 'web', 'native-host', 'host-native-v11', 'bridge-daemon', 'gates', 'clean')]
+    [ValidateSet('all', 'driver', 'minifilter', 'core', 'core-asan', 'v13-core', 'v13-minifilter', 'ctl', 'app-prewarm', 'setup', 'ui', 'web', 'native-host', 'host-native-v11', 'bridge-daemon', 'gates', 'clean')]
     [string]$Target = 'all',
     [switch]$NoRun,
-    [string]$OutFile = ''
+    [string]$OutFile = '',
+    [string[]]$CoreHost = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,6 +45,10 @@ function Fail([string]$Message) {
 function Step([string]$Message) {
     Write-Host ""
     Write-Host "=== $Message ===" -ForegroundColor Cyan
+}
+
+if ($CoreHost.Count -and $Target -notin 'core', 'core-asan') {
+    Fail '-CoreHost requires -Target core or core-asan'
 }
 
 function Invoke-Native([string]$Exe, [string[]]$Arguments, [string]$LogPath) {
@@ -133,7 +142,7 @@ function Build-Driver {
         # from coming back silently, so fail the BUILD, not just gates.
         $frameGate = Join-Path $RepoRoot 'src/scripts/check_stack_frame_budget.py'
         if (-not (Test-Path -LiteralPath $frameGate)) { Fail "frame gate missing: $frameGate" }
-        $rc = Invoke-Native 'python' @($frameGate, '--sys', $sys) (Join-Path $outRel 'frame.log')
+        $rc = Invoke-Native 'python' @($frameGate, '--post-link', '--sys', $sys) (Join-Path $outRel 'frame.log')
         if ($rc -ne 0) {
             Get-Content -LiteralPath (Join-Path $outRel 'frame.log') -ErrorAction SilentlyContinue | Select-Object -Last 20
             Fail "stack frame budget violated -- see docblock in check_stack_frame_budget.py"
@@ -150,7 +159,51 @@ function Build-Driver {
 # --------------------------------------------------------------------------
 # core regression (Release and/or ASan)
 # --------------------------------------------------------------------------
-function Build-Core([ValidateSet('both', 'release', 'asan')][string]$Mode = 'both') {
+function Build-V13Core {
+    Step 'V13: compile Rust read planner and cache engine'
+    $v = $Manifest.targets.v13
+    $rustc = (Get-Command rustc.exe -ErrorAction Stop).Source
+    $out = Join-Path (Get-RepoPath $Manifest.targets.core.outDir) 'v13'
+    New-Item -ItemType Directory -Force -Path $out | Out-Null
+    $obj = Join-Path $out 'rbc_plan.obj'
+    $cache = Join-Path $out 'rbc_cache.obj'
+    $ref = Join-Path $out 'reference.obj'
+    Set-ToolchainEnv 'user'
+    & $rustc --version | Out-Host
+    & $rustc (Get-RepoPath $v.crate) --crate-name rbc_core --crate-type lib --edition 2024 --target $v.target --emit obj -C opt-level=3 -C panic=abort -C codegen-units=1 -C no-redzone=yes -D warnings -o $obj
+    if ($LASTEXITCODE -ne 0) { Fail 'V13 Rust object compilation failed' }
+    $symbols = & dumpbin.exe /nologo /symbols $obj
+    if ($LASTEXITCODE -ne 0 -or ($symbols -match '\bUNDEF\b')) {
+        Fail 'Rust planner must be self-contained (no runtime imports)'
+    }
+    $defines = @()
+    foreach ($name in $v.abi) {
+        if (-not ($symbols -match ("\|\s+" + [regex]::Escape($name) + '$'))) {
+            Fail "Missing C ABI symbol: $name"
+        }
+        $defines += "/D$name=" + ($name -replace '^rb_', 'rb_c_')
+    }
+    & cl.exe /nologo /utf-8 /W4 /O2 /c @defines (Get-RepoPath $v.reference) "/Fo$ref" | Out-Host
+    if ($LASTEXITCODE -ne 0) { Fail 'V13 C reference compilation failed' }
+    & $rustc (Get-RepoPath $v.filterCrate) --crate-name rbc_cache --crate-type lib --edition 2024 --target $v.target --emit obj -C opt-level=3 -C panic=abort -C codegen-units=1 -C no-redzone=yes -C no-vectorize-loops -C no-vectorize-slp -D warnings -o $cache
+    if ($LASTEXITCODE -ne 0) { Fail 'V13 Rust cache compilation failed' }
+    $external = & dumpbin.exe /nologo /symbols $cache | Where-Object { $_ -match '\bUNDEF\b' }
+    if ($LASTEXITCODE -ne 0 -or ($external | Where-Object { $_ -notmatch '\|\s+(rb_pool_zero|rb_pool_free|memcpy|memset)$' })) {
+        $external | Out-Host
+        Fail 'Unexpected Rust cache runtime dependency'
+    }
+    foreach ($unit in @($obj, $cache)) {
+        $assembly = & dumpbin.exe /nologo /disasm $unit
+        if ($LASTEXITCODE -ne 0 -or !$assembly -or ($assembly -match '\b([xyz]?mm[0-9]+|st\([0-7]\))\b')) {
+            Fail "V13 requires integer-only kernel objects: $unit"
+        }
+    }
+    Build-Core -RustObject $obj -ReferenceObject $ref
+    return $obj
+}
+
+function Build-Core([ValidateSet('both', 'release', 'asan')][string]$Mode = 'both',
+                    [string]$RustObject, [string]$ReferenceObject) {
     Step "core: regression ($Mode)"
     $c = $Manifest.targets.core
     $workRel = ($c.workDir -replace '/', '\')
@@ -162,6 +215,7 @@ function Build-Core([ValidateSet('both', 'release', 'asan')][string]$Mode = 'bot
         Fail "manifest targets.core.outDir '$($c.outDir)' is not under workDir '$($c.workDir)'"
     }
     $buildRel = ($c.outDir.Substring($c.workDir.Length).TrimStart('/') -replace '/', '\')
+    if ($RustObject) { $buildRel = Join-Path $buildRel 'v13' }
 
     Set-ToolchainEnv 'user'
     Push-Location $wd
@@ -179,13 +233,37 @@ function Build-Core([ValidateSet('both', 'release', 'asan')][string]$Mode = 'bot
         $inc += '/I.'
 
         $hosts = @($Manifest.tests.hosts | Where-Object { $_.suite -eq 'regression' })
+        if ($RustObject) {
+            $v = $Manifest.targets.v13
+            $hosts = @($hosts | Where-Object { $_.extraSources -contains $v.reference })
+            $diff = @($Manifest.tests.hosts | Where-Object { $_.name -in @($v.host, $v.cacheHost) })
+            if (!$hosts.Count -or $diff.Count -ne 2 -or ($hosts + $diff | Where-Object { $_.skip })) {
+                Fail 'V13 requires a differential host and a live engine consumer'
+            }
+            $hosts = $diff + $hosts
+        }
+        if ($CoreHost.Count) {
+            foreach ($name in $CoreHost) {
+                if ($name -notin $hosts.name) { Fail "Unknown core regression host: $name" }
+            }
+            $hosts = @($hosts | Where-Object { $_.name -in $CoreHost })
+        }
         $built = @()
         $skipped = 0
         foreach ($h in $hosts) {
             if ($h.skip) { Write-Host "[SKIP] $($h.name) : $($h.skip)"; $skipped++; continue }
             $engine = @()
             foreach ($e in $c.engineSources) { $engine += (Get-RelFrom $c.workDir $e) }
-            if ($h.extraSources) { foreach ($e in $h.extraSources) { $engine += (Get-RelFrom $c.workDir $e) } }
+            if ($RustObject -and $h.name -eq $v.host) {
+                $engine = @($ReferenceObject, $RustObject)
+            } elseif ($RustObject -and $h.name -eq $v.cacheHost) {
+                $engine = @((Get-RepoPath $v.platform), (Join-Path (Split-Path $RustObject) 'rbc_cache.obj'))
+            } elseif ($h.extraSources) {
+                foreach ($e in $h.extraSources) {
+                    if ($RustObject -and $e -eq $v.reference) { $engine += $RustObject }
+                    else { $engine += (Get-RelFrom $c.workDir $e) }
+                }
+            }
             $srcName = (Get-BaseName $h.file)
             $srcArgs = @($srcName) + $engine
             $defs = @()
@@ -736,36 +814,48 @@ function Build-HostNativeV11 {
             'src\hdr_calibration.cpp', 'src\glass_renderer.cpp', 'src\spring_solver.cpp',
             'src\webview_host.cpp', 'src\driver_bridge_client.cpp'
         )
-        # Locate WebView2 SDK (static lib preferred so zero external WebView2Loader.dll is needed)
+        # Both loader paths compile against the official WebView2 SDK headers.
+        $wv2SearchRoots = @(
+            $env:RBC_WEBVIEW2_SDK_DIR,
+            (Join-Path $wd 'third_party\webview2'),
+            (Join-Path $RepoRoot '.nuget\packages\microsoft.web.webview2'),
+            (Join-Path $env:USERPROFILE '.nuget\packages\microsoft.web.webview2')
+        ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
         $wv2Inc = ''
         $wv2Lib = ''
         $wv2Dll = ''
-        $wv2SearchRoots = @(
-            (Join-Path $RepoRoot '.nuget\packages\microsoft.web.webview2'),
-            (Join-Path $env:USERPROFILE '.nuget\packages\microsoft.web.webview2')
-        )
-        foreach ($sr in $wv2SearchRoots) {
-            if (Test-Path -LiteralPath $sr) {
-                $verDir = Get-ChildItem -LiteralPath $sr -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
-                if ($verDir) {
-                    $candInc = Join-Path $verDir.FullName 'build\native\include'
-                    $candLib = Join-Path $verDir.FullName 'build\native\x64\WebView2LoaderStatic.lib'
-                    $candDll = Join-Path $verDir.FullName 'build\native\x64\WebView2Loader.dll'
-                    if ((Test-Path -LiteralPath (Join-Path $candInc 'WebView2.h')) -and (Test-Path -LiteralPath $candLib)) {
-                        $wv2Inc = $candInc
-                        $wv2Lib = $candLib
-                        break
-                    }
-                    if (-not $wv2Dll -and (Test-Path -LiteralPath $candDll)) {
-                        $wv2Dll = $candDll
-                    }
+        :webViewSdk foreach ($root in $wv2SearchRoots) {
+            $versions = Get-ChildItem -LiteralPath $root -Directory |
+                Where-Object Name -Match '^\d+\.\d+\.\d+\.\d+$' |
+                Sort-Object { [version]$_.Name } -Descending
+            foreach ($candidate in (@($root) + @($versions | ForEach-Object FullName))) {
+                $include = Join-Path $candidate 'build\native\include'
+                if (-not (Test-Path -LiteralPath (Join-Path $include 'WebView2.h') -PathType Leaf)) {
+                    continue
                 }
+                $static = Join-Path $candidate 'build\native\x64\WebView2LoaderStatic.lib'
+                $dynamic = Join-Path $candidate 'build\native\x64\WebView2Loader.dll'
+                if (Test-Path -LiteralPath $static -PathType Leaf) {
+                    $wv2Lib = $static
+                } elseif (Test-Path -LiteralPath $dynamic -PathType Leaf) {
+                    $wv2Dll = $dynamic
+                } else {
+                    continue
+                }
+                $wv2Inc = $include
+                break webViewSdk
             }
         }
-        $clFlags = @('/nologo', '/c', '/std:c++20', '/O2', '/W4', '/EHsc', '/utf-8', '/DUNICODE', '/D_UNICODE', '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN', '/Isrc', ("/I" + $winrtInc))
-        if ($wv2Inc) {
-            $clFlags += @('/DRBC_HAS_WEBVIEW2_SDK=1', ("/I" + $wv2Inc))
+        if (-not $wv2Inc) {
+            Fail 'WebView2 SDK requires headers and an x64 loader. Set RBC_WEBVIEW2_SDK_DIR to an extracted Microsoft.Web.WebView2 package.'
+        }
+
+        $clFlags = @('/nologo', '/c', '/std:c++20', '/O2', '/W4', '/EHsc', '/utf-8', '/DUNICODE', '/D_UNICODE', '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN', '/Isrc', ("/I" + $winrtInc), ("/I" + $wv2Inc))
+        if ($wv2Lib) {
+            $clFlags += '/DRBC_WEBVIEW2_STATIC_LOADER=1'
             Write-Host "  WebView2 SDK static link: $wv2Lib"
+        } else {
+            Write-Host '  WebView2 SDK dynamic loader: WebView2Loader.dll'
         }
         $objs = @()
         foreach ($c in $cpps) {
@@ -794,9 +884,14 @@ function Build-HostNativeV11 {
         $exe = Join-Path $od 'RAMBlockCacheHost.exe'
         $libs = @('d3d11.lib','dxgi.lib','dcomp.lib','dwmapi.lib','d3dcompiler.lib','winhttp.lib','shell32.lib','user32.lib','gdi32.lib','ole32.lib','oleaut32.lib','shcore.lib','advapi32.lib','psapi.lib','windowscodecs.lib','runtimeobject.lib','version.lib')
         if ($wv2Lib) { $libs += $wv2Lib }
-        elseif ($wv2Dll) { Copy-Item -LiteralPath $wv2Dll -Destination (Join-Path $od 'WebView2Loader.dll') -Force }
         $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\link.exe') (@('/nologo', "/OUT:$exe", '/SUBSYSTEM:WINDOWS', '/MACHINE:X64', '/OPT:REF', '/OPT:ICF') + $objs + $libs) (Join-Path $env:TEMP 'rbc-v11-link.log')
         if ($rc -ne 0) { Fail 'host-native-v11 link failed' }
+        $loaderOutput = Join-Path $od 'WebView2Loader.dll'
+        if ($wv2Dll) {
+            Copy-Item -LiteralPath $wv2Dll -Destination $loaderOutput -Force
+        } elseif (Test-Path -LiteralPath $loaderOutput -PathType Leaf) {
+            Remove-Item -LiteralPath $loaderOutput -Force
+        }
         foreach ($o in $objs) { Delete-FileSilent $o }
         Write-Sha256 $exe | Out-Null
         Write-Host "  OUT=$exe"
@@ -806,12 +901,41 @@ function Build-HostNativeV11 {
 }
 
 
-function Build-Minifilter {
-    Step 'minifilter: RAMBlockCacheFlt.sys'
+function Build-AppPrewarm {
+    Step 'app-prewarm: rbprewarm.exe'
+    $t = $Manifest.targets.'app-prewarm'
+    $work = Get-RepoPath $t.workDir
+    $out = Get-RepoPath $t.outDir
+    Set-ToolchainEnv 'user'
+    $sdkInclude = Join-Path $WinSdk "Include\$SdkVer"
+    $cppwinrt = Join-Path $sdkInclude 'cppwinrt'
+    Assert-Path (Join-Path $cppwinrt 'winrt\Windows.Data.Json.h') 'C++/WinRT JSON headers'
+    $sources = @($t.sources | ForEach-Object { Join-Path $work $_ })
+    New-Item -ItemType Directory -Force -Path $out | Out-Null
+    Push-Location $out
+    try {
+        $flags = @($t.compile.flags) + @("/I$cppwinrt", "/I$(Join-Path $sdkInclude 'winrt')", "/Fe$($t.output)")
+        $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\cl.exe') ($flags + $sources + '/link' + $t.link.libs) (Join-Path $out 'build.log')
+        if ($rc -ne 0) {
+            Get-Content -LiteralPath (Join-Path $out 'build.log') | Select-Object -First 25
+            Fail "app-prewarm build failed (exit $rc)"
+        }
+        Write-Sha256 (Join-Path $out $t.output) | Out-Null
+    }
+    finally { Pop-Location }
+}
+
+function Build-Minifilter([string]$RustObject) {
     $t = $Manifest.targets.minifilter
     $workRel = ($t.workDir -replace '/', '\')
     $wd = Join-Path $RepoRoot $workRel
     $outRel = ($t.outDir.Substring($t.workDir.Length).TrimStart('/') -replace '/', '\')
+    $image = $t.output
+    if ($RustObject) {
+        $outRel = 'x64\V13\lab'
+        $image = $Manifest.targets.v13.service + '.sys'
+    }
+    Step "minifilter: $image"
     $objRel = Join-Path $outRel 'obj'
 
     Set-ToolchainEnv 'minifilter'
@@ -824,22 +948,41 @@ function Build-Minifilter {
         foreach ($p in @(Get-ChildItem -LiteralPath $outRel -Filter '*.pdb' -File -ErrorAction SilentlyContinue)) {
             Delete-FileSilent $p.FullName
         }
-        foreach ($p in @(Get-ChildItem -LiteralPath '.' -Filter '*.pdb' -File -ErrorAction SilentlyContinue)) {
-            Delete-FileSilent $p.FullName
-        }
-
         $inc = @()
         foreach ($d in $t.compile.includes) { $inc += "/I" + (Get-RelFrom $t.workDir $d) }
         $defs = @()
         foreach ($d in $t.compile.defines) { $defs += "/D$d" }
+        if ($RustObject) {
+            $v = $Manifest.targets.v13
+            $packed = ([byte[]]($v.driverVersion.Split('.')) | ForEach-Object { $_.ToString('X2') }) -join ''
+            $defs += "/DRB_FLT_PACKAGE_VERSION=0x$($packed)u"
+            $defs += '/DRB_V13_LAB=1'
+            $defs += "/Fd$objRel\compiler.pdb"
+            $reference = (Get-RepoPath $v.reference)
+        } else {
+            foreach ($p in @(Get-ChildItem -LiteralPath '.' -Filter '*.pdb' -File -ErrorAction SilentlyContinue)) {
+                Delete-FileSilent $p.FullName
+            }
+        }
         $wds = @()
         foreach ($w in $t.compile.disabledWarnings) { $wds += "/wd$w" }
         $common = @($t.compile.flags) + @($t.compile.standard) + $defs + $wds + $inc
 
-        Write-Host ("  sources: {0} (manifest)  includes: {1}" -f $t.sources.Count, ($t.compile.includes -join ', '))
         $objs = @()
-        foreach ($s in $t.sources) {
+        $sources = @($t.sources)
+        if ($RustObject) {
+            $sources = @($sources | Where-Object { $_ -notlike '../core/cache*.c' })
+            $sources += Get-RelFrom $t.workDir $v.platform
+            $objs += Join-Path (Split-Path $RustObject) 'rbc_cache.obj'
+        }
+        Write-Host ("  inputs: {0} (manifest)  includes: {1}" -f ($sources.Count + $objs.Count), ($t.compile.includes -join ', '))
+        foreach ($s in $sources) {
             $srcRel = $s -replace '/', '\'
+            if ($RustObject -and (Resolve-Path -LiteralPath $srcRel).Path -eq $reference) {
+                $objs += $RustObject
+                Write-Host "  [ok] Rust replaces $srcRel"
+                continue
+            }
             $stem = Get-Stem $srcRel
             $log = Join-Path $objRel "$stem.cl.log"
             $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\cl.exe') ($common + @(("/Fo{0}\" -f $objRel), $srcRel)) $log
@@ -854,8 +997,12 @@ function Build-Minifilter {
             Write-Host "  [ok] $srcRel"
         }
 
+        if ($RustObject -and @($objs | Where-Object { $_ -eq $RustObject }).Count -ne 1) {
+            Fail 'V13 must replace exactly one C planner'
+        }
         $linkArgs = @($t.link.flags) + $t.link.libs +
-                    @("/OUT:$outRel\$($t.output)") + $objs
+                    @("/OUT:$outRel\$image") + $objs
+        if ($RustObject) { $linkArgs += "/MAP:$outRel\V13.map" }
         $linkLog = Join-Path $outRel 'link.log'
         $rc = Invoke-Native (Join-Path $Msvc 'bin\Hostx64\x64\link.exe') $linkArgs $linkLog
         if ($rc -ne 0) {
@@ -863,8 +1010,27 @@ function Build-Minifilter {
             Fail "minifilter link failed (exit $rc)"
         }
 
-        $sys = Join-Path $outRel $t.output
-        if (-not (Test-Path -LiteralPath $sys)) { Fail "link produced no $($t.output)" }
+        $sys = Join-Path $outRel $image
+        if (-not (Test-Path -LiteralPath $sys)) { Fail "link produced no $image" }
+        if ($RustObject) {
+            $map = Get-Content -LiteralPath "$outRel\V13.map"
+            foreach ($entry in @('rb_read_try_cache','rb_read_commit_gen','rb_engine_apply_pressure','rb_stream_create','rb_stream_view_gen_bump')) {
+                if (!($map -match ("\b$entry\s+.*rbc_cache\.obj"))) { Fail "Expected Rust implementation of $entry" }
+            }
+            if (-not ($map -match 'rb_read_full_blocks\s+.*rbc_plan\.obj')) {
+                Fail 'V13 map does not show the Rust refill planner'
+            }
+            $inf = [IO.File]::ReadAllText((Join-Path $wd 'RAMBlockCacheFlt.inf'))
+            $inf = $inf.Replace('RAMBlockCache V12', 'RAMBlockCache V13')
+            $inf = $inf.Replace('RAMBlockCacheFlt', $v.service).Replace('370030', $v.testAltitude)
+            $inf = $inf -replace '(?m)^Instance1.Flags\s*=\s*0x0\s*$', 'Instance1.Flags    = 0x1'
+            if ($inf -match 'RAMBlockCacheFlt' -or $inf -notmatch 'Instance1.Flags\s*=\s*0x1' -or
+                !$inf.Contains($image) -or !$inf.Contains($v.testAltitude)) {
+                Fail 'V13 lab package must be separate and manually attached'
+            }
+            $inf = $inf -replace '(?m)^DriverVer[^\r\n]*', "DriverVer   = $($v.driverDate),$($v.driverVersion)"
+            [IO.File]::WriteAllText((Join-Path $wd "$outRel\$($v.service).inf"), $inf, [Text.Encoding]::Unicode)
+        }
         Write-Host "  BUILD OK"
         $h = Write-Sha256 $sys
         Write-Host "  NOTE: UNSIGNED. Sign before deploy (self-signed OK with testsigning on)."
@@ -874,11 +1040,19 @@ function Build-Minifilter {
 }
 
 switch ($Target) {
+    'v13-core' { Build-V13Core | Out-Null }
+    'v13-minifilter' {
+        if ($NoRun) { Fail 'V13 minifilter requires differential validation' }
+        if ($CoreHost.Count) { Fail 'V13 minifilter requires the complete host set' }
+        $rustPlan = Build-V13Core
+        Build-Minifilter -RustObject $rustPlan | Out-Null
+    }
     'driver'     { Build-Driver | Out-Null }
     'minifilter' { Build-Minifilter | Out-Null }
     'core'      { Build-Core 'both' }
     'core-asan' { Build-Core 'asan' }
     'ctl'       { Build-Ctl }
+    'app-prewarm' { Build-AppPrewarm }
     'setup'     { Build-Setup }
     'ui'        { Build-Ui }
     'web'       { Build-Web }
@@ -891,6 +1065,7 @@ switch ($Target) {
         Build-Driver | Out-Null
         Build-Core 'both'
         Build-Ctl
+        Build-AppPrewarm
         Build-Ui
         Build-Web
         Build-NativeHost

@@ -31,9 +31,9 @@ import { useMemo, useState } from 'react';
  *    （那会让人以为"有流量但很小"）。
  */
 export type StripeMatrixProps = {
-  /** 每分片读次数（长度应为 StripeCount） */
+  /** 每分片累计读取字节数（长度应为 StripeCount） */
   read: number[];
-  /** 每分片写次数 */
+  /** 每分片累计写入缓存的字节数 */
   write: number[];
   /** 驱动声明的分片数（默认 64） */
   count?: number;
@@ -86,7 +86,7 @@ export default function StripeMatrix({ read, write, count = 64 }: StripeMatrixPr
     ? (() => {
         const c = hover.row === 'read' ? (r[hover.i] ?? 0) : (w[hover.i] ?? 0);
         const lv = hover.row === 'read' ? ra[hover.i] : rb[hover.i];
-        return `分片 #${hover.i} · ${hover.row === 'read' ? '读' : '写'} ${c.toLocaleString('zh-CN')} 次 · ${LEVEL_LABELS[lv ?? 0]}`;
+        return `分片 #${hover.i} · ${hover.row === 'read' ? '读' : '写入缓存'} ${c.toLocaleString('zh-CN')} 字节 · ${LEVEL_LABELS[lv ?? 0]}`;
       })()
     : null;
 
@@ -132,7 +132,7 @@ export default function StripeMatrix({ read, write, count = 64 }: StripeMatrixPr
                 data-lv={lv}
                 data-hot={lv === 3 ? '1' : '0'}
                 data-active={hover && hover.row === row.key && hover.i === i ? '1' : '0'}
-                title={`#${i} ${row.tag} ${(row.vals[i] ?? 0).toLocaleString('zh-CN')} 次（${LEVEL_LABELS[lv] ?? '无流量'}）`}
+                title={`#${i} ${row.tag} ${(row.vals[i] ?? 0).toLocaleString('zh-CN')} 字节（${LEVEL_LABELS[lv] ?? '无流量'}）`}
                 onMouseEnter={() => setHover({ row: row.key, i })}
               />
             ))}

@@ -100,6 +100,14 @@ describe('295 DComp 宿主共存 CSS 契约', () => {
     }
   });
 
+  it('uses local dark ink for light chart panels and navigation under either wallpaper polarity', () => {
+    const body = dcompBlock.split('html.rbc-host-dcomp :is(.rbc-tier-3, .rbc-console-nav) {')[1]?.split('}')[0];
+    for (const token of ['primary', 'secondary', 'tertiary']) {
+      expect(body).toContain('--rbc-text-' + token + ':');
+    }
+    expect(body).toContain('text-shadow: none');
+  });
+
   it('既有 U3 块未被破坏：10 个 --rbc-layer-* 令牌仍全部被 var() 消费（295 只允许追加）', () => {
     const clean = stripComments(glassCss);
     const dead = LAYER_TOKENS.filter((t) => !clean.includes(`var(${t})`));

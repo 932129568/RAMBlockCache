@@ -17,7 +17,7 @@ Checks:
      CLI still enforces the L2/WBCOAL mutual exclusion (red line R4/R5).
   3. RB_CONFIG_SIZE == 156 and TinyLFU at offset 152 with width 4; the field
      must end exactly at the declared struct size.
-  4. proto-decode.ts keeps the 152-byte legacy-driver TinyLFU fallback.
+  4. The V11 GET_CONFIG schema or legacy proto-decode.ts keeps the TinyLFU fallback.
   5. SettingsPage BLOCK_SIZES whitelist is exactly the R6-safe five sizes and
      never contains 131072.
 
@@ -40,7 +40,7 @@ TS_SETTINGS = ROOT / "src" / "ui" / "web" / "src" / "features" / "settings" / "S
 # [2026-11-21] BLOCK_SIZES 已迁到独立 schema 模块（见下方 R6 检查处的说明）。
 TS_SETTINGS_SCHEMA = ROOT / "src" / "ui" / "web" / "src" / "features" / "settings" / "settings-schema.ts"
 RUST_DAEMON = ROOT / "src" / "bridge-daemon" / "src" / "main.rs"
-HTTP_TS = ROOT / "src" / "ui" / "web" / "src" / "bridge" / "http-transport.ts"
+RPC_SCHEMA_TS = ROOT / "src" / "ui" / "web" / "src" / "protocol" / "v11-rpc.ts"
 V11_MODE = (not BRIDGE_INDEX_TS.exists() and not TS_DECODE.exists() and RUST_DAEMON.exists())
 
 EXPECTED_FLAGS = {
@@ -133,9 +133,14 @@ def main() -> int:
 
     # 4. Legacy 152-byte driver compatibility branch.
     if V11_MODE:
-        http_ts = read(HTTP_TS)
+        rpc_schema = re.sub(r"/\*.*?\*/|^[ \t]*//[^\n]*", "", read(RPC_SCHEMA_TS), flags=re.S | re.M)
+        config_schema = re.search(r"const\s+configSchema\s*=\s*z\.looseObject\(\{(.*?)\}\);",
+                                  rpc_schema, re.S)
+        tiny_default = config_schema and re.search(
+            r"(?m)^\s*TinyLFU\s*:\s*z\._default\(\s*z\.number\(\)\s*,\s*0\s*\)\s*(?:,|$)",
+            config_schema.group(1))
         rust_src = read(RUST_DAEMON)
-        require("TinyLFU: z.number().default(0)" in http_ts, "V11 TinyLFU default(0) fallback", "TinyLFU: z.number().default(0)")
+        require(tiny_default, "V11 TinyLFU default(0) fallback", "v11-rpc.ts configSchema.TinyLFU")
         require("read_u32(data, 152)" in rust_src, "V11 Rust TinyLFU@152", "read_u32(data, 152)")
     else:
         compat = re.search(

@@ -20,6 +20,7 @@ Usage:
 """
 import argparse
 import csv
+from decimal import Decimal, InvalidOperation
 import pathlib
 import re
 import sys
@@ -43,6 +44,34 @@ def read_log(p):
 def find_int(text, pattern, default=None):
     m = re.search(pattern, text, re.M | re.I)
     return int(m.group(1)) if m else default
+
+
+def counter(row, key, line):
+    raw = row.get(key)
+    try:
+        value = Decimal(raw) if raw is not None else None
+    except InvalidOperation as exc:
+        raise ValueError(f"line {line}: invalid {key}") from exc
+    if (value is None or not value.is_finite() or not 0 <= value <= (1 << 64) - 1
+            or value != value.to_integral_value() or "_" in raw):
+        raise ValueError(f"line {line}: expected an unsigned 64-bit {key}")
+    return int(value)
+
+
+def probe_rows(path):
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f, strict=True)
+        fields = reader.fieldnames or []
+        if len(set(fields)) != len(fields) or not {"l2s", "l2h"}.issubset(fields):
+            raise ValueError("missing or duplicate probe columns")
+        count = 0
+        for row in reader:
+            if None in row or None in row.values():
+                raise ValueError(f"line {reader.line_num}: inconsistent column count")
+            count += 1
+            yield row, reader.line_num
+        if not count:
+            raise ValueError("empty probe CSV")
 
 
 def main():
@@ -78,35 +107,20 @@ def main():
     stage_inconclusive = []
     if args.csvpath:
         cp = pathlib.Path(args.csvpath)
-        if cp.is_file():
-            with cp.open(newline="", encoding="utf-8-sig") as f:
-                for row in csv.DictReader(f):
-                    for k in peak:
-                        try:
-                            peak[k] = max(peak[k], int(float(row.get(k, 0) or 0)))
-                        except (ValueError, TypeError):
-                            pass
-                    tag = (row.get("tag") or "").lower()
-                    if tag.startswith("post-"):
-                        try:
-                            dh = int(float(row.get("dL2h", 0) or 0))
-                        except (ValueError, TypeError):
-                            dh = 0
-                        try:
-                            dm = int(float(row.get("dL2m", 0) or 0))
-                        except (ValueError, TypeError):
-                            dm = 0
-                        if dh:
-                            stage_hits.append((row["tag"], dh))
-                        elif dm == 0 and tag in ("post-reread-64k",
-                                                 "post-p5b-directed"):
-                            # 213 section 8.4 / section 9 #4: a stage that moved
-                            # NEITHER hits NOR miss never reached the L2 probe at
-                            # all (likely served from the core all-hit fast path,
-                            # rbio.c:536). That is INCONCLUSIVE, not "tested and
-                            # failed" -- writing it as a failure would be exactly
-                            # the over-claim R7 forbids.
-                            stage_inconclusive.append(row["tag"])
+        try:
+            for row, line in probe_rows(cp):
+                for k in peak:
+                    if k in row:
+                        peak[k] = max(peak[k], counter(row, k, line))
+                tag = row.get("tag", "").strip().lower()
+                if tag.startswith("post-"):
+                    dh = counter(row, "dL2h", line)
+                    dm = counter(row, "dL2m", line)
+                    if dh:
+                        stage_hits.append((row["tag"], dh))
+                    elif dm == 0 and tag in ("post-reread-64k", "post-p5b-directed"):
+                        # No L2 probe can mean that the core served every read.
+                        stage_inconclusive.append(row["tag"])
             print("  csv peak       : " + " ".join("%s=%d" % kv for kv in peak.items()))
             if stage_hits:
                 print("  L2Hits gain by stage: " +
@@ -118,8 +132,9 @@ def main():
                       " (dL2h=0 AND dL2m=0 -> the L2 probe was never reached; "
                       "likely served by the core all-hit fast path; NOT evidence "
                       "of an L2 defect)")
-        else:
-            print("  [WARN] csv not found: %s" % cp)
+        except (OSError, ValueError, csv.Error) as error:
+            print(f"result: NOT VERIFIED (invalid CSV {cp.name}: {error})")
+            return 2
 
     stores = max(final_stores or 0, peak["l2s"])
     hits = max(final_hits or 0, peak["l2h"])
@@ -128,13 +143,9 @@ def main():
     lba_lines = [l for l in lines if "lba|" in l]
     blk_min = None
     slots = None
-    for l in lba_lines:
-        m = re.search(r"blk_min=(\d+)", l)
-        if m:
-            blk_min = int(m.group(1))
-        m = re.search(r"s_Slots=(\d+)", l)
-        if m:
-            slots = int(m.group(1))
+    if lba_lines:
+        blk_min = find_int(lba_lines[-1], r"\bblk_min=(\d+)\b")
+        slots = find_int(lba_lines[-1], r"\bs_Slots=(\d+)\b")
     out_of_prefix = (blk_min is not None and slots is not None and blk_min > slots)
     print("  lba probe      : blk_min=%s s_Slots=%s out_of_prefix=%s" %
           (blk_min, slots, out_of_prefix))
@@ -171,7 +182,8 @@ def main():
         print("  [WARN] re-read mode unknown")
 
     # 208 P2-a: --expect-sha must actually be verified, not just printed.
-    sha_ok = (args.expect_sha.lower() in text.lower())
+    sha_ok = bool(re.fullmatch(r"[0-9a-fA-F]{1,64}", args.expect_sha)
+                  and re.search(r"(?<![0-9a-f])" + args.expect_sha + r"[0-9a-f]*\b", text, re.I))
     print("  deployed-sys check: expect %s... in log = %s" %
           (args.expect_sha, "FOUND" if sha_ok else "NOT FOUND"))
 

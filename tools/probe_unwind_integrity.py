@@ -71,7 +71,7 @@ class PE(object):
             for i in range(n):
                 o = self.r2o(self.exc_rva + i * 12)
                 if o is None:
-                    continue
+                    raise ValueError('unmapped .pdata record %d' % i)
                 b, e, u = struct.unpack_from('<III', d, o)
                 self.rts.append((b, e, u))
 
@@ -344,8 +344,8 @@ def main():
     if hasattr(sys.stdout, 'reconfigure'):
         try:
             sys.stdout.reconfigure(encoding='utf-8')
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            print('WARN: stdout encoding unchanged: %s' % exc, file=sys.stderr)
 
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.dirname(here)
@@ -399,11 +399,20 @@ def main():
         verdict = 'NO_CONTROL'
 
     live = results.get('live')
+    if verdict != 'PARSER_OK':
+        print('结论 = 无法判定（缺少对照或解析器未通过自检）')
+        return 3
+    if live is None:
+        print('结论 = 无法判定（缺少 dist/RAMBlockCache.sys）')
+        return 3
     if verdict == 'PARSER_OK' and live:
         pe, good, bad = live
         tot = len(pe.rts)
         print('')
         print('  嫌疑件 dist/RAMBlockCache.sys: 合法 %d/%d, 非法 %d' % (len(good), tot, len(bad)))
+        if not tot or bad or len(good) != tot:
+            print('结论 = 驱动展开表为空或包含未通过检查的记录')
+            return 2
         # 0xe00a 所属函数
         print('')
         print('  --- 栈底帧 RAMBlockCache+0xe00a 所属函数 ---')
@@ -450,8 +459,9 @@ def main():
         for b, e, u in pe.rts:
             try:
                 t = rsp_alloc(pe, u)
-            except Exception:
-                continue
+            except (ValueError, IndexError, struct.error) as exc:
+                print('  [FAIL] 无法解析栈帧 0x%x..0x%x: %s' % (b, e, exc), file=sys.stderr)
+                return 3
             if t >= LIMIT:
                 big.append((b, e, t))
         print('')
@@ -477,9 +487,6 @@ def main():
     if verdict in ('BAD_UNWIND', 'NO_PDATA_FOR_PC'):
         print('结论 = 驱动 unwind 元数据存在缺陷（栈展开在此必然失败）')
         return 2
-    if verdict == 'PARSER_BROKEN':
-        print('结论 = 无法判定（解析器未通过自检）')
-        return 3
     print('结论 = 未发现 unwind 元数据缺陷')
     return 0
 

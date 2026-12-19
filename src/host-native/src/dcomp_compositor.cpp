@@ -117,15 +117,6 @@ void DCompCompositor::SetCaptureExclusion(bool excludeSelf) {
     SetWindowDisplayAffinity(hwnd_, excludeSelf ? 0x00000011u : 0x00000000u);
 }
 
-bool DCompCompositor::BeginFrame(ID3D11RenderTargetView** outRtv) {
-    if (!rtv_) return false;
-    const float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    context_->ClearRenderTargetView(rtv_.Get(), clearColor);
-    context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
-    *outRtv = rtv_.Get();
-    return true;
-}
-
 void DCompCompositor::EndFrameAndPresent(bool syncIntervalZero) {
     swapChain_->Present(syncIntervalZero ? 0 : 1, 0);
 }

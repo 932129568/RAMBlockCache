@@ -1,26 +1,28 @@
-import { format } from 'date-fns';
-import { zhCN } from 'date-fns/locale';
-
-/**
- * 时间工具（库适配：date-fns v4）。
- * 驱动 Ticks 为 NT FILETIME（100ns / 1601-01-01 起，rbdriver.c KeQuerySystemTimePrecise）。
- */
-
+// The driver sends NT FILETIME in 100 ns units from 1601-01-01.
 const FILETIME_EPOCH_DIFF_MS = 11644473600000;
 
 export function filetimeToDate(ticks: number): Date | null {
   if (ticks <= 0) return null;
-  const ms = ticks / 10000 - FILETIME_EPOCH_DIFF_MS;
-  const d = new Date(ms);
-  return Number.isFinite(d.getTime()) ? d : null;
+  const date = new Date(ticks / 10000 - FILETIME_EPOCH_DIFF_MS);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
+function twoDigits(value: number) {
+  return String(value).padStart(2, '0');
+}
+
+export function localTime(date: Date) {
+  return [date.getHours(), date.getMinutes(), date.getSeconds()].map(twoDigits).join(':');
 }
 
 export function filetimeToTime(ticks: number): string {
-  const d = filetimeToDate(ticks);
-  return d ? format(d, 'HH:mm:ss', { locale: zhCN }) : '—';
+  const date = filetimeToDate(ticks);
+  return date ? localTime(date) : '—';
 }
 
 export function filetimeToFull(ticks: number): string {
-  const d = filetimeToDate(ticks);
-  return d ? format(d, 'yyyy-MM-dd HH:mm:ss.SSS', { locale: zhCN }) : '—';
+  const date = filetimeToDate(ticks);
+  if (!date) return '—';
+  const day = [String(date.getFullYear()).padStart(4, '0'), twoDigits(date.getMonth() + 1), twoDigits(date.getDate())];
+  return `${day.join('-')} ${localTime(date)}.${String(date.getMilliseconds()).padStart(3, '0')}`;
 }

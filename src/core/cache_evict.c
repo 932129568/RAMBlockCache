@@ -42,14 +42,14 @@ static int evict_select(rb_stream *s, struct rb_evict_vic *vics, int maxv)
             dup=0; for(d=0;d<n;d++){ if(vics[d].start==c->start){ dup=1; break; } }
             if(dup)continue;
             if(n<maxv){
-                vics[n].start=c->start; vics[n].last_access=c->last_access; vics[n].epoch=c->epoch;
+                vics[n].start=c->start; vics[n].last_access=rb_time_read(&c->last_access); vics[n].epoch=c->epoch;
                 vics[n].freq = on ? lfu_est(s->eng, c->start) : 0; n++;
                 for(i=n-1;i>0 && vic_more_evictable(&vics[i],&vics[i-1],on);i--){
                     struct rb_evict_vic t=vics[i]; vics[i]=vics[i-1]; vics[i-1]=t;
                 }
             }else{
                 struct rb_evict_vic cand;
-                cand.start=c->start; cand.last_access=c->last_access; cand.epoch=c->epoch;
+                cand.start=c->start; cand.last_access=rb_time_read(&c->last_access); cand.epoch=c->epoch;
                 cand.freq = on ? lfu_est(s->eng, c->start) : 0;
                 if(vic_more_evictable(&cand,&vics[maxv-1],on)){
                     vics[maxv-1]=cand;
@@ -93,7 +93,7 @@ static int evict_victim(rb_stream *s, rb_u64 start, rb_u64 epoch)
      * 回调返回后才 chunk_free。回调内可能取驱动侧锁/做文件 IO，
      * 严禁在 stripe 锁内调用（锁序倒置死锁）。 */
     PVOID evict_ext=NULL; ULONG64 evict_lba=0; ULONG evict_len=0;
-    PVOID evict_src=NULL; ULONG64 evict_hits=0; int have_evict=0;
+    PVOID evict_src=NULL; ULONG64 evict_hits=0; struct rb_chunk *evicted=NULL;
 #endif
     RB_RW_WLOCK(&s->stripes[k]);
     c=chunk_lookup(s,start);            /* NULL = already freed by write_release */
@@ -101,12 +101,15 @@ static int evict_victim(rb_stream *s, rb_u64 start, rb_u64 epoch)
         if(c->dirty==0){
 #if RB_WIRED_L2_ON_EVICT
             chunk_unlink_account(s,c,0);          /* 摘链+记账；内存留给锁外回调后释放 */
-            evict_ext =(PVOID)(uintptr_t)s->file_id;
-            evict_lba =(ULONG64)start;
-            evict_len = eng->chunk_size;
-            evict_src =c->data;
-            evict_hits=(ULONG64)c->hits;
-            have_evict=1;
+            evicted=c;
+            /* L2 publishes a whole chunk, so every sub-block must be valid. */
+            if(c->loaded==(uint16_t)((1u<<RB_SUBS_FIXED)-1u)){
+                evict_ext =(PVOID)(uintptr_t)s->file_id;
+                evict_lba =(ULONG64)start;
+                evict_len = eng->chunk_size;
+                evict_src =c->data;
+                evict_hits=(ULONG64)c->hits;
+            }
 #else
             chunk_destroy(s,c,0);                 /* 未接线：维持原行为（锁内完整销毁） */
 #endif
@@ -121,10 +124,10 @@ static int evict_victim(rb_stream *s, rb_u64 start, rb_u64 epoch)
 #if RB_WIRED_L2_ON_EVICT
     /* 锁外回调：避免 RbFeatOnEvict 内部再取同层锁导致锁序倒置死锁。
      * 时序：捕获 -> 回调 -> 释放（chunk_free）；脏块不进此路径（dirty==0 门）。 */
-    if(have_evict){
+    if(evict_src)
         RbFeatOnEvict(evict_ext, evict_lba, evict_len, evict_src, evict_hits);
-        chunk_free(s->eng,c);
-    }
+    if(evicted)
+        chunk_free(s->eng,evicted);
 #endif
     return r;
 }
@@ -194,7 +197,7 @@ static int stream_has_stale_dirty(rb_stream *s, rb_u64 cut)
         if(RB_RW_WTRYLOCK(&s->stripes[k])){
             rb_u32 b; int found=0;
             FOR_EACH_BUCKET_IN_STRIPE(k,b){ struct rb_chunk *c=s->buckets[b];
-                while(c){ if(c->dirty&&c->last_access<=cut)found=1; c=c->hash_next; } }
+                while(c){ if(c->dirty&&rb_time_read(&c->last_access)<=cut)found=1; c=c->hash_next; } }
             RB_RW_UNLOCK(&s->stripes[k]);
             if(found)return 1;
         }
@@ -221,7 +224,7 @@ rb_u64 rb_stream_idle_reclaim(rb_stream *s)
             RB_RW_WLOCK(&s->stripes[k]);
             FOR_EACH_BUCKET_IN_STRIPE(k,b){ struct rb_chunk *c=s->buckets[b];
                 while(c && nv<RB_IDLE_BATCH){
-                    if(!c->dirty && c->last_access<=cut){
+                    if(!c->dirty && rb_time_read(&c->last_access)<=cut){
                         int dup=0,d;
                         for(d=0;d<nv;d++){ if(vics[d].start==c->start){ dup=1; break; } }
                         if(!dup){ vics[nv].start=c->start; vics[nv].epoch=c->epoch; nv++; }
@@ -246,16 +249,29 @@ rb_u64 rb_stream_idle_reclaim(rb_stream *s)
     return freed;
 }
 /* ---- pressure ---- */
+#if defined(RB_EVICT_HOOK_EXTERNAL) && !defined(RB_KERNEL_BUILD)
+/* Deterministic interleavings for the user-mode eviction test only. */
+rb_u64 (*rb_pressure_test_sample)(rb_u64) = NULL;
+#endif
+static rb_u64 pressure_bytes(rb_engine *eng)
+{
+    rb_u64 sample=RB_ALOAD64(&eng->total_bytes);
+#if defined(RB_EVICT_HOOK_EXTERNAL) && !defined(RB_KERNEL_BUILD)
+    if(rb_pressure_test_sample)return rb_pressure_test_sample(sample);
+#endif
+    return sample;
+}
+
 rb_u64 rb_engine_apply_pressure(rb_engine *eng, int level)
 {
-    rb_u64 before, freed;
+    rb_u64 before, after, freed;
     if(!eng)return 0;
     if(level<0)level=0;
     if(level>3)level=3;
     RB_ASTORE32(&eng->pressure_level,(rb_u32)level);
     if(level==0){ RB_ASTORE32(&eng->readahead_active,0); return 0; }
     RB_ASTORE32(&eng->readahead_active,0);
-    before=RB_ALOAD64(&eng->total_bytes);
+    before=pressure_bytes(eng);
     if(level>=RB_PRESSURE_HIGH){
         /* [FIX R2-M4] 快照模式（与 rb_engine_reclaim 的 M19 修复同款）：
          * 原实现持 streams_lock 逐流 evict，而 evict_victim 经 RbFeatOnEvict
@@ -271,18 +287,20 @@ rb_u64 rb_engine_apply_pressure(rb_engine *eng, int level)
         if(dl==0) dl=RB_ALOAD64(&eng->cfg.max_bytes);
         if(dl==0)return 0;                 /* 固定上限也为 0（未配置）：无可回收目标 */
         n=rb_engine_snapshot_streams(eng,snap,64,0);
-        for(i=0;i<n && RB_ALOAD64(&eng->total_bytes)>dl;i++){
-            while(RB_ALOAD64(&eng->total_bytes)>dl){
+        for(i=0;i<n && pressure_bytes(eng)>dl;i++){
+            for(;;){
                 struct rb_evict_vic vics[RB_EVICT_BATCH];
                 int cnt=0, k, m, cap=RB_EVICT_BATCH;
+                /* Concurrent reclaim can cross dl between two atomic loads. */
+                rb_u64 usage=pressure_bytes(eng);
+                if(usage<=dl)break;
                 /* [F1 2026-11-06] TinyLFU ON：候选数按「还差多少字节」收敛，
                  * 避免一次整批 64 个把高频热集也带走（频率排序才有意义）。
                  * OFF 时 cap 恒为 RB_EVICT_BATCH，逐字等价旧行为。 */
                 if(eng->cfg.tinylfu){
-                    rb_u64 over=RB_ALOAD64(&eng->total_bytes)-dl;
-                    rb_u64 need=(over+eng->chunk_size-1)/eng->chunk_size;
+                    rb_u64 over=usage-dl;
+                    rb_u64 need=1+(over-1)/eng->chunk_size;
                     cap=(need>(rb_u64)RB_EVICT_BATCH)?RB_EVICT_BATCH:(int)need;
-                    if(cap<1)cap=1;
                 }
                 m=evict_select(snap[i],vics,cap);
                 if(m==0)break;
@@ -296,7 +314,10 @@ rb_u64 rb_engine_apply_pressure(rb_engine *eng, int level)
     if(level>=RB_PRESSURE_CRIT){
         rb_engine_flush(eng,0);
     }
-    freed=(before>RB_ALOAD64(&eng->total_bytes))?(before-RB_ALOAD64(&eng->total_bytes)):0;
+    /* A concurrent refill may raise usage above before. Subtract the sample
+     * that passed the comparison, never a later observation. */
+    after=pressure_bytes(eng);
+    freed=(before>after)?(before-after):0;
     if(freed)RB_AADD64(&eng->pressure_shrink_bytes,freed);
     return freed;
 }

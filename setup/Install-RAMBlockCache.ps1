@@ -260,6 +260,27 @@ function Stop-ExistingProcesses {
     Start-Sleep -Milliseconds 400
 }
 
+function Get-BridgePortOwner {
+    Get-NetTCPConnection -LocalPort 5199 -State Listen -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalAddress -in @("127.0.0.1", "0.0.0.0", "::ffff:127.0.0.1") } |
+        Select-Object -ExpandProperty OwningProcess -Unique
+}
+
+function Confirm-BridgePortOwner {
+    param([Parameter(Mandatory)][string]$ExpectedImage)
+    $expectedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExpectedImage)
+    $hasExpectedOwner = $false
+    foreach ($ownerId in @(Get-BridgePortOwner)) {
+        $owner = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
+        if ($owner -and $owner.Path -eq $expectedPath) {
+            $hasExpectedOwner = $true
+            continue
+        }
+        throw "Bridge port 5199 is in use by process $ownerId. Free the port before installing RAMBlockCache."
+    }
+    return $hasExpectedOwner
+}
+
 function Build-BinariesFromSource {
     param([string]$Root, [string]$OutBinDir)
     Write-Log "INFO" "Building native binaries from V11.0 source tree..."
@@ -273,11 +294,17 @@ function Build-BinariesFromSource {
         if ($LASTEXITCODE -ne 0) { throw "build.ps1 -Target bridge-daemon failed." }
         & $psExe -NoProfile -ExecutionPolicy Bypass -File $buildPs1 -Target host-native-v11
         if ($LASTEXITCODE -ne 0) { throw "build.ps1 -Target host-native-v11 failed." }
+        & $psExe -NoProfile -ExecutionPolicy Bypass -File $buildPs1 -Target web
+        if ($LASTEXITCODE -ne 0) { throw "build.ps1 -Target web failed." }
 
         Copy-Item -LiteralPath (Join-Path $Root "src\bridge-daemon\target\release\rbc-bridge-daemon.exe") `
                   -Destination (Join-Path $OutBinDir "rbc-bridge-daemon.exe") -Force
         Copy-Item -LiteralPath (Join-Path $Root "src\host-native\build\RAMBlockCacheHost.exe") `
                   -Destination (Join-Path $OutBinDir "RAMBlockCacheHost.exe") -Force
+        $wv2Loader = Join-Path $Root "src\host-native\build\WebView2Loader.dll"
+        if (Test-Path -LiteralPath $wv2Loader -PathType Leaf) {
+            Copy-Item -LiteralPath $wv2Loader -Destination $OutBinDir -Force
+        }
         $builtShaders = Join-Path $Root "src\host-native\build\shaders"
         if (Test-Path -LiteralPath $builtShaders) {
             Copy-Item -LiteralPath $builtShaders -Destination (Join-Path $OutBinDir "shaders") -Recurse -Force
@@ -366,12 +393,20 @@ function Install-KernelDriverIfPresent {
         return
     }
 
-    Import-RootCertIfPresent -Root $Root
-
     $sig = Get-AuthenticodeSignature -LiteralPath $sysFile.FullName
-    $isSelfSigned = $sig.SignerCertificate -and ($sig.SignerCertificate.Subject -eq $sig.SignerCertificate.Issuer)
+    if (-not $sig.SignerCertificate -or $sig.Status -in @('NotSigned', 'HashMismatch')) {
+        throw "Refusing driver image with a missing or invalid signature: $($sig.Status) ($($sysFile.Name))."
+    }
+
+    Import-RootCertIfPresent -Root $Root
+    $sig = Get-AuthenticodeSignature -LiteralPath $sysFile.FullName
+    if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {
+        throw "Driver signature verification failed: $($sig.Status) ($($sysFile.Name))."
+    }
+
+    $isSelfSigned = $sig.SignerCertificate.Subject -eq $sig.SignerCertificate.Issuer
     Write-Log "INFO" "Driver signature status: $($sig.Status) (selfSigned=$isSelfSigned)"
-    if ($sig.Status -ne "Valid" -or $isSelfSigned) {
+    if ($isSelfSigned) {
         if (Test-SecureBootEnabled) {
             throw "Secure Boot is ENABLED on this machine. Test-signed kernel driver ($($sysFile.Name)) cannot load until Secure Boot is disabled in BIOS/UEFI."
         }
@@ -453,95 +488,16 @@ function Install-KernelDriverIfPresent {
             (Join-Path $TargetDir "ramboostsetup.exe")
         ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 
-        $installedByExe = $false
-        if ($setupExe) {
-            Write-Log "INFO" "Running native kernel setup engine: $setupExe /S"
-            $pSetup = Start-Process -FilePath $setupExe -ArgumentList "/S" -Wait -PassThru -WindowStyle Hidden
-            if ($pSetup.ExitCode -eq 0) {
-                $installedByExe = $true
-                $script:NeedsReboot = $true
-                Write-Log "OK" "ramboostsetup.exe completed kernel driver registration."
-            } else {
-                Write-Log "WARN" "ramboostsetup.exe exited with $($pSetup.ExitCode); falling back to PowerShell native driver registration."
-            }
+        if (-not $setupExe) {
+            throw 'The non-PnP driver package requires ramboostsetup.exe.'
         }
-
-        if (-not $installedByExe) {
-            $sysDest = Join-Path $env:SystemRoot "System32\drivers\RAMBlockCache.sys"
-            $copiedLive = $false
-            for ($t = 1; $t -le 5; $t++) {
-                try {
-                    Copy-Item -LiteralPath (Join-Path $driverDest $sysFile.Name) -Destination $sysDest -Force
-                    $copiedLive = $true
-                    break
-                } catch {
-                    Start-Sleep -Milliseconds 300
-                }
-            }
-            if (-not $copiedLive) {
-                $sysStage = "$sysDest.new"
-                Copy-Item -LiteralPath (Join-Path $driverDest $sysFile.Name) -Destination $sysStage -Force
-                $smKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"
-                $curPend = (Get-ItemProperty -Path $smKey -Name "PendingFileRenameOperations" -ErrorAction SilentlyContinue).PendingFileRenameOperations
-                $newPend = @()
-                if ($curPend) { $newPend += $curPend }
-                $newPend += "\??\$sysStage"
-                $newPend += "!\??\$sysDest"
-                Set-ItemProperty -Path $smKey -Name "PendingFileRenameOperations" -Value ([string[]]$newPend) -Type MultiString
-                Write-Log "WARN" "Driver image is currently in use; queued replacement on next reboot."
-            }
-
-            $svcExists = Get-Service -Name "RAMBlockCache" -ErrorAction SilentlyContinue
-            if (-not $svcExists) {
-                $scOut = & sc.exe create RAMBlockCache binPath= "System32\drivers\RAMBlockCache.sys" type= kernel start= demand error= normal 2>&1 | Out-String
-                if ($LASTEXITCODE -ne 0) {
-                    throw "sc.exe create RAMBlockCache failed (exit $LASTEXITCODE): $scOut"
-                }
-            }
-
-            $ufKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}"
-            $curUf = (Get-ItemProperty -Path $ufKey -Name "UpperFilters" -ErrorAction SilentlyContinue).UpperFilters
-            if ($null -eq $curUf) {
-                New-ItemProperty -Path $ufKey -Name "UpperFilters" -PropertyType MultiString -Value @("RAMBlockCache") -Force | Out-Null
-            } elseif ($curUf -notcontains "RAMBlockCache") {
-                $nextUf = @($curUf | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) + @("RAMBlockCache")
-                Set-ItemProperty -Path $ufKey -Name "UpperFilters" -Value ([string[]]$nextUf) -Type MultiString
-            }
-
-            $guardDst = Join-Path $env:ProgramData "RAMBoost"
-            New-Item -ItemType Directory -Force -Path $guardDst | Out-Null
-            foreach ($gs in @("boot_guard.ps1", "logon_disarm.ps1", "offline_rollback.cmd")) {
-                $gsSrc = Join-Path $Root "scripts\$gs"
-                if (-not (Test-Path -LiteralPath $gsSrc)) { $gsSrc = Join-Path $Root "src\scripts\$gs" }
-                if (Test-Path -LiteralPath $gsSrc) {
-                    Copy-Item -LiteralPath $gsSrc -Destination (Join-Path $guardDst $gs) -Force
-                }
-            }
-            $psFull = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-            foreach ($gt in @(
-                @{ Name = "RAMBoostBootGuard";   Trig = "Startup"; Script = (Join-Path $guardDst "boot_guard.ps1") },
-                @{ Name = "RAMBoostLogonDisarm"; Trig = "Logon";   Script = (Join-Path $guardDst "logon_disarm.ps1") }
-            )) {
-                if (Test-Path -LiteralPath $gt.Script) {
-                    try {
-                        $act = New-ScheduledTaskAction -Execute $psFull -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$($gt.Script)`""
-                        $trg = if ($gt.Trig -eq "Startup") { New-ScheduledTaskTrigger -AtStartup } else { New-ScheduledTaskTrigger -AtLogOn }
-                        $pri = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-                        Register-ScheduledTask -TaskName $gt.Name -Action $act -Trigger $trg -Principal $pri -Force | Out-Null
-                    } catch {
-                        Write-Log "WARN" "ScheduledTask $($gt.Name) fallback skipped: $($_.Exception.Message)"
-                    }
-                }
-            }
-
-            $paramKey = "HKLM:\SYSTEM\CurrentControlSet\Services\RAMBlockCache\Parameters"
-            $testSignedVal = if ($sig.SignerCertificate -and ($sig.SignerCertificate.Subject -eq $sig.SignerCertificate.Issuer)) { 1 } else { 0 }
-            New-ItemProperty -Path $paramKey -Name "TestSigned" -PropertyType DWord -Value $testSignedVal -Force | Out-Null
-            if ($sig.SignerCertificate -and $sig.SignerCertificate.Subject) {
-                New-ItemProperty -Path $paramKey -Name "Signer" -PropertyType String -Value $sig.SignerCertificate.Subject -Force | Out-Null
-            }
-            $script:NeedsReboot = $true
+        Write-Log "INFO" "Running native kernel setup engine: $setupExe /S"
+        $pSetup = Start-Process -FilePath $setupExe -ArgumentList "/S" -Wait -PassThru -WindowStyle Hidden
+        if ($pSetup.ExitCode -ne 0) {
+            throw "Native kernel setup failed (exit code $($pSetup.ExitCode))."
         }
+        $script:NeedsReboot = $true
+        Write-Log "OK" "ramboostsetup.exe completed kernel driver registration."
     }
     & sc.exe failure RAMBlockCache reset= 86400 actions= restart/5000/restart/10000/none | Out-Null
     Write-Log "OK" "Kernel driver installed and failure recovery configured."
@@ -667,20 +623,29 @@ if ($buildNum -lt 19045) {
 }
 
 Verify-PackageManifest -Root $PackageRoot
+Confirm-BridgePortOwner -ExpectedImage (Join-Path $InstallDir "rbc-bridge-daemon.exe") | Out-Null
 Ensure-WebView2Runtime
 Ensure-VcRedistX64
-Stop-ExistingProcesses
 
 $binStaging = Join-Path $PackageRoot "bin"
 $hasPrebuilt = (Test-Path -LiteralPath (Join-Path $binStaging "RAMBlockCacheHost.exe")) -and
                (Test-Path -LiteralPath (Join-Path $binStaging "rbc-bridge-daemon.exe"))
 
 if ($BuildFromSource -or -not $hasPrebuilt) {
-    $binStaging = Join-Path $env:TEMP ("rbc_v11_stage_{0}" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
+    $binStaging = Join-Path $env:TEMP ("rbc_v11_stage_{0}" -f [guid]::NewGuid().ToString("N"))
     Build-BinariesFromSource -Root $PackageRoot -OutBinDir $binStaging
+    $webPayload = Join-Path $PackageRoot "src\ui\web\dist"
 } else {
     Write-Log "INFO" "Prebuilt binaries detected in $binStaging; proceeding with fast zero-compiler deployment."
+    $webPayload = Join-Path $PackageRoot "web"
+    if (-not (Test-Path -LiteralPath $webPayload -PathType Container)) {
+        $webPayload = Join-Path $PackageRoot "src\ui\web\dist"
+    }
 }
+if (-not (Test-Path -LiteralPath (Join-Path $webPayload "index.html") -PathType Leaf)) {
+    throw "Web UI entry point missing from $webPayload."
+}
+Stop-ExistingProcesses
 
 function Copy-DirWithRetry {
     param([string]$Src, [string]$Dst)
@@ -699,15 +664,9 @@ function Copy-DirWithRetry {
 
 Copy-DirWithRetry -Src $binStaging -Dst $InstallDir
 
-$webPayload = Join-Path $PackageRoot "web"
-if (-not (Test-Path -LiteralPath $webPayload)) {
-    $webPayload = Join-Path $PackageRoot "src\ui\web\dist"
-}
-if (Test-Path -LiteralPath $webPayload) {
-    $webDest = Join-Path $InstallDir "web"
-    Copy-DirWithRetry -Src $webPayload -Dst $webDest
-    Write-Log "OK" "Deployed Web UI assets to $webDest."
-}
+$webDest = Join-Path $InstallDir "web"
+Copy-DirWithRetry -Src $webPayload -Dst $webDest
+Write-Log "OK" "Deployed Web UI assets to $webDest."
 
 Initialize-BootGuardSafeBaseline
 if (-not $SkipDriver) {
@@ -725,22 +684,18 @@ $env:RBC_WEB_ROOT = Join-Path $InstallDir "web"
 foreach ($reqBin in @($hostExe, $daemonExe)) {
     if (-not (Test-Path -LiteralPath $reqBin)) { throw "Deployment verification failed: missing $reqBin" }
 }
-try {
-    $busyConns = Get-NetTCPConnection -LocalPort 5199 -State Listen -ErrorAction SilentlyContinue
-    foreach ($c in $busyConns) {
-        if ($c.OwningProcess -gt 4) { Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue }
-    }
-} catch { }
 $daemonErrLog = Join-Path $LogDir "daemon_boot_stderr.log"
-Write-Log "INFO" "Starting native Rust control daemon: $daemonExe"
-Start-Process -FilePath $daemonExe -WorkingDirectory $InstallDir -WindowStyle Hidden -RedirectStandardError $daemonErrLog
+if (-not (Confirm-BridgePortOwner -ExpectedImage $daemonExe)) {
+    Write-Log "INFO" "Starting native Rust control daemon: $daemonExe"
+    Start-Process -FilePath $daemonExe -WorkingDirectory $InstallDir -WindowStyle Hidden -RedirectStandardError $daemonErrLog
+}
 
 $healthy = $false
 for ($attempt = 1; $attempt -le 20; $attempt++) {
     Start-Sleep -Milliseconds 250
     try {
         $resp = Invoke-WebRequest -Uri "http://127.0.0.1:5199/api/health" -TimeoutSec 2 -UseBasicParsing
-        if ($resp.StatusCode -eq 200) {
+        if ($resp.StatusCode -eq 200 -and (Confirm-BridgePortOwner -ExpectedImage $daemonExe)) {
             Write-Log "OK" "Bridge daemon health check PASSED: $($resp.Content)"
             $healthy = $true
             break

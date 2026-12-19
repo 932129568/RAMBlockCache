@@ -39,6 +39,7 @@ the removed guards deliberately):
   E. RbL2HashWith takes an explicit slots snapshot and guards slots==0;
      RbL2IdxProbe takes the caller's slots (no global re-read asymmetry).
   F. active user-facing code/scripts carry no old container name.
+  G. explicit control refresh bypasses the data-path 300 ms throttle (J19).
 
 Exit 0 = contract holds; exit 1 = the C-plan fix drifted.
 """
@@ -168,6 +169,7 @@ def main():
     # F. no stale names in active user-facing code/scripts
     stale = []
     n_absent = 0
+    n_scanned = 0
     targets = active_files()
     # [V11 2026-12-04] 区分两种"文件不存在"，它们的含义完全不同：
     #   · V11 架构替换：WPF controller 已换成 src/host-native（C++），
@@ -178,25 +180,79 @@ def main():
     v11_native = ((ROOT / "src" / "host-native").is_dir()
                   and not (ROOT / "src" / "ui" / "controller" / "RAMBlockCache.Controller").is_dir())
     for p in targets:
-        if not p.is_file():
-            n_absent += 1
-            why = "V11 native mode" if v11_native else "source-only mirror"
-            print(f"[SKIP] active rename target absent ({why}): " + str(p.relative_to(ROOT)))
-            continue
+        relative = p.relative_to(ROOT).as_posix()
         try:
             t = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except FileNotFoundError:
+            n_absent += 1
+            why = "V11 native mode" if v11_native else "source-only mirror"
+            print(f"[SKIP] active rename target absent ({why}): {relative}")
             continue
+        except OSError as error:
+            fails.append(f"cannot read active rename target {relative}: {error}")
+            continue
+        n_scanned += 1
         for old in ("RAMBoostL2.bin", "RAMBoostL2.idx"):
             if re.search(re.escape(old) + r"(?!c)", t):
-                stale.append(str(p.relative_to(ROOT)).replace("\\", "/") + " -> " + old)
+                stale.append(f"{relative} -> {old}")
                 break
     if stale:
         fails.append("stale container name in active files: " + "; ".join(sorted(set(stale))))
 
+    # G. A close can leave s_Halt set. Explicit refresh must reach the
+    # open path because data requests cannot reach it while s_Halt is set (J19).
+    lazy_open = re.search(
+        r"static\s+VOID\s+RbL2LazyOpenInt\(BOOLEAN ControlPath\)\s*\{(.*?)\n\}",
+        code, flags=re.S,
+    )
+    if not lazy_open:
+        fails.append("cannot locate RbL2LazyOpenInt body for J19 audit")
+    else:
+        body = lazy_open.group(1)
+        throttle = re.search(
+            r"if\s*\(\s*!ControlPath\s*\)\s*\{\s*"
+            r"ULONG64 now = KeQueryUnbiasedInterruptTime\(\);\s*"
+            r"if\s*\(s_TryTick64 && now - s_TryTick64 < 3000000ULL\)\s*return;\s*"
+            r"s_TryTick64 = now;\s*\}",
+            body,
+        )
+        if not throttle or "s_TryTick64" in body[:throttle.start()] + body[throttle.end():]:
+            fails.append("J19: the 300 ms throttle must apply only to the data path")
+    if not re.search(r"VOID RbL2LazyOpen\(VOID\)\s*\{\s*RbL2LazyOpenInt\(TRUE\);\s*\}", code):
+        fails.append("J19: RbL2LazyOpen must enter the control path")
+    for name, result_type in (("RbL2ProbeFill", "NTSTATUS"), ("RbL2Store", "VOID")):
+        caller = re.search(rf"{result_type} {name}\((.*?)\ncleanup:", code, flags=re.S)
+        if not caller or not re.search(r"\bRbL2LazyOpenInt\(FALSE\);", caller.group(1)):
+            fails.append(f"J19: {name} must keep the data-path throttle")
+
+    # The invalidations skipped during a failed drain make that index unusable.
+    for name in ("RbL2DropRange", "RbL2DropAll"):
+        drop = re.search(rf"VOID {name}\([^)]*\)\s*\{{(.*?)\ncleanup:", code, re.S)
+        if not drop or not re.search(r"InterlockedIncrement64\(&s_Gen\);\s*if \(s_Halt\)", drop.group(1)):
+            fails.append(f"J17: {name} must record invalidations even during teardown")
+    close = re.search(r"static BOOLEAN RbL2CloseIntEx\(BOOLEAN Persist\)\s*\{(.*?)\n\}", code, re.S)
+    if not close:
+        fails.append("J17: close implementation missing")
+    else:
+        body = close.group(1)
+        defer = (r"if \(s_File\) InterlockedExchange\(&s_Reopen, 1\);\s*"
+                 r"InterlockedExchange\(&s_Closing, 0\);\s*return FALSE;")
+        if len(re.findall(defer, body)) != 2:
+            fails.append("J17: both drain failures must require a new open")
+        if not re.search(r"if \(s_File && Persist && !s_Reopen\) RbL2IdxSave\(\);", body):
+            fails.append("J17: the deferred index must not be persisted")
+        if not re.search(r"InterlockedExchangePointer\(&s_Idx, NULL\);.*"
+                         r"InterlockedExchange\(&s_Reopen, 0\);\s*"
+                         r"InterlockedExchange\(&s_Closing, 0\);", body, re.S):
+            fails.append("J17: clear the deferred request inside successful teardown")
+    if (len(re.findall(r"InterlockedExchange\(&s_Reopen, 0\)", code)) != 1 or
+            not re.search(r"if \(!ControlPath \|\| !RbL2CloseIntEx\(FALSE\)\) return;", code) or
+            not re.search(r"if \(s_File\) return;", lazy_open.group(1) if lazy_open else "")):
+        fails.append("J17: a deferred live index must be removed before resuming")
+
     print("check_l2_contract: hashed-slot L2 container")
     print("  rbL2.c: %d bytes, %d comment-stripped lines" % (len(raw), code.count("\n")))
-    print("  active rename targets scanned: %d (absent/skipped: %d)" % (len(targets), n_absent))
+    print(f"  active rename targets scanned: {n_scanned}/{len(targets)} (absent/skipped: {n_absent})")
     if fails:
         for f in fails:
             print("[FAIL] " + f)

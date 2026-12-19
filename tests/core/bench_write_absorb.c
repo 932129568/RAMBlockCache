@@ -59,12 +59,27 @@ static int cmp_d(const void *a, const void *b)
     return da < db ? -1 : da > db ? 1 : 0;
 }
 
-static double median_of(double *v, int n)
+static double *sorted_samples(const double *v, int n)
 {
-    double *c = (double *)malloc((size_t)n * sizeof(double));
-    double r;
+    double *c;
+    if (n <= 0 || n > ROUNDS) {
+        fprintf(stderr, "SETUP_ERROR invalid statistics sample count: %d\n", n);
+        exit(EXIT_FAILURE);
+    }
+    c = (double *)malloc((size_t)n * sizeof(double));
+    if (!c) {
+        fprintf(stderr, "SETUP_ERROR write-absorb statistics allocation (samples=%d)\n", n);
+        exit(EXIT_FAILURE);
+    }
     memcpy(c, v, (size_t)n * sizeof(double));
     qsort(c, (size_t)n, sizeof(double), cmp_d);
+    return c;
+}
+
+static double median_of(double *v, int n)
+{
+    double *c = sorted_samples(v, n);
+    double r;
     r = c[n / 2];
     free(c);
     return r;
@@ -72,11 +87,9 @@ static double median_of(double *v, int n)
 
 static double p95_of(double *v, int n)
 {
-    double *c = (double *)malloc((size_t)n * sizeof(double));
+    double *c = sorted_samples(v, n);
     double r;
     int rank;
-    memcpy(c, v, (size_t)n * sizeof(double));
-    qsort(c, (size_t)n, sizeof(double), cmp_d);
     rank = (int)ceil(0.95 * n) - 1;
     if (rank < 0) rank = 0;
     if (rank >= n) rank = n - 1;
@@ -94,8 +107,12 @@ static double mibs(rb_u64 bytes, double us)
 static double run_pass(rb_stream *s, rb_u64 gran, double *samples, int rounds)
 {
     rb_direct_range dr[64];
-    int i, k;
+    int k;
     double t0, t1;
+    if (rounds <= 0 || rounds > ROUNDS || !gran || gran > REGION || REGION % gran) {
+        fprintf(stderr, "SETUP_ERROR invalid write pass dimensions\n");
+        exit(EXIT_FAILURE);
+    }
     for (k = 0; k < rounds; k++) {
         rb_u64 off = 0;
         t0 = now_us();
@@ -113,16 +130,16 @@ static double run_pass(rb_stream *s, rb_u64 gran, double *samples, int rounds)
 
 /* cold-write: sequential 1MB writes into fresh chunks. budget controls whether
  * eviction kicks in (total > budget -> evict+flush cycle becomes the cost). */
-static void run_cold(rb_u64 budget, rb_u64 total, const char *label)
+static int run_cold(rb_u64 budget, rb_u64 total, const char *label)
 {
     rb_engine *e = make_engine(budget);
     rb_stream *s;
     rb_stats st0, st1;
     double t0, t1;
     rb_u64 o;
-    if (!e) { printf("%s: engine create failed\n", label); return; }
+    if (!e) { printf("%s: engine create failed\n", label); return 1; }
     s = rb_stream_create(e, 2ULL);
-    if (!s) { printf("%s: stream create failed\n", label); rb_engine_destroy(e); return; }
+    if (!s) { printf("%s: stream create failed\n", label); rb_engine_destroy(e); return 1; }
     memset(&st0, 0, sizeof(st0));
     rb_engine_get_stats(e, &st0);
     t0 = now_us();
@@ -143,24 +160,36 @@ static void run_cold(rb_u64 budget, rb_u64 total, const char *label)
            (unsigned long long)(st1.evict_bytes >> 20));
     rb_stream_destroy(s);
     rb_engine_destroy(e);
+    return 0;
 }
 
 /* allocation probe: is the 22us/chunk cold-write cost page-fault or allocator? */
-static void probe_alloc(void)
+static int probe_alloc(void)
 {
     const int n = 16384;              /* 1GiB of 64KiB chunks */
     void **p = (void **)malloc(sizeof(void *) * (size_t)n);
     unsigned char *pool = (unsigned char *)malloc((size_t)n * CHUNK_SIZE);
     double t0, t1;
     int i;
-    if (!p || !pool) { free(p); free(pool); return; }
+    if (!p || !pool) {
+        fprintf(stderr, "SETUP_ERROR allocation probe buffers\n");
+        goto failed;
+    }
     t0 = now_us();
-    for (i = 0; i < n; i++) { p[i] = malloc((size_t)CHUNK_SIZE); memset(p[i], 0, (size_t)CHUNK_SIZE); }
+    for (i = 0; i < n; i++) {
+        p[i] = malloc((size_t)CHUNK_SIZE);
+        if (!p[i]) goto chunk_failed;
+        memset(p[i], 0, (size_t)CHUNK_SIZE);
+    }
     t1 = now_us();
     printf("malloc+memset cold : %8.2f ms  %6.2f us each\n", (t1 - t0) / 1000.0, (t1 - t0) / n);
     for (i = 0; i < n; i++) free(p[i]);
     t0 = now_us();
-    for (i = 0; i < n; i++) { p[i] = malloc((size_t)CHUNK_SIZE); memset(p[i], 0, (size_t)CHUNK_SIZE); }
+    for (i = 0; i < n; i++) {
+        p[i] = malloc((size_t)CHUNK_SIZE);
+        if (!p[i]) goto chunk_failed;
+        memset(p[i], 0, (size_t)CHUNK_SIZE);
+    }
     t1 = now_us();
     printf("malloc+memset warm : %8.2f ms  %6.2f us each\n", (t1 - t0) / 1000.0, (t1 - t0) / n);
     for (i = 0; i < n; i++) free(p[i]);
@@ -174,20 +203,40 @@ static void probe_alloc(void)
     {
         const int batch = 16;                 /* 1MiB per grow */
         const int grows = 1024;               /* 1024 grows = 16384 blocks */
-        unsigned char **big = (unsigned char **)malloc(sizeof(void *) * grows);
+        unsigned char **big = (unsigned char **)malloc(sizeof(*big) * (size_t)grows);
+        if (!big) {
+            fprintf(stderr, "SETUP_ERROR batch allocation table\n");
+            goto failed;
+        }
         t0 = now_us();
-        for (i = 0; i < grows; i++) big[i] = (unsigned char *)malloc((size_t)batch * CHUNK_SIZE);
+        for (i = 0; i < grows; i++) {
+            big[i] = (unsigned char *)malloc((size_t)batch * CHUNK_SIZE);
+            if (!big[i]) {
+                fprintf(stderr, "SETUP_ERROR batch allocation at %d\n", i);
+                while (i > 0) free(big[--i]);
+                free(big);
+                goto failed;
+            }
+        }
         t1 = now_us();
         printf("malloc(1MiB) x1024  : %8.2f ms  %6.2f us per 16 blocks\n", (t1 - t0) / 1000.0, (t1 - t0) / grows);
         for (i = 0; i < grows; i++) free(big[i]);
         free(big);
     }
     free(p); free(pool);
+    return 0;
+
+chunk_failed:
+    fprintf(stderr, "SETUP_ERROR chunk allocation at %d\n", i);
+    while (i > 0) free(p[--i]);
+failed:
+    free(p); free(pool);
+    return 1;
 }
 
 /* read-hit path: the second optimisation target (ERESOURCE -> spin). Measure the
  * full-hit 1MB read against memcpy before touching any locking design. */
-static void run_read_hit(void)
+static int run_read_hit(void)
 {
     rb_engine *e = make_engine(4ULL * 1024 * 1024 * 1024);
     rb_stream *s;
@@ -196,12 +245,18 @@ static void run_read_hit(void)
     double R, M;
     int i, k;
     rb_u64 off;
-    if (!e) { printf("read-hit: engine create failed\n"); return; }
+    if (!e) { printf("read-hit: engine create failed\n"); return 1; }
     s = rb_stream_create(e, 3ULL);
     dst = (unsigned char *)malloc((size_t)BIG_IO);
     rs = (double *)malloc(sizeof(double) * ROUNDS);
     ms = (double *)malloc(sizeof(double) * ROUNDS);
-    if (!s || !dst || !rs || !ms) { printf("read-hit: alloc failed\n"); return; }
+    if (!s || !dst || !rs || !ms) {
+        printf("read-hit: alloc failed\n");
+        free(rs); free(ms); free(dst);
+        if (s) rb_stream_destroy(s);
+        rb_engine_destroy(e);
+        return 1;
+    }
 
     /* fill 8MiB so every read is a full hit */
     for (i = 0; i < 2; i++) {
@@ -244,6 +299,7 @@ static void run_read_hit(void)
     free(rs); free(ms); free(dst);
     rb_stream_destroy(s);
     rb_engine_destroy(e);
+    return 0;
 }
 
 int main(void)
@@ -252,7 +308,7 @@ int main(void)
     rb_stream *st;
     double *sa, *sb, *sc, *sd;
     double A, B, C, D;
-    int i;
+    int i, failed = 1;
     rb_u64 off;
     QueryPerformanceFrequency(&g_qpc);
     g_buf = (unsigned char *)malloc((size_t)REGION);
@@ -326,17 +382,17 @@ int main(void)
 
     /* cold sequential write: the live 63GB-through-4GB-cache workload shape */
     printf("\n=== cold sequential write (fresh chunks, no eviction vs eviction) ===\n");
-    run_cold(4ULL * 1024 * 1024 * 1024, 2ULL * 1024 * 1024 * 1024, "E 2GiB / 4GiB budget ");
-    run_cold(512ULL * 1024 * 1024,      2ULL * 1024 * 1024 * 1024, "F 2GiB / 512MiB budget");
+    if (run_cold(4ULL * 1024 * 1024 * 1024, 2ULL * 1024 * 1024 * 1024, "E 2GiB / 4GiB budget ")) goto done;
+    if (run_cold(512ULL * 1024 * 1024,      2ULL * 1024 * 1024 * 1024, "F 2GiB / 512MiB budget")) goto done;
 
     printf("\n=== allocation cost probe (16384 x 64KiB) ===\n");
-    probe_alloc();
+    if (probe_alloc()) goto done;
+    failed = run_read_hit();
 
-    run_read_hit();
-
+done:
     free(sa); free(sb); free(sc); free(sd);
     rb_stream_destroy(st);
     rb_engine_destroy(eng);
     free(g_buf);
-    return 0;
+    return failed;
 }

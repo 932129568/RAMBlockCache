@@ -24,6 +24,12 @@
 #include <stdatomic.h>
 #include <unistd.h>
 
+static void allocation_failed(const char *resource)
+{
+    fprintf(stderr, "FAIL: %s: %s allocation failed\n", __FILE__, resource);
+    exit(EXIT_FAILURE);
+}
+
 #define NW        12
 #define SHARD     (5ull*1024*1024)          /* 64KB 整除（80 块） */
 #define FILEA     ((rb_u64)NW*SHARD)        /* 阶段A 文件 60MB */
@@ -76,6 +82,7 @@ static void serve_miss(void*out,rb_u64 reqoff,size_t reqlen,
     int k; rb_u64 reqend=reqoff+reqlen;
     for(k=0;k<mc;k++){
         unsigned char*tmp=malloc(ms[k].len);
+        if (!tmp) allocation_failed("miss buffer");
         rb_u64 mend=ms[k].offset+ms[k].len,lo,hi;
         pthread_mutex_lock(&disk_mx);
         memcpy(tmp,g_disk+ms[k].offset,ms[k].len);
@@ -103,7 +110,9 @@ static void* workerA(void*p){
         rb_u64 off=lo0+span;
         if(len==0)continue;
         if(nrand(&seed)&1){
-            unsigned char*data=malloc(len); mkrand(data,len,&seed);
+            unsigned char*data=malloc(len);
+            if (!data) allocation_failed("write buffer");
+            mkrand(data,len,&seed);
             rb_direct_range dr[160]; int dc=0,k;
             rb_write(s,off,data,len,dr,&dc,160);
             pthread_mutex_lock(&disk_mx);
@@ -115,6 +124,7 @@ static void* workerA(void*p){
             free(data);
         } else {
             unsigned char*out=malloc(len);
+            if (!out) allocation_failed("read buffer");
             rb_direct_range ms[160]; int mc=0;
             int r=rb_read(s,off,out,len,ms,&mc,160);
             if(r==-2){ pthread_mutex_lock(&disk_mx);
@@ -146,6 +156,7 @@ static void* workerB(void*p){
         if(nrand(&seed)&1){
             /* 数据 = f(偏移)，与初值/其他线程完全一致，结果与交错无关 */
             unsigned char*data=malloc(len); rb_u64 q;
+            if (!data) allocation_failed("write buffer");
             for(q=0;q<len;q++)data[q]=fbyte(off+q);
             rb_direct_range dr[160]; int dc=0;
             rb_write(s,off,data,len,dr,&dc,160);
@@ -157,6 +168,7 @@ static void* workerB(void*p){
             free(data);
         } else {
             unsigned char*out=malloc(len);
+            if (!out) allocation_failed("read buffer");
             rb_direct_range ms[160]; int mc=0;
             int r=rb_read(s,off,out,len,ms,&mc,160);
             if(r==-2){ pthread_mutex_lock(&disk_mx);
@@ -219,7 +231,9 @@ static rb_engine* make_engine(void){
     cfg.max_merge_len=4*1024*1024;
     cfg.idle_reclaim_ms=4000;
     cfg.readback=rb_fn; cfg.writeback=wb_fn;
-    return rb_engine_create(&cfg);
+    rb_engine *engine = rb_engine_create(&cfg);
+    if (!engine) allocation_failed("cache engine");
+    return engine;
 }
 
 int main(void){
@@ -229,16 +243,19 @@ int main(void){
 
     g_eng=make_engine();
     g_disk=malloc(FILEA); g_shadow=malloc(FILEA);
-    if(!g_disk||!g_shadow){printf("oom\n");return 1;}
+    if (!g_disk || !g_shadow) allocation_failed("disk or shadow buffer");
 
     /* ---- 阶段A ---- */
     g_filesz=FILEA;
     { rb_u64 i; for(i=0;i<FILEA;i++){ g_disk[i]=fbyte(i); g_shadow[i]=g_disk[i]; } }
     g_st=rb_stream_create(g_eng,101);
+    if (!g_st) allocation_failed("cache stream");
     pthread_t wt[NW],bt[NBG]; Wa wa[NW]; int i;
     for(i=0;i<NW;i++){ wa[i].wid=i; wa[i].seed=0x1234+i*999; }
-    for(i=0;i<NBG;i++) pthread_create(&bt[i],NULL,bg,(void*)(unsigned long)(i+1));
-    for(i=0;i<NW;i++) pthread_create(&wt[i],NULL,workerA,&wa[i]);
+    for(i=0;i<NBG;i++)
+        if (pthread_create(&bt[i],NULL,bg,(void*)(unsigned long)(i+1)) != 0) allocation_failed("worker thread");
+    for(i=0;i<NW;i++)
+        if (pthread_create(&wt[i],NULL,workerA,&wa[i]) != 0) allocation_failed("worker thread");
     for(i=0;i<NW;i++) pthread_join(wt[i],NULL);
     atomic_store(&g_stop,1);
     for(i=0;i<NBG;i++) pthread_join(bt[i],NULL);
@@ -250,9 +267,12 @@ int main(void){
     g_filesz=FILEB;
     { rb_u64 i; for(i=0;i<FILEB;i++){ g_disk[i]=fbyte(i); g_shadow[i]=g_disk[i]; } }
     g_st=rb_stream_create(g_eng,202);
+    if (!g_st) allocation_failed("cache stream");
     pthread_t wb[NW],bb[NBG];
-    for(i=0;i<NBG;i++) pthread_create(&bb[i],NULL,bg,(void*)(unsigned long)(i+7));
-    for(i=0;i<NW;i++) pthread_create(&wb[i],NULL,workerB,(void*)(unsigned long)(i+3));
+    for(i=0;i<NBG;i++)
+        if (pthread_create(&bb[i],NULL,bg,(void*)(unsigned long)(i+7)) != 0) allocation_failed("worker thread");
+    for(i=0;i<NW;i++)
+        if (pthread_create(&wb[i],NULL,workerB,(void*)(unsigned long)(i+3)) != 0) allocation_failed("worker thread");
     for(i=0;i<NW;i++) pthread_join(wb[i],NULL);
     atomic_store(&g_stop,1);
     for(i=0;i<NBG;i++) pthread_join(bb[i],NULL);

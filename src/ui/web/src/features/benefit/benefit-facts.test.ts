@@ -62,6 +62,7 @@ describe('deriveBenefitVerdict', () => {
     expect(v.badge).toBe('有真实收益');
     expect(v.headline).toContain('100.0 MB');
     expect(v.detail).toContain('1,234');
-    expect(v.detail).toContain('按字节省下的磁盘读');
+    expect(v.detail).toContain('按命中字节统计');
+    expect(v.detail).not.toContain('寻道');
   });
 });

@@ -113,7 +113,7 @@ jobs:
       #     防不了「写了名字但没跑」。根治要么改成解析步骤结构、要么让门禁读
       #     build.ps1 的 $py 数组。已登记待办，不在本轮范围。
       # ═══════════════════════════════════════════════════════════════════════
-      - name: Gates (single source of truth: build.ps1 -Target gates)
+      - name: 'Gates (single source of truth: build.ps1 -Target gates)'
         shell: pwsh
         env:
           PYTHONIOENCODING: utf-8
@@ -236,3 +236,76 @@ jobs:
       # 「安装器源码改了却全绿」的空档（88 B-4）。
       - name: Build Setup installer (net8.0-windows)
         run: dotnet build src/ui/installer/RAMBlockCache.Setup/RAMBlockCache.Setup.csproj -c Release
+
+  native-runtime:
+    runs-on: windows-2025
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Locate MSVC and stage the WebView2 SDK
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $installation) { throw 'MSVC installation was not found.' }
+          $compilerRoot = Join-Path $installation 'VC\Tools\MSVC'
+          $compiler = Get-ChildItem -LiteralPath $compilerRoot -Directory |
+            Where-Object {
+              $_.Name -match '^\d+\.\d+\.\d+$' -and
+              (Test-Path -LiteralPath (Join-Path $_.FullName 'bin\Hostx64\x64\cl.exe') -PathType Leaf)
+            } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $compiler) { throw 'MSVC x64 compiler was not found.' }
+          "VCToolsInstallDir=$($compiler.FullName)" >> $env:GITHUB_ENV
+
+          $version = '1.0.4370.26'
+          $archive = Join-Path $env:RUNNER_TEMP 'webview2-sdk.zip'
+          $sdk = Join-Path $env:RUNNER_TEMP 'webview2-sdk'
+          $package = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$version/microsoft.web.webview2.$version.nupkg"
+          Invoke-WebRequest -Uri $package -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '1C0DACAC84B70109B3FD42F90C53A0BA942ABC3A87590D7A4E0CCD86E4A06CF4') {
+            throw 'The WebView2 SDK package hash did not match.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $sdk
+          "RBC_WEBVIEW2_SDK_DIR=$sdk" >> $env:GITHUB_ENV
+
+      - name: Test V13 Rust cache, C reference geometry and engine integration
+        shell: pwsh
+        run: |
+          ./build/build.ps1 -Target v13-core
+          . ./build/paths.ps1
+          Set-ToolchainEnv 'user'
+          cargo build --manifest-path src/core-rs/Cargo.toml --offline --release --features replay
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./src/core-rs/target/release/rbc-replay.exe ./tests/core/build/v13/test_v13_cache.exe 1
+
+      - name: Build and test the shipping Rust bridge
+        shell: pwsh
+        run: |
+          . ./build/paths.ps1
+          Set-ToolchainEnv user
+          ./build/build.ps1 -Target bridge-daemon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --offline --manifest-path src/bridge-daemon/Cargo.toml
+
+      - name: Build the shipping WebView2 host
+        shell: pwsh
+        run: ./build/build.ps1 -Target host-native-v11
+
+      - name: Build and test the native application prefetch tool
+        shell: pwsh
+        run: |
+          ./build/build.ps1 -Target app-prewarm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tests/e2e/native_app_prewarm.py src/tools/rbprewarm/build/rbprewarm.exe

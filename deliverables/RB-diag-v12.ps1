@@ -1,10 +1,11 @@
-﻿# [FIX 2026-12-11] Build, package and verify the same image before loading V12.
+# [FIX 2026-12-11] Build, package and verify the same image before loading V12.
 [CmdletBinding()]
 param(
     [ValidateSet('Baseline', 'Telemetry', 'Maintenance')]
     [string]$Profile = 'Baseline',
     [string]$PackageDir,
-    [switch]$StageOnly
+    [switch]$StageOnly,
+    [switch]$InstallOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,15 +13,22 @@ $ErrorActionPreference = 'Stop'
 if ($PackageDir) {
     $PackageDir = (Get-Item -LiteralPath $PackageDir).FullName
 }
+if ($InstallOnly -and (-not $PackageDir -or $StageOnly -or $Profile -ne 'Baseline')) {
+    throw '-InstallOnly requires an existing signed Baseline package and cannot be combined with -StageOnly.'
+}
 
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+$checkExistingPackage = $StageOnly -and $PackageDir
+if (-not $checkExistingPackage -and
+    -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Profile $Profile"
     if ($StageOnly) { $arguments += ' -StageOnly' }
+    if ($InstallOnly) { $arguments += ' -InstallOnly' }
     if ($PackageDir) { $arguments += " -PackageDir `"$PackageDir`"" }
     try {
-        $process = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs `
-            -ArgumentList $arguments -Wait -PassThru
+        $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $process = Start-Process -FilePath $windowsPowerShell -Verb RunAs `
+            -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
         exit $process.ExitCode
     } catch {
         Write-Error $_ -ErrorAction Continue
@@ -220,21 +228,26 @@ try {
             Assert-ReadyToInstall
             Assert-DeployedImage $expectedHash
         }
-        Write-Host "Loading verified V12 image $expectedHash with profile $Profile"
-        Invoke-Checked $fltmc @('load', $service)
+        if ($InstallOnly) {
+            Write-Host 'PASS: matching V12 image is installed and stopped.'
+        } else {
+            Write-Host "Loading verified V12 image $expectedHash with profile $Profile"
+            Invoke-Checked $fltmc @('load', $service)
 
-        $driver = Get-DriverState $service
-        if (-not $driver -or $driver.State -ne 'Running') { throw 'V12 service did not reach Running.' }
-        Assert-DeployedImage $expectedHash
-        Assert-ProfileOptions
+            $driver = Get-DriverState $service
+            if (-not $driver -or $driver.State -ne 'Running') { throw 'V12 service did not reach Running.' }
+            Assert-DeployedImage $expectedHash
+            Assert-ProfileOptions
 
-        $instances = & $fltmc instances -f $service
-        if ($LASTEXITCODE -ne 0) { throw "fltmc instances returned $LASTEXITCODE." }
-        $instances | ForEach-Object { Write-Host $_ }
-        if (-not ($instances -match "^\s*$service\s+.+?\s+$altitude\s")) {
-            throw "V12 has no attached instance at altitude $altitude."
+            $instances = & $fltmc instances -f $service
+            if ($LASTEXITCODE -ne 0) { throw "fltmc instances returned $LASTEXITCODE." }
+            $instances | ForEach-Object { Write-Host $_ }
+            # The per-filter table starts with an optional volume name, followed by altitude.
+            if (-not ($instances -match "^\s*(?:\S+\s+)?$altitude\s+\S")) {
+                throw "V12 has no attached instance at altitude $altitude."
+            }
+            Write-Host "PASS: matching V12 image is running with a $Profile instance attached."
         }
-        Write-Host "PASS: matching V12 image is running with a $Profile instance attached."
     }
     $result = 0
 } catch {

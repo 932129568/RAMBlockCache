@@ -117,7 +117,7 @@ const ZERO_BENEFIT: RbStats = {
   ReadHitBytes: 380 * MB,
 };
 
-function renderPage(stats: RbStats) {
+function renderPage(stats?: RbStats) {
   const qc = new QueryClient({
     defaultOptions: {
       queries: {
@@ -134,9 +134,8 @@ function renderPage(stats: RbStats) {
       },
     },
   });
-  qc.setQueryData(['rb', 'stats'], stats);
+  if (stats) qc.setQueryData(['rb', 'stats'], stats);
   qc.setQueryData(['rb', 'volumes'], VOLUMES);
-  qc.setQueryData(['rb', 'version'], VERSION);
   const Wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={qc}>{children}</QueryClientProvider>
   );
@@ -146,9 +145,7 @@ function renderPage(stats: RbStats) {
 beforeEach(() => {
   useDriverStore.setState({
     phase: 'online',
-    transport: {
-      getVersion: async () => ({ ok: true, value: VERSION }),
-    } as unknown as ReturnType<typeof useDriverStore.getState>['transport'],
+    version: VERSION,
   });
 });
 
@@ -157,6 +154,30 @@ afterEach(() => {
 });
 
 describe('StatusPage 三段驾驶舱结构', () => {
+  it('旧回包缺失压力和预算时明确标为未提供', () => {
+    const sample = { ...BASE, EffectiveCacheMB: 512 };
+    Reflect.deleteProperty(sample, 'PressureLevel');
+    Reflect.deleteProperty(sample, 'DynamicLimitMB');
+    renderPage(sample);
+    const text = screen.getByTestId('status-budget').textContent;
+    expect(text).toContain('动态预算未提供');
+    expect(text).toContain('压力档位未提供');
+    expect(text).not.toContain('undefined');
+  });
+
+  it('分片计数显示内核上报的累计字节数', () => {
+    renderPage({ ...BASE, StripeRead: [4096], StripeWrite: [1024] });
+    expect(screen.getByTitle(/#0 READ 4,096 字节/)).toBeTruthy();
+    expect(screen.getByTitle(/#0 WRITE 1,024 字节/)).toBeTruthy();
+  });
+
+  it.each(['offline', 'degraded'] as const)('未取得统计时，%s 停止显示加载占位', (phase) => {
+    useDriverStore.setState({ phase, version: null });
+    const view = renderPage();
+    expect(screen.getByText('驱动恢复连接后将显示统计。')).toBeTruthy();
+    expect(view.container.querySelector('[aria-busy]')).toBeNull();
+  });
+
   it('L1 首屏：左 4 栏结论卡（Tier 2）+ 右 8 栏 2×3 KPI（Tier 3）', () => {
     renderPage(ZERO_BENEFIT);
     const hero = screen.getByTestId('status-hero');

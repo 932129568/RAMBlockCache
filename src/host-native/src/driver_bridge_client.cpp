@@ -35,7 +35,8 @@ LoopbackSession& GetLoopbackSession() {
     return s;
 }
 
-std::string HttpGetLoopback(const wchar_t* path, uint32_t timeoutMs, DWORD* outStatus) {
+std::string HttpGetLoopback(const wchar_t* path, uint32_t timeoutMs, DWORD* outStatus,
+                            bool readBody = true) {
     if (outStatus) *outStatus = 0;
     auto& sess = GetLoopbackSession();
     std::lock_guard<std::mutex> lock(sess.mu);
@@ -60,7 +61,7 @@ std::string HttpGetLoopback(const wchar_t* path, uint32_t timeoutMs, DWORD* outS
             if (outStatus) *outStatus = statusCode;
         }
         DWORD avail = 0;
-        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+        while (readBody && WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
             std::vector<char> chunk(avail);
             DWORD readBytes = 0;
             if (WinHttpReadData(hRequest, chunk.data(), avail, &readBytes) && readBytes > 0) {
@@ -75,10 +76,13 @@ std::string HttpGetLoopback(const wchar_t* path, uint32_t timeoutMs, DWORD* outS
 }
 } // namespace
 
-bool DriverBridgeClient::PingHealth(uint32_t timeoutMs) {
+bool DriverBridgeClient::PingReady(uint32_t timeoutMs) {
     DWORD status = 0;
-    HttpGetLoopback(L"/api/health", timeoutMs, &status);
-    return (status == 200);
+    HttpGetLoopback(L"/api/ready", timeoutMs, &status, false);
+    if (status == 404) {
+        HttpGetLoopback(L"/api/health", timeoutMs, &status, false);
+    }
+    return status == 200;
 }
 
 std::string DriverBridgeClient::GetStatusJson(uint32_t timeoutMs) {

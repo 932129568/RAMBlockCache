@@ -2,13 +2,16 @@
  * RAMBlockCache V12 FltMgr Minifilter read cache and write-through path.
  */
 #include "rb_flt_common.h"
+#include "../core/read_plan.h"
 
 static BOOLEAN RbFltStreamActive(PRB_FLT_STREAM_CTX sctx)
 {
-    return InterlockedCompareExchange(&g_RbFlt.Unloading, 0, 0) == 0 &&
-           InterlockedCompareExchange(&g_RbFlt.LowMemActive, 0, 0) == 0 &&
+    /* These gates are sampled repeatedly on the read path. Writers publish
+       changes atomically; readers only need acquire loads of the shared flags. */
+    return ReadAcquire(&g_RbFlt.Unloading) == 0 &&
+           ReadAcquire(&g_RbFlt.LowMemActive) == 0 &&
            g_RbFlt.ReadEnabledDefault &&
-           InterlockedCompareExchange(&sctx->State, 0, 0) == RB_FLT_STREAM_ACTIVE_CACHED;
+           ReadAcquire(&sctx->State) == RB_FLT_STREAM_ACTIVE_CACHED;
 }
 
 static BOOLEAN RbFltReadEligible(PRB_FLT_STREAM_CTX sctx, PFILE_OBJECT fileObject)
@@ -30,7 +33,7 @@ static PVOID RbFltMapReadBuffer(PFLT_CALLBACK_DATA Data, ULONG Length)
 
 static VOID RbFltReleaseFill(PRB_FLT_READ_FILL_CTX fill)
 {
-    ExFreeToNPagedLookasideList(&g_RbFlt.FastIoBufLa, fill->TmpBuf);
+    ExFreeToNPagedLookasideList(fill->StageList, fill->TmpBuf);
     InterlockedAdd(&g_RbFlt.FillInFlightBytes, -(LONG)RB_FLT_FASTIO_MAX_LEN);
     FltReleaseContext(fill->StreamCtx);
     ExFreeToNPagedLookasideList(&g_RbFlt.FillCtxLa, fill);
@@ -46,8 +49,8 @@ static VOID NTAPI RbFltFillWorker(
     UNREFERENCED_PARAMETER(FltObject);
 
     if (RbFltStreamActive(sctx)) {
-        rb_read_commit_gen(sctx->Stream, (rb_u64)fill->Offset,
-                           fill->TmpBuf, (size_t)fill->Len, fill->Gen);
+        rb_read_commit_gen(sctx->Stream, (rb_u64)fill->FillOffset,
+                           fill->TmpBuf, (size_t)fill->FillLength, fill->Gen);
     }
 
     RbFltReleaseFill(fill);
@@ -107,12 +110,17 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
 {
     PRB_FLT_STREAM_CTX sctx = NULL;
     PRB_FLT_READ_FILL_CTX fill;
+    RB_FLT_CPU_SLOT *stats;
+    size_t fillPrefix;
+    size_t fillLength;
     PFILE_OBJECT fileObject = FltObjects->FileObject;
     ULONG len;
     LONGLONG off;
     PVOID originalBuffer;
     PVOID buffer;
     PVOID stage;
+    PNPAGED_LOOKASIDE_LIST stageList;
+    RB_FLT_STAGE_CLASS stageClass;
     PMDL mdl;
 
     *CompletionContext = NULL;
@@ -126,21 +134,27 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
         KeGetCurrentIrql() > APC_LEVEL || !g_RbFlt.ReadEnabledDefault ||
         !fileObject || !FlagOn(fileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING) ||
         FlagOn(fileObject->Flags, FO_SYNCHRONOUS_IO | FO_CLEANUP_COMPLETE)) {
+        RbFltCountAdmission(RbFltDiagReadFlags);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
     len = Data->Iopb->Parameters.Read.Length;
     off = Data->Iopb->Parameters.Read.ByteOffset.QuadPart;
     if (len == 0 || len > RB_FLT_FASTIO_MAX_LEN || off < 0 ||
-        off > MAXLONGLONG - (LONGLONG)len ||
-        !NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, fileObject,
-                                        (PFLT_CONTEXT *)&sctx))) {
+        off > MAXLONGLONG - (LONGLONG)len) {
+        RbFltCountAdmission(RbFltDiagReadRange);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (!NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, fileObject,
+                                       (PFLT_CONTEXT *)&sctx))) {
+        RbFltCountAdmission(RbFltDiagReadContext);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
     if (!RbFltReadEligible(sctx, fileObject) ||
         (ULONG64)off % sctx->SectorSize != 0 || len % sctx->SectorSize != 0 ||
         off + len > sctx->KnownFileSize) {
+        RbFltCountAdmission(RbFltDiagReadStream);
         FltReleaseContext(sctx);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
@@ -149,42 +163,65 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
     originalBuffer = mdl ? MmGetMdlVirtualAddress(mdl) : Data->Iopb->Parameters.Read.ReadBuffer;
     if (!originalBuffer || ((ULONG_PTR)originalBuffer & sctx->AlignmentMask) != 0 ||
         (!mdl && !NT_SUCCESS(FltLockUserBuffer(Data)))) {
+        RbFltCountAdmission(RbFltDiagReadBuffer);
         FltReleaseContext(sctx);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
     buffer = RbFltMapReadBuffer(Data, len);
     if (!buffer) {
+        RbFltCountAdmission(RbFltDiagReadBuffer);
         FltReleaseContext(sctx);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    InterlockedIncrement64(&g_RbFlt.ReadRequests);
+    stats = &g_RbFlt.CpuSlots[RbFltCpuIdx()];
+    InterlockedIncrement64(&stats->ReadRequests);
     if (InterlockedAdd(&g_RbFlt.FillInFlightBytes, (LONG)RB_FLT_FASTIO_MAX_LEN) >
             (LONG)RB_FLT_FILL_POOL_CAP) {
         InterlockedAdd(&g_RbFlt.FillInFlightBytes, -(LONG)RB_FLT_FASTIO_MAX_LEN);
         FltReleaseContext(sctx);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-    stage = ExAllocateFromNPagedLookasideList(&g_RbFlt.FastIoBufLa);
+    if (len <= RB_FLT_STAGE_SMALL) {
+        stageClass = RbFltStageSmall;
+    } else if (len <= RB_FLT_STAGE_MEDIUM) {
+        stageClass = RbFltStageMedium;
+    } else {
+        stageClass = RbFltStageLarge;
+    }
+    stageList = &g_RbFlt.ReadStageLa[stageClass];
+    stage = ExAllocateFromNPagedLookasideList(stageList);
+    /* Baseline has no maintenance thread. Age only on eligible reads, in ms. */
+    rb_engine_observe_time(g_RbFlt.Engine, KeQueryInterruptTime() / 10000ULL);
     if (stage && RbFltReadEligible(sctx, fileObject) &&
         rb_read_try_cache(sctx->Stream, (rb_u64)off, stage, (size_t)len) &&
         RbFltReadEligible(sctx, fileObject)) {
         RtlCopyMemory(buffer, stage, len);
-        ExFreeToNPagedLookasideList(&g_RbFlt.FastIoBufLa, stage);
+        ExFreeToNPagedLookasideList(stageList, stage);
         InterlockedAdd(&g_RbFlt.FillInFlightBytes, -(LONG)RB_FLT_FASTIO_MAX_LEN);
         FltReleaseContext(sctx);
-        InterlockedIncrement64(&g_RbFlt.L1Hits);
-        InterlockedAdd64(&g_RbFlt.L1HitBytes, (LONG64)len);
+        InterlockedIncrement64(&stats->L1Hits);
+        InterlockedAdd64(&stats->L1HitBytes, (LONG64)len);
         Data->IoStatus.Status = STATUS_SUCCESS;
         Data->IoStatus.Information = len;
         return FLT_PREOP_COMPLETE;
     }
 
-    fill = stage && RbFltReadEligible(sctx, fileObject)
-        ? ExAllocateFromNPagedLookasideList(&g_RbFlt.FillCtxLa) : NULL;
+    /* Even a partial-block request can hit, but the fill worker only commits
+     * fully covered blocks. Leave a miss with no whole block to the filesystem. */
+    fill = NULL;
+    if (stage && RbFltReadEligible(sctx, fileObject)) {
+        fillLength = rb_read_full_blocks((rb_u64)off, len,
+                                        rb_engine_block_size(g_RbFlt.Engine), &fillPrefix);
+        if (fillLength != 0) {
+            fill = ExAllocateFromNPagedLookasideList(&g_RbFlt.FillCtxLa);
+        } else {
+            RbFltCountAdmission(RbFltDiagReadNoFullBlock);
+        }
+    }
     if (!fill) {
         if (stage) {
-            ExFreeToNPagedLookasideList(&g_RbFlt.FastIoBufLa, stage);
+            ExFreeToNPagedLookasideList(stageList, stage);
         }
         InterlockedAdd(&g_RbFlt.FillInFlightBytes, -(LONG)RB_FLT_FASTIO_MAX_LEN);
         FltReleaseContext(sctx);
@@ -193,9 +230,12 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
 
     fill->StreamCtx = sctx;
     fill->Gen       = rb_stream_view_gen(sctx->Stream);
-    fill->Offset    = off;
-    fill->Len       = len;
+    fill->FillOffset = off + (LONGLONG)fillPrefix;
+    fill->ReadLength = len;
+    fill->FillPrefix = (ULONG)fillPrefix;
+    fill->FillLength = (ULONG)fillLength;
     fill->TmpBuf    = stage;
+    fill->StageList = stageList;
     *CompletionContext = fill;
     return FLT_PREOP_SUCCESS_WITH_CALLBACK;
 }
@@ -208,13 +248,13 @@ FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostRead(
 
     if (fill && !FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING) &&
         NT_SUCCESS(Data->IoStatus.Status) &&
-        Data->IoStatus.Information == (ULONG_PTR)fill->Len &&
+        Data->IoStatus.Information == (ULONG_PTR)fill->ReadLength &&
         RbFltStreamActive(fill->StreamCtx)) {
-        PVOID buffer = RbFltMapReadBuffer(Data, fill->Len);
+        PVOID buffer = RbFltMapReadBuffer(Data, fill->ReadLength);
         if (buffer) {
             PFLT_GENERIC_WORKITEM workItem = FltAllocateGenericWorkItem();
             if (workItem) {
-                RtlCopyMemory(fill->TmpBuf, buffer, fill->Len);
+                RtlCopyMemory(fill->TmpBuf, (PUCHAR)buffer + fill->FillPrefix, fill->FillLength);
                 if (NT_SUCCESS(FltQueueGenericWorkItem(workItem, FltObjects->Instance,
                                                        RbFltFillWorker,
                                                        DelayedWorkQueue, fill))) {

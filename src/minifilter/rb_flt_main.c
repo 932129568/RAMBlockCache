@@ -5,6 +5,35 @@
 
 RB_FLT_GLOB g_RbFlt = { 0 };
 static HANDLE g_MaintenanceThread;
+
+static VOID RbFltInitializeReadPools(VOID)
+{
+    static const struct {
+        SIZE_T Size;
+        ULONG Tag;
+    } stages[] = {
+        { RB_FLT_STAGE_SMALL, '4sBR' },
+        { RB_FLT_STAGE_MEDIUM, 'MsBR' },
+        { RB_FLT_FASTIO_MAX_LEN, 'LsBR' }
+    };
+    C_ASSERT(RTL_NUMBER_OF(stages) == RbFltStageCount);
+
+    ExInitializeNPagedLookasideList(&g_RbFlt.FillCtxLa, NULL, NULL, 0,
+                                   sizeof(RB_FLT_READ_FILL_CTX), RB_FLT_POOL_TAG, 0);
+    for (ULONG index = 0; index < RbFltStageCount; ++index) {
+        ExInitializeNPagedLookasideList(&g_RbFlt.ReadStageLa[index], NULL, NULL, 0,
+                                       stages[index].Size, stages[index].Tag, 0);
+    }
+}
+
+static VOID RbFltDeleteReadPools(VOID)
+{
+    for (ULONG index = 0; index < RbFltStageCount; ++index) {
+        ExDeleteNPagedLookasideList(&g_RbFlt.ReadStageLa[index]);
+    }
+    ExDeleteNPagedLookasideList(&g_RbFlt.FillCtxLa);
+}
+
 typedef NTSTATUS (NTAPI *RB_FLT_CREATE_SYSTEM_THREAD)(
     PVOID IoObject, PHANDLE ThreadHandle, ACCESS_MASK DesiredAccess,
     POBJECT_ATTRIBUTES ObjectAttributes, HANDLE ProcessHandle,
@@ -141,7 +170,13 @@ static NTSTATUS FLTAPI RbFltInstanceSetup(
 {
     PRB_FLT_INSTANCE_CTX ictx = NULL;
     NTSTATUS st;
+#ifdef RB_V13_LAB
+    if (!FlagOn(Flags, FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT)) {
+        return STATUS_FLT_DO_NOT_ATTACH;
+    }
+#else
     UNREFERENCED_PARAMETER(Flags);
+#endif
 
     if (VolumeDeviceType != FILE_DEVICE_DISK_FILE_SYSTEM) {
         return STATUS_FLT_DO_NOT_ATTACH;
@@ -211,8 +246,7 @@ static NTSTATUS FLTAPI RbFltUnload(FLT_FILTER_UNLOAD_FLAGS Flags)
         rb_engine_destroy(g_RbFlt.Engine);
         g_RbFlt.Engine = NULL;
     }
-    ExDeleteNPagedLookasideList(&g_RbFlt.FastIoBufLa);
-    ExDeleteNPagedLookasideList(&g_RbFlt.FillCtxLa);
+    RbFltDeleteReadPools();
     return STATUS_SUCCESS;
 }
 
@@ -224,10 +258,11 @@ static const FLT_CONTEXT_REGISTRATION g_FltContexts[] = {
     { FLT_CONTEXT_END }
 };
 
-static const FLT_OPERATION_REGISTRATION g_FltCallbacks[] = {
-    { IRP_MJ_CREATE, 0, RbFltPreCreate, RbFltPostCreate },
-    { IRP_MJ_READ, 0, RbFltPreRead, RbFltPostRead },
-    { IRP_MJ_WRITE, 0, RbFltPreWrite, NULL },
+static FLT_OPERATION_REGISTRATION g_FltCallbacks[] = {
+    /* Admission inspects completed opens. Paging reads and writes pass through. */
+    { IRP_MJ_CREATE, 0, NULL, RbFltPostCreate },
+    { IRP_MJ_READ, FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, RbFltPreRead, RbFltPostRead },
+    { IRP_MJ_WRITE, FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, RbFltPreWrite, NULL },
     { IRP_MJ_FLUSH_BUFFERS, 0, RbFltPreFlush, NULL },
     { IRP_MJ_SET_INFORMATION, 0, RbFltPreSetInfo, NULL },
     { IRP_MJ_LOCK_CONTROL, 0, RbFltPreLockControl, NULL },
@@ -256,6 +291,7 @@ static const FLT_REGISTRATION g_FltRegistration = {
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     NTSTATUS st;
+    const BOOLEAN enableTelemetry = RbFltOptionEnabled(RegistryPath, L"EnableTelemetry");
     /* [FIX 2026-12-06 338-compile] rb_engine_cfg -> rb_config（cache.h:73 的真实类型）。 */
     rb_config ecfg;
 
@@ -270,10 +306,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     g_RbFlt.L2Enabled           = FALSE;
 
     KeInitializeEvent(&g_RbFlt.FlushStop, NotificationEvent, FALSE);
-    ExInitializeNPagedLookasideList(&g_RbFlt.FillCtxLa, NULL, NULL, 0,
-                                    sizeof(RB_FLT_READ_FILL_CTX), RB_FLT_POOL_TAG, 0);
-    ExInitializeNPagedLookasideList(&g_RbFlt.FastIoBufLa, NULL, NULL, 0,
-                                    RB_FLT_FASTIO_MAX_LEN, RB_FLT_POOL_TAG, 0);
+    RbFltInitializeReadPools();
     RtlZeroMemory(&ecfg, sizeof(ecfg));
     ecfg.max_bytes   = (rb_u64)g_RbFlt.CacheSizeMB << 20;
     ecfg.block_size  = g_RbFlt.BlockSize;
@@ -283,17 +316,26 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ecfg.user_ctx    = NULL;
     g_RbFlt.Engine   = rb_engine_create(&ecfg);
     if (!g_RbFlt.Engine) {
-        ExDeleteNPagedLookasideList(&g_RbFlt.FastIoBufLa);
-        ExDeleteNPagedLookasideList(&g_RbFlt.FillCtxLa);
+        RbFltDeleteReadPools();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    /* [FIX 2026-12-13] Cached reads and Fast I/O cannot enter this L1. The
+     * telemetry profile still sees their rejections for workload analysis. */
+    if (!enableTelemetry) {
+        for (PFLT_OPERATION_REGISTRATION callback = g_FltCallbacks;
+             callback->MajorFunction != IRP_MJ_OPERATION_END; ++callback) {
+            if (callback->MajorFunction == IRP_MJ_READ) {
+                callback->Flags |= FLTFL_OPERATION_REGISTRATION_SKIP_CACHED_IO;
+            }
+        }
+    }
     st = FltRegisterFilter(DriverObject, &g_FltRegistration, &g_RbFlt.Filter);
     if (!NT_SUCCESS(st)) {
         goto fail;
     }
 
-    if (RbFltOptionEnabled(RegistryPath, L"EnableTelemetry")) {
+    if (enableTelemetry) {
         st = RbFltPortInit();
         if (!NT_SUCCESS(st)) {
             goto fail;
@@ -323,8 +365,7 @@ fail:
     }
     rb_engine_destroy(g_RbFlt.Engine);
     g_RbFlt.Engine = NULL;
-    ExDeleteNPagedLookasideList(&g_RbFlt.FastIoBufLa);
-    ExDeleteNPagedLookasideList(&g_RbFlt.FillCtxLa);
+    RbFltDeleteReadPools();
     return st;
 }
 

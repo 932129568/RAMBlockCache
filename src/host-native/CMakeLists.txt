@@ -29,12 +29,29 @@ target_include_directories(RAMBlockCacheHost PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-if(EXISTS "${WEBVIEW2_SDK_DIR}/build/native/include/WebView2.h")
-    target_include_directories(RAMBlockCacheHost PRIVATE "${WEBVIEW2_SDK_DIR}/build/native/include")
-    target_compile_definitions(RAMBlockCacheHost PRIVATE RBC_HAS_WEBVIEW2_SDK=1)
-    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-        target_link_libraries(RAMBlockCacheHost PRIVATE "${WEBVIEW2_SDK_DIR}/build/native/x64/WebView2LoaderStatic.lib")
-    endif()
+set(WEBVIEW2_INCLUDE_DIR "${WEBVIEW2_SDK_DIR}/build/native/include")
+if(NOT EXISTS "${WEBVIEW2_INCLUDE_DIR}/WebView2.h")
+    message(FATAL_ERROR "WebView2 SDK headers missing. Set WEBVIEW2_SDK_DIR to the extracted Microsoft.Web.WebView2 package.")
+endif()
+target_include_directories(RAMBlockCacheHost PRIVATE "${WEBVIEW2_INCLUDE_DIR}")
+
+if(CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64" OR
+   (NOT CMAKE_VS_PLATFORM_NAME AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$"))
+    set(WEBVIEW2_ARCH arm64)
+elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(WEBVIEW2_ARCH x64)
+else()
+    set(WEBVIEW2_ARCH x86)
+endif()
+set(WEBVIEW2_LOADER_DIR "${WEBVIEW2_SDK_DIR}/build/native/${WEBVIEW2_ARCH}")
+if(EXISTS "${WEBVIEW2_LOADER_DIR}/WebView2LoaderStatic.lib")
+    target_compile_definitions(RAMBlockCacheHost PRIVATE RBC_WEBVIEW2_STATIC_LOADER=1)
+    target_link_libraries(RAMBlockCacheHost PRIVATE "${WEBVIEW2_LOADER_DIR}/WebView2LoaderStatic.lib" advapi32 psapi version)
+elseif(EXISTS "${WEBVIEW2_LOADER_DIR}/WebView2Loader.dll")
+    add_custom_command(TARGET RAMBlockCacheHost POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WEBVIEW2_LOADER_DIR}/WebView2Loader.dll" "$<TARGET_FILE_DIR:RAMBlockCacheHost>"
+        VERBATIM
+    )
 endif()
 
 target_link_libraries(RAMBlockCacheHost PRIVATE

@@ -10,6 +10,32 @@
     <meta name="color-scheme" content="light" />
     <meta name="theme-color" content="#f3f5f9" />
     <title>RAMBlockCache 控制台</title>
+    <script>
+      // Installed before Vite's module tag. Only a failed entry can interrupt boot.
+      window.addEventListener('error', function onEntryError(event) {
+        const tag = event.target;
+        if (!(tag instanceof HTMLScriptElement) || tag.type !== 'module' ||
+            tag !== document.querySelector('script[type="module"][src]')) return;
+        window.removeEventListener('error', onEntryError, true);
+        function showFailure() {
+          const status = document.querySelector('.rbc-boot-placeholder [role="status"]');
+          if (!status) return;
+          status.textContent = '控制台加载失败，请检查本地服务后重试。';
+          const reload = document.createElement('button');
+          reload.type = 'button';
+          reload.textContent = '重新加载';
+          reload.addEventListener('click', () => location.reload());
+          status.after(reload);
+          window.chrome?.webview?.postMessage('rbc-entry-failed');
+        }
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', showFailure, { once: true });
+        } else {
+          showFailure();
+        }
+      }, true);
+    </script>
+    <link rel="preload" href="/rb/v12/status" as="fetch" crossorigin="anonymous" />
     <!-- 首帧防闪：样式与 JS 之间约 1 帧的空白期会用 UA 默认白底+黑字，
          与 --rbc-bg-app (#f3f5f9) 和渐变背景不一致，表现为"闪一下"。 
          这里用与令牌同源的底色铺底，JS 挂载后由 .rbc-app-bg 接管。 -->
@@ -18,6 +44,34 @@
       body {
         margin: 0;
         background: #f3f5f9;
+      }
+      .rbc-boot-placeholder {
+        min-height: 100vh;
+        min-height: 100dvh;
+        box-sizing: border-box;
+        display: grid;
+        place-content: center;
+        padding: 24px;
+        color: #17233c;
+        background: radial-gradient(ellipse at top, #e0efef, transparent 65%), #f3f5f9;
+        font: 1rem "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      }
+      .rbc-boot-placeholder strong { font-size: 1.3rem; }
+      .rbc-boot-placeholder p { margin: .5rem 0 0; color: #4d6072; }
+      .rbc-boot-placeholder button {
+        margin-top: 1rem;
+        justify-self: start;
+        padding: .55rem 1rem;
+        font: inherit;
+        color: white;
+        background: #006b62;
+        border: 1px solid transparent;
+        border-radius: .5rem;
+        cursor: pointer;
+      }
+      @media (forced-colors: active) {
+        .rbc-boot-placeholder { color: CanvasText; background: Canvas; }
+        .rbc-boot-placeholder p { color: CanvasText; }
       }
       /* 减弱动效偏好下也保证首帧无动画（此段为内联，先于 tokens.css 生效） */
       @media (prefers-reduced-motion: reduce) {
@@ -29,7 +83,16 @@
     </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="rbc-boot-placeholder">
+        <strong>RAMBlockCache</strong>
+        <p role="status">正在确认驱动版本…</p>
+      </div>
+    </div>
+    <noscript>
+      <style>.rbc-boot-placeholder [role="status"] { display: none; }</style>
+      <p>此控制台需要启用 JavaScript。</p>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

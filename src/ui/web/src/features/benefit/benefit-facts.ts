@@ -11,6 +11,7 @@
  */
 
 import type { RbStats } from '@protocol/types';
+import { localTime } from '@lib/time';
 
 export type BenefitTone = 'ok' | 'warn' | 'neutral';
 
@@ -26,7 +27,7 @@ export function fmtMB(bytes: number): string {
 }
 
 export function fmtTime(t: number): string {
-  return new Date(t).toLocaleTimeString('zh-CN', { hour12: false });
+  return localTime(new Date(t));
 }
 
 /** 字节命中率（%）。ReadBytes<=0 时返回 null —— 0 分母不是 0% 命中。 */
@@ -69,6 +70,6 @@ export function deriveBenefitVerdict(stats: RbStats | undefined): BenefitVerdict
     tone: 'ok',
     badge: '有真实收益',
     headline: `本次开机已读 ${fmtMB(stats.ReadBytes)} MB，其中 ${fmtMB(stats.ReadHitBytes)} MB 直接来自内存。`,
-    detail: `相当于替这块盘省掉 ${stats.ReadHit.toLocaleString('zh-CN')} 次读寻道（按字节省下的磁盘读计，不是按次数）。`,
+    detail: `命中读请求 ${stats.ReadHit.toLocaleString('zh-CN')} 次。节省的读盘量按命中字节统计。`,
   };
 }

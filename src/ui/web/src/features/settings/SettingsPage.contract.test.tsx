@@ -32,12 +32,14 @@
 // 就被迫回答「新字段归哪一类」—— 而不是让它悄悄不出现在界面上。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import type { RbConfig } from '@protocol/types';
 import SettingsPage from './SettingsPage';
 import { useDriverStore } from '@state/driver-store';
+import { useConfirm } from '@state/confirm-store';
+import { v12StatusQueryKey } from '../../bridge/v12-status';
 
 /** 一份「驱动原文」：全部 24 字段齐备，避免回读 diff 把缺失当漂移。 */
 const FULL_CFG: RbConfig = {
@@ -178,7 +180,7 @@ const renderPage = () => {
   const Wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={qc}>{children}</QueryClientProvider>
   );
-  return render(<SettingsPage />, { wrapper: Wrapper });
+  return { ...render(<SettingsPage />, { wrapper: Wrapper }), qc };
 };
 
 beforeEach(() => {
@@ -188,7 +190,75 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  useConfirm.getState().answer(false);
+  useDriverStore.setState(useDriverStore.getInitialState());
   vi.unstubAllGlobals();
+});
+
+it.each([
+  'none',
+  'different field',
+  'revert submitted field',
+  'applied receipt',
+  'rejected write',
+] as const)('confirms settings and preserves edits made during save (%s)', async (editWhileSaving) => {
+  const read = (value: RbConfig) => ({ ok: true as const, value });
+  let resolveOldPoll!: (result: ReturnType<typeof read>) => void;
+  let resolveReadback!: (result: ReturnType<typeof read>) => void;
+  const beforeWrite = new Promise<ReturnType<typeof read>>((resolve) => { resolveOldPoll = resolve; });
+  const afterWrite = new Promise<ReturnType<typeof read>>((resolve) => { resolveReadback = resolve; });
+  const revert = editWhileSaving === 'revert submitted field';
+  const hasReceipt = editWhileSaving === 'applied receipt';
+  const rejected = editWhileSaving === 'rejected write';
+  const applied = revert
+    ? { ...FULL_CFG, BlockSize: 32768 }
+    : { ...FULL_CFG, WriteCacheEnabled: 0, AutoMemory: 0, CacheSizeMB: 512 };
+  const getConfig = vi.fn(async () => read(applied))
+    .mockResolvedValueOnce(read(FULL_CFG))
+    .mockImplementationOnce(() => beforeWrite)
+    .mockImplementationOnce(() => afterWrite);
+  const setConfig = vi.fn(async (_value: RbConfig) => rejected
+    ? { ok: false as const, error: { code: 'NT_STATUS' as const, message: '驱动拒绝切换' } }
+    : { ok: true as const, value: hasReceipt ? applied : undefined });
+  useDriverStore.setState(({ transport }) => ({
+    phase: 'online',
+    version: {
+      ProtocolVersion: 9, Major: 11, Minor: 0, Build: 300, IsBlockFilter: 1,
+      Reserved: 0, DriverFlags: 0, Name: 'RAMBlockCache', TestSigned: 0, Reserved2: 0, Signer: '',
+    },
+    transport: { ...transport, getConfig, setConfig },
+  }));
+
+  const { container, qc } = renderPage();
+  qc.setQueryDefaults(v12StatusQueryKey, { gcTime: Infinity });
+  qc.setQueryData(v12StatusQueryKey, { state: 'inactive' });
+  const configKey = ['rb', 'config'] as const;
+  const apply = await screen.findByRole<HTMLButtonElement>('button', { name: '应用' });
+  const blockSize = container.querySelector<HTMLSelectElement>('select[name="BlockSize"]')!;
+  act(() => { void qc.refetchQueries({ queryKey: configKey }); });
+  expect(getConfig).toHaveBeenCalledTimes(2);
+  expect(apply.disabled).toBe(true);
+  if (revert) fireEvent.change(blockSize, { target: { value: '32768' } });
+  else fireEvent.click(screen.getByRole('button', { name: '低内存省电 (512MB)' }));
+  expect(setConfig).not.toHaveBeenCalled();
+  expect(apply.disabled).toBe(false);
+  fireEvent.click(apply);
+  await waitFor(() => expect(useConfirm.getState().open).toBe(true));
+  await act(async () => { useConfirm.getState().answer(true); });
+  expect(setConfig).toHaveBeenCalledExactlyOnceWith(applied);
+  const expectedReads = hasReceipt ? 2 : 3;
+  expect(getConfig).toHaveBeenCalledTimes(expectedReads);
+  const latestBlock = editWhileSaving === 'different field' ? '32768' : '65536';
+  const edited = revert || editWhileSaving === 'different field';
+  if (edited) fireEvent.change(blockSize, { target: { value: latestBlock } });
+  const driverConfig = rejected ? FULL_CFG : applied;
+  await act(async () => { resolveReadback(read(driverConfig)); });
+  await screen.findByText(rejected ? /保存失败.*驱动拒绝切换/ : /驱动配置与请求一致/);
+  expect(getConfig).toHaveBeenCalledTimes(expectedReads);
+  await act(async () => { resolveOldPoll(read(FULL_CFG)); });
+  expect(qc.getQueryData(configKey)).toEqual(driverConfig);
+  expect(blockSize.value).toBe(latestBlock);
+  expect(apply.disabled).toBe(!edited && !rejected);
 });
 
 /** 字段绑定存在性：register 产物是 [name]，Controller 产物是含字段名的 aria-label。 */

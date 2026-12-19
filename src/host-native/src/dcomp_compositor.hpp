@@ -19,7 +19,7 @@ public:
     void SetCaptureExclusion(bool excludeSelf);
     bool IsCaptureExcluded() const noexcept { return captureExcluded_; }
 
-    bool BeginFrame(ID3D11RenderTargetView** outRtv);
+    ID3D11RenderTargetView* GetRenderTarget() const noexcept { return rtv_.Get(); }
     void EndFrameAndPresent(bool syncIntervalZero);
 
     ID3D11Device* GetDevice() const noexcept { return device_.Get(); }

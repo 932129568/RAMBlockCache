@@ -68,7 +68,7 @@ export interface RbTransport {
   getEvents(query: RbEventQuery): Promise<Result<RbEventList>>;
   getLog(): Promise<Result<RbLogList>>;
 
-  setConfig(input: RbConfig): Promise<Result<void>>;
+  setConfig(input: RbConfig): Promise<Result<RbConfig | undefined>>;
   setVolume(input: RbVolumeSet): Promise<Result<void>>;
   attachVolume(input: RbVolumeAttach): Promise<Result<void>>;
   invalidateRange(input: RbInvalidateRange): Promise<Result<void>>;

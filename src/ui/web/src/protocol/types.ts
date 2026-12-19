@@ -31,6 +31,9 @@ export type { RbConfig };
 /* ============================ 统计 ============================ */
 
 export interface RbStats {
+  /** Optional bridge metadata, outside the driver's packed RB_STATS structure. */
+  BridgeClockId?: string;
+  BridgeSampleUs?: number;
   ReadReq: number;
   ReadHit: number;
   ReadBytes: number;

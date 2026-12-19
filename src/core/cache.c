@@ -8,6 +8,12 @@
  */
 #include "cache_internal.h"
 
+rb_u64 rb_engine_observe_time(rb_engine *eng, rb_u64 now_ms)
+{
+    /* At most eight successful global clock writes per second per engine. */
+    return eng ? rb_time_advance(&eng->now_ms, now_ms, 125) : 0;
+}
+
 
 /* [142] 文件级状态唯一定义（cache_internal.h 中为 extern） */
 #ifdef RB_KERNEL_BUILD
@@ -63,7 +69,7 @@ struct rb_chunk *chunk_create(rb_stream *s, rb_u64 start)
     memset(c->data,0xA5,(size_t)eng->chunk_size);   /* debug: expose uninit reads */
 #endif
     c->start=start;
-    c->last_access=RB_ALOAD64(&eng->now_ms);
+    c->last_access=rb_time_read(&eng->now_ms);
     c->epoch=RB_AADD64(&eng->chunk_epoch,1)+1;
     /* [FIX 2026-11-02] 原"锁外先发布一次"残留与下方锁内发布叠加会产生
      * 自环哈希链（c->hash_next==c）→ chunk_lookup 死循环。发布只允许出现在
@@ -162,11 +168,9 @@ rb_u64 chunk_destroy(rb_stream *s, struct rb_chunk *c, int count_lost)
 }
 void lru_touch(rb_stream *s, struct rb_chunk *c)
 {
-    /* [FIX R2-W12] last_access 为单写者（持 stripe 锁的命中路径）多数读者，
-     * x64 8 字节对齐普通 mov 即原子——原 InterlockedExchange64 (LOCK XCHG)
-     * 每命中一次缓存行 RFO，热块读放大时 ping-pong 明显。降为 volatile 写。 */
-    (void)s;
-    *(volatile rb_u64 *)&c->last_access = RB_ALOAD64(&s->eng->now_ms);
+    /* Optimistic hits do not take this stripe lock. A refill that was
+     * preempted after sampling the clock must not undo a more recent hit. */
+    rb_time_advance(&c->last_access, rb_time_read(&s->eng->now_ms), 1);
 }
 /* caller holds chunk's stripe WLOCK; bumps per-sub generations */
 void chunk_mark_dirty(rb_stream *s, struct rb_chunk *c, uint16_t added)
@@ -451,7 +455,7 @@ void rb_stream_truncate(rb_stream *s, rb_u64 new_size)
                 struct rb_chunk *nxt=c->hash_next;
                 if(c->start>=new_size){
                     chunk_destroy(s,c,0);
-                } else if(c->start+eng->chunk_size>new_size){
+                } else if(new_size-c->start<eng->chunk_size){
                     rb_u32 si; int was_dirty=(c->dirty!=0);
                     for(si=0;si<RB_SUBS_FIXED;si++){
                         rb_u64 soff=sub_offset(eng,c,si);

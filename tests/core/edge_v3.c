@@ -12,6 +12,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void allocation_failed(const char *resource)
+{
+    fprintf(stderr, "FAIL: %s: %s allocation failed\n", __FILE__, resource);
+    exit(EXIT_FAILURE);
+}
+
 #define DISK_SIZE (64u * 1024u * 1024u)
 static unsigned char *g_disk;
 static int g_wb_fail = 0, g_rb_fail = 0, g_fail = 0;
@@ -43,7 +49,9 @@ static rb_engine *make_engine(rb_u64 mb, rb_u64 idlems)
     cfg.max_merge_len = 4 * 1024 * 1024;
     cfg.idle_reclaim_ms = idlems;
     cfg.readback = rb_fn; cfg.writeback = wb_fn;
-    return rb_engine_create(&cfg);
+    rb_engine *engine = rb_engine_create(&cfg);
+    if (!engine) allocation_failed("cache engine");
+    return engine;
 }
 static void pat(unsigned char *p, size_t n, rb_u64 base)
 { size_t i; for (i = 0; i < n; i++) p[i] = (unsigned char)((base + i) * 31u + 7u); }
@@ -53,8 +61,10 @@ static void case_disk_full(void)
 {
     rb_engine *e = make_engine(8*1024*1024, 0);
     rb_stream *s = rb_stream_create(e, 1);
+    if (!s) allocation_failed("cache stream");
     rb_direct_range dr[64]; rb_stats st;
     unsigned char *buf = malloc(1024*1024); int i, dc;
+    if (!buf) allocation_failed("buffer");
     printf("A. 磁盘满 / 回写持续失败\n");
     pat(buf, 1024*1024, 1);
     g_wb_fail = 1;
@@ -74,7 +84,9 @@ static void case_readback_fail(void)
 {
     rb_engine *e = make_engine(8*1024*1024, 0);
     rb_stream *s = rb_stream_create(e, 2);
+    if (!s) allocation_failed("cache stream");
     rb_direct_range dr[64]; unsigned char *wb = malloc(4096); int dc = 0, k, nd;
+    if (!wb) allocation_failed("write buffer");
     rb_u64 base = 2*1024*1024 + 512;
     printf("B. readback 失败时部分写直写兜底\n");
     pat(wb, 4096, 99);
@@ -93,9 +105,12 @@ static void case_idle_reread(void)
 {
     rb_engine *e = make_engine(8*1024*1024, 1000);
     rb_stream *s = rb_stream_create(e, 3);
+    if (!s) allocation_failed("cache stream");
     rb_direct_range dr[64], miss[64]; rb_stats st;
     unsigned char *wb = malloc(256*1024), *diskbuf = malloc(256*1024);
+    if (!wb || !diskbuf) allocation_failed("test buffers");
     unsigned char *out = malloc(256*1024); int dc = 0, mc = 0, k, rc;
+    if (!out) allocation_failed("read buffer");
     rb_u64 before, reclaimed;
     printf("C. 空闲自动释放后重读一致\n");
     pat(wb, 256*1024, 7);
@@ -126,7 +141,9 @@ static void case_clock_jump(void)
 {
     rb_engine *e = make_engine(8*1024*1024, 1000);
     rb_stream *s = rb_stream_create(e, 4);
+    if (!s) allocation_failed("cache stream");
     rb_direct_range dr[64]; unsigned char *wb = malloc(64*1024); int dc = 0;
+    if (!wb) allocation_failed("write buffer");
     printf("D. 休眠/唤醒时钟大跳变\n");
     pat(wb, 64*1024, 3);
     rb_engine_tick(e, 5000);
@@ -144,8 +161,10 @@ static void case_hard_limit(void)
 {
     rb_engine *e = make_engine(1024*1024, 1024*1024);
     rb_stream *s = rb_stream_create(e, 5);
+    if (!s) allocation_failed("cache stream");
     rb_direct_range dr[128];
     unsigned char *wb = malloc(1024*1024), *expect = malloc(4*1024*1024);
+    if (!wb || !expect) allocation_failed("test buffers");
     int i, dc, k;
     printf("E. 小缓存硬上限写满保护\n");
     memset(expect, 0, 4*1024*1024);
@@ -168,8 +187,10 @@ static void case_flaky_wb(void)
 {
     rb_engine *e = make_engine(8*1024*1024, 0);
     rb_stream *s = rb_stream_create(e, 6);
+    if (!s) allocation_failed("cache stream");
     rb_direct_range dr[64];
     unsigned char *wb = malloc(64*1024); int i, dc, ok = 1; rb_stats st;
+    if (!wb) allocation_failed("write buffer");
     printf("F. 回写间歇抖动\n");
     for (i = 0; i < 8; i++) {
         pat(wb, 64*1024, (rb_u64)i+20); dc = 0;
@@ -192,6 +213,7 @@ static void case_flaky_wb(void)
 int main(void)
 {
     g_disk = calloc(1, DISK_SIZE);
+    if (!g_disk) allocation_failed("simulated disk");
     case_disk_full();   memset(g_disk, 0, DISK_SIZE);
     case_readback_fail(); memset(g_disk, 0, DISK_SIZE);
     case_idle_reread(); memset(g_disk, 0, DISK_SIZE);

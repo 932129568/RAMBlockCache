@@ -42,6 +42,12 @@ RB_READ_PLAN_CT_ASSERT(RB_READ_PLAN_MAX_SUBS <= (unsigned long long)RB_MAX_RANGE
 
 size_t rb_read_plan_chunk(uint64_t offset, size_t remaining);
 
+/* Return the length of the aligned interior and its offset within the request. */
+size_t rb_read_full_blocks(uint64_t offset, size_t length, uint32_t block_size, size_t *prefix);
+
+/* Whether the byte range covers at least one whole, aligned cache block. */
+int rb_read_has_full_block(uint64_t offset, size_t length, uint32_t block_size);
+
 #ifdef __cplusplus
 }
 #endif

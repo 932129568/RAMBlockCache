@@ -20,7 +20,7 @@ Guarded drift:
   - none of the three may contain 131072 (76 NO-GO: 11-03/11-04 BSOD unattributed
     for the 128K tier; 65536 was un-banned 2026-11-08 after the 59-64k-audit §5
     preconditions were met and the 64K test package went green);
-  - src/ui/web/src/bridge/http-transport.ts configSchema must not clamp BlockSize with
+  - src/ui/web/src/protocol/v11-rpc.ts configSchema must not clamp BlockSize with
     z.enum / z.literal / .refine (which would silently re-lock the UI to 4K);
   - .github/workflows/ci.yml must keep calling this script as Gate10, placed
     after Gate9 and before the Web typecheck + build step.
@@ -49,6 +49,7 @@ BLOCK_SIZES_SOURCES = (SETTINGS_TS, SETTINGS_SCHEMA_TS)
 RBCTL_C = ROOT / "src" / "driver" / "rbctl.c"
 REBUILD_C = ROOT / "src" / "driver" / "rbrebuild.c"
 HTTP_TS = ROOT / "src/ui/web" / "src" / "bridge" / "http-transport.ts"
+RPC_SCHEMA_TS = ROOT / "src/ui/web" / "src" / "protocol" / "v11-rpc.ts"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
 # A restriction on BlockSize that would silently re-lock the UI to a subset.
@@ -67,10 +68,13 @@ def _fmt(vals: tuple) -> str:
 
 def main() -> int:
     fails = []
-    paths = (SETTINGS_TS, RBCTL_C, REBUILD_C, HTTP_TS, CI_YML)
+    paths = (*BLOCK_SIZES_SOURCES, RBCTL_C, REBUILD_C, HTTP_TS, RPC_SCHEMA_TS, CI_YML)
+    sources = {}
     for p in paths:
-        if not p.is_file():
-            fails.append("missing file: %s" % p.relative_to(ROOT).as_posix())
+        try:
+            sources[p] = p.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError) as error:
+            fails.append(f"cannot read {p.relative_to(ROOT).as_posix()}: {error}")
     if fails:
         print("== check_blocksize_contract (Gate10) ==")
         for f in fails:
@@ -78,21 +82,18 @@ def main() -> int:
         print("result: FAIL (%d fail, 0 warn)" % len(fails))
         return 1
 
-    settings = SETTINGS_TS.read_text(encoding="utf-8-sig")
-    rbctl = RBCTL_C.read_text(encoding="utf-8-sig")
-    rebuild = REBUILD_C.read_text(encoding="utf-8-sig")
-    http = HTTP_TS.read_text(encoding="utf-8-sig")
-    ci = CI_YML.read_text(encoding="utf-8")
+    rbctl = sources[RBCTL_C]
+    rebuild = sources[REBUILD_C]
+    http = sources[HTTP_TS]
+    rpc_schema = sources[RPC_SCHEMA_TS]
+    ci = sources[CI_YML]
 
-    # --- 1) Web dropdown literal: exactly the four legal values, in order ---
+    # --- 1) Web dropdown literal: exactly the five legal values, in order ---
     # [2026-11-21] 定义位置从页面文件可迁到 schema 模块；但**必须恰好命中一处**。
     _hits = []
     for _src in BLOCK_SIZES_SOURCES:
-        try:
-            _txt = _src.read_text(encoding="utf-8-sig")
-        except OSError:
-            continue
-        for _m in re.finditer(r"BLOCK_SIZES\s*(?::[^=]+)?=\s*\[([^\]]*)\]\s*;", _txt):
+        _txt = re.sub(r"/\*.*?\*/|//[^\n]*", lambda m: " " * len(m[0]), sources[_src], flags=re.S)
+        for _m in re.finditer(r"^\s*(?:export\s+)?const\s+BLOCK_SIZES\s*(?::[^=]+)?=\s*\[([^\]]*)\]\s*;", _txt, re.M):
             _hits.append((_src, _m))
     if not _hits:
         fails.append(
@@ -105,7 +106,7 @@ def main() -> int:
         # 两份真相 = 改一处漏一处 = 漂移。这里 fail-closed，不接受「都一样」。
         fails.append(
             "BLOCK_SIZES 定义出现 %d 处（%s）—— 必须恰好一处，否则改一处漏一处即漂移"
-            % (len(_hits), ", ".join("%s:%d" % (p.name, p.read_text(encoding="utf-8-sig")[:m.start()].count("\n") + 1) for p, m in _hits))
+            % (len(_hits), ", ".join("%s:%d" % (p.name, sources[p][:m.start(1)].count("\n") + 1) for p, m in _hits))
         )
         ui_vals = _ints(_hits[0][1].group(1))
     else:
@@ -154,26 +155,28 @@ def main() -> int:
 
     # --- 4) bridge configSchema must not re-restrict BlockSize ---
     m_schema = re.search(r"const\s+configSchema\s*=\s*z\.looseObject\(\{(.*?)\}\);",
-                         http, re.S)
+                         rpc_schema, re.S)
+    if not re.search(r"this\.call\(RB_MSG\.GET_CONFIG,\s*configSchema\b", http):
+        fails.append("http-transport.ts: GET_CONFIG does not use configSchema")
     if not m_schema:
-        fails.append("http-transport.ts: configSchema not found")
+        fails.append("v11-rpc.ts: configSchema not found")
     else:
         sbody = m_schema.group(1)
-        m_bs = re.search(r"BlockSize\s*:\s*([^\n]*)", sbody)
+        m_bs = re.search(r"^\s*BlockSize\s*:\s*([^,]*)", sbody, re.M)
         if not m_bs:
-            fails.append("http-transport.ts: configSchema.BlockSize missing")
+            fails.append("v11-rpc.ts: configSchema.BlockSize missing")
         else:
             bs_expr = m_bs.group(1)
-            if "z.number()" not in bs_expr:
-                fails.append("http-transport.ts: configSchema.BlockSize is no longer z.number()")
+            if bs_expr.strip() != "z.number()":
+                fails.append("v11-rpc.ts: configSchema.BlockSize is no longer z.number()")
             for tok in FORBIDDEN_RESTRICTIONS:
                 if tok in bs_expr:
-                    fails.append("http-transport.ts: configSchema.BlockSize restricted by %s "
+                    fails.append("v11-rpc.ts: configSchema.BlockSize restricted by %s "
                                  "(would re-lock the UI)" % tok)
     # whole-file guard: a multi-line enum/literal/refine attached to BlockSize
     for tok in FORBIDDEN_RESTRICTIONS:
-        if re.search(r"BlockSize[^\n]*" + re.escape(tok), http):
-            fails.append("http-transport.ts: BlockSize carries %s restriction" % tok)
+        if re.search(r"BlockSize[^\n]*" + re.escape(tok), rpc_schema + '\n' + http):
+            fails.append("V11 config decoding: BlockSize carries %s restriction" % tok)
 
     # --- 5) CI keeps calling Gate10, between Gate9 and Web typecheck ---
     if "check_blocksize_contract.py" not in ci:
@@ -190,7 +193,7 @@ def main() -> int:
     print("  legal whitelist   : %s" % LEGAL_STR)
     print("  UI BLOCK_SIZES    : [%s]" % _fmt(ui_vals))
     print("  banned (76 NO-GO) : 131072 (65536 restored 2026-11-08)")
-    print("  guarded copies    : SettingsPage.tsx / rbctl.c rb_legal_bs[] / "
+    print("  guarded copies    : SettingsPage.tsx + settings-schema.ts / rbctl.c rb_legal_bs[] / "
           "rbrebuild.c / configSchema / ci.yml")
     if fails:
         for f in fails:

@@ -545,6 +545,143 @@ static void test_null_guards(void)
     rb_engine_destroy(eng);
 }
 
+struct rollback_overlap {
+    rb_stream *stream;
+    unsigned char replacement[SUB];
+    int writes;
+};
+
+static int failing_readback_after_write(void *ctx, rb_u64 file_id, rb_u64 off,
+                                        void *buf, size_t len)
+{
+    struct rollback_overlap *overlap = (struct rollback_overlap *)ctx;
+    rb_direct_range direct[1];
+    int dc = 0;
+    int rc;
+    (void)file_id;
+    (void)buf;
+    CHECK(off == 128 && len == 256, "readback covers the failed write");
+    overlap->writes++;
+    rc = rb_write(overlap->stream, 0, overlap->replacement, SUB, direct, &dc, 1);
+    CHECK(rc == 0 && dc == 0, "newer full sub-block write is acknowledged");
+    return -1;
+}
+
+static void test_failed_readback_preserves_newer_write(void)
+{
+    struct rollback_overlap overlap = {0};
+    rb_config cfg = {0};
+    rb_direct_range direct[1];
+    rb_engine *eng;
+    rb_stream *s;
+    unsigned char buf[SUB];
+    rb_u64 lost_before;
+    int dc = 0;
+    int rc;
+
+    cfg.max_bytes = 4ull * 1024 * 1024;
+    cfg.writeback = wb_fn;
+    cfg.readback = failing_readback_after_write;
+    cfg.user_ctx = &overlap;
+    eng = rb_engine_create(&cfg);
+    s = rb_stream_create(eng, 0xAEu);
+    overlap.stream = s;
+    memset(g_disk, 0, SUB);
+    memset(buf, 0x31, sizeof(buf));
+    memset(overlap.replacement, 0x92, sizeof(overlap.replacement));
+    rc = rb_write(s, 0, buf, sizeof(buf), direct, &dc, 1);
+    CHECK(rc == 0 && dc == 0, "initial full sub-block write is acknowledged");
+    rc = rb_write(s, 128, overlap.replacement, 256, direct, &dc, 1);
+    CHECK(rc == 0 && dc == 0, "partial write reaches the cache before rollback");
+    lost_before = eng_stats(eng).lost_dirty_bytes;
+
+    rb_stream_invalidate_range_ex(s, 128, 256, 0, NULL, 0, 0, NULL);
+    CHECK(overlap.writes == 1, "readback failed after exactly one newer write");
+    CHECK(eng_stats(eng).lost_dirty_bytes == lost_before, "newer write is not counted as lost");
+    memset(buf, 0, sizeof(buf));
+    rc = rb_read(s, 0, buf, sizeof(buf), direct, &dc, 1);
+    CHECK(rc == 1 && dc == 0 && memcmp(buf, overlap.replacement, SUB) == 0,
+          "newer acknowledged bytes remain readable");
+    rb_stream_flush(s, 1);
+    CHECK(memcmp(g_disk, overlap.replacement, SUB) == 0, "newer bytes reach backing storage");
+
+    rb_stream_destroy(s);
+    rb_engine_destroy(eng);
+}
+
+static int tail_readback(void *ctx, rb_u64 file_id, rb_u64 off, void *buf, size_t len)
+{
+    int *calls = (int *)ctx;
+    (void)file_id; (void)off; (void)buf; (void)len;
+    (*calls)++;
+    return -1;
+}
+
+static void test_write_at_address_limit(void)
+{
+    const rb_u64 limit = ~(rb_u64)0;
+    const rb_u64 offset = limit - (2 * SUB - 1);
+    const rb_u64 tail = offset + SUB;
+    static unsigned char buf[2 * SUB - 1];
+    unsigned char readback[SUB];
+    uint8_t mask = 0xff;
+    uint32_t seq[2] = {42, 42};
+    rb_write_pre pre = {0};
+    rb_direct_range direct[2];
+    rb_config cfg = {0};
+    rb_engine *eng;
+    rb_stream *s;
+    int reads = 0, dc = 0, rc;
+
+    pre.mask = &mask;
+    pre.dseq = seq;
+    pre.max_bits = 2;
+    cfg.max_bytes = 4ull * 1024 * 1024;
+    cfg.readback = tail_readback;
+    cfg.user_ctx = &reads;
+    eng = rb_engine_create(&cfg);
+    s = rb_stream_create(eng, 0xAFu);
+    memset(buf, 0xa7, sizeof(buf));
+
+    rc = rb_write_ex(s, offset, buf, sizeof(buf), direct, &dc, 2, &pre);
+    CHECK(rc == 0 && dc == 1 && direct[0].offset == tail && direct[0].len == SUB - 1,
+          "only the representable bytes of the last partial block are returned for direct write");
+    CHECK(pre.bits == 2 && mask == 0 && seq[0] == 0 && seq[1] == 0, "tail snapshot covers both blocks");
+    CHECK(eng_stats(eng).dirty_bytes == SUB, "only the previous complete block becomes dirty");
+    if (dc == 1) {
+        rc = rb_read_try_cache(s, offset, readback, sizeof(readback));
+        CHECK(rc == 1 && memcmp(readback, buf, sizeof(readback)) == 0,
+              "previous complete block remains readable in cache");
+        rc = rb_write(s, tail + 10, buf, 16, direct, &dc, 2);
+        CHECK(rc == 0 && dc == 1 && direct[0].offset == tail + 10 && direct[0].len == 16 &&
+              reads == 0, "unaligned tail write bypasses read-modify-write");
+        rb_stream_invalidate_range(s, offset, sizeof(buf));
+        CHECK(eng_stats(eng).dirty_bytes == 0 && rb_read_try_cache(s, offset, readback, SUB) == 0,
+              "invalidation reaches the final address without wrapping");
+        rb_write(s, offset, buf, SUB, direct, &dc, 2);
+        rb_stream_truncate(s, offset);
+        CHECK(eng_stats(eng).dirty_bytes == 0 && rb_read_try_cache(s, offset, readback, SUB) == 0,
+              "truncate discards blocks in the final chunk");
+    }
+
+    mask = 0xff;
+    rc = rb_stream_dirty_mask(s, 0, ((rb_u64)UINT32_MAX + 2) * SUB, &mask, 1, NULL, NULL);
+    CHECK(rc == -1 && mask == 0xff, "oversized dirty snapshot is rejected before narrowing");
+    pre.max_bits = -1;
+    rc = rb_write_ex(s, 0, buf, SUB, direct, &dc, 2, &pre);
+    CHECK(rc == 0 && pre.bits == -1 && mask == 0xff, "negative snapshot capacity leaves output untouched");
+    {
+        rb_u64 lost = eng_stats(eng).lost_dirty_bytes;
+        mask = 0;
+        seq[0] = 0;
+        rb_stream_invalidate_range_ex(s, 0, SUB, 0, &mask, -1, 0, seq);
+        CHECK(eng_stats(eng).lost_dirty_bytes == lost + SUB,
+              "invalid snapshot evidence does not waive lost-write accounting");
+    }
+    rb_stream_destroy(s);
+    rb_engine_destroy(eng);
+}
+
 int main(void)
 {
     g_disk = (unsigned char *)malloc(DISK_SIZE);
@@ -557,6 +694,8 @@ int main(void)
     test_direct_overflow();
     test_pressure_fixed_mode();
     test_null_guards();
+    test_failed_readback_preserves_newer_write();
+    test_write_at_address_limit();
 
     printf("\n%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;

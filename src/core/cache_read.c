@@ -19,7 +19,10 @@ int rb_read(rb_stream *s, rb_u64 offset, void *buf, size_t len,
     if(len==0){ *miss_count=0; return 0; }
     if(miss_count)*miss_count=0;
     if(max_miss<1)max_miss=1;
-    if(len>0 && end<offset) return -2;
+    if (end < offset) return -2;
+    /* Missing ranges must describe complete blocks with a representable end. */
+    if (((end - 1) & ~((rb_u64)eng->block_size - 1u)) > UINT64_MAX - eng->block_size)
+        return -2;
     lfu_note(eng, offset);          /* [F1] TinyLFU 频率记账（OFF 时立即返回） */
     { rb_u32 sk=stripe_of(offset);   /* [OPT-STATS R25] */
       RB_AADD64(&eng->stat_rd_req[sk].v,1);
@@ -130,9 +133,7 @@ int rb_read_try_cache(rb_stream *s, rb_u64 offset, void *buf, size_t len)
         RB_SEQ_FENCE();
         if(sq[si]!=s1_0){ chunk_unref(eng,c); return 0; }
         RB_AADD32(&c->hits, 1);
-        { rb_u64 now=RB_ALOAD64(&eng->now_ms);
-          if((rb_u64)(now - c->last_access) > 1000)
-              *(volatile rb_u64 *)&c->last_access = now; }
+        rb_time_advance(&c->last_access, rb_time_read(&eng->now_ms), 1001);
         RB_AADD64((volatile rb_i64 *)&eng->stripe_rb[stripe_of(cs)].v,(rb_i64)len);
         chunk_unref(eng,c);
         { rb_u32 sk=stripe_of(offset);
@@ -147,11 +148,12 @@ int rb_read_try_cache(rb_stream *s, rb_u64 offset, void *buf, size_t len)
         rb_u64 cs=(pos & ~eng->chunk_mask);
         rb_u32 b=bucket_of(cs);
         struct rb_chunk *c;
-        rb_u64 cend=cs+eng->chunk_size;
+        rb_u64 remaining = end - pos;
+        rb_u64 chunk_remaining = eng->chunk_size - (pos - cs);
+        rb_u64 cend = pos + (remaining < chunk_remaining ? remaining : chunk_remaining);
         rb_u32 si,ei,k; uint16_t mask;
         uint32_t s1[RB_SUBS_FIXED];
         volatile uint32_t *sq;
-        if(cend>end)cend=end;
         /* --- ① bucket 共享锁：查找 + ref++（不接触任何可能阻塞的原语） --- */
         RB_B_RLOCK(&s->bspin[b]);
         c=chunk_lookup(s,cs);
@@ -192,9 +194,7 @@ int rb_read_try_cache(rb_stream *s, rb_u64 offset, void *buf, size_t len)
         RB_AADD32(&c->hits, 1);
         /* [OPT-SPIN] 条件 lru_touch：last_access 每秒至多回写一次，热块读
          * 不再打 last_access 缓存行（旧实现每命中一次 volatile 写）。 */
-        { rb_u64 now=RB_ALOAD64(&eng->now_ms);
-          if((rb_u64)(now - c->last_access) > 1000)
-              *(volatile rb_u64 *)&c->last_access = now; }
+        rb_time_advance(&c->last_access, rb_time_read(&eng->now_ms), 1001);
         RB_AADD64((volatile rb_i64 *)&eng->stripe_rb[stripe_of(cs)].v,(rb_i64)(cend-pos));
         chunk_unref(eng,c);
         pos=cend;
@@ -211,14 +211,16 @@ void rb_read_copy_dirty(rb_stream *s, rb_u64 offset, void *buf, size_t len)
     rb_engine *eng; rb_u32 held[RB_NSTRIPES]; int nh;
     rb_u64 end, pos=offset; unsigned char *out=(unsigned char *)buf;
     /* [FIX QA5-3] 判空前置：s==NULL/len==0 时不触碰任何解引用 */
-    if(!s||len==0)return;
+    if (!s || !buf || len == 0) return;
     eng=s->eng;
     end=offset+len;
+    if (end < offset) return;
     nh=lock_stripes(s,offset,end,held,1);
     while(pos<end){
         rb_u64 cs=(pos & ~eng->chunk_mask); rb_u32 idx=sub_index(eng,pos);
-        rb_u64 sub_start=cs+((rb_u64)idx<<eng->sub_shift), sub_end=sub_start+eng->block_size;
-        rb_u64 remain=end-pos, sr=sub_end-pos;
+        rb_u64 sub_start=cs+((rb_u64)idx<<eng->sub_shift);
+        rb_u64 remain = end - pos;
+        rb_u64 sr = eng->block_size - (pos - sub_start);
         size_t n=(size_t)((remain<sr)?remain:sr);
         struct rb_chunk *c=chunk_lookup(s,cs);
         if(c&&(c->loaded&(uint16_t)(1u<<idx))&&(c->dirty&(uint16_t)(1u<<idx))){
@@ -230,6 +232,10 @@ void rb_read_copy_dirty(rb_stream *s, rb_u64 offset, void *buf, size_t len)
     unlock_stripes(s,held,nh);
 }
 /* [FIX M17] can_create 定义在 cache_write.c；[142] 起由 cache_internal.h 声明 */
+#if defined(RB_REFILL_TEST_HOOK) && !defined(RB_KERNEL_BUILD)
+void rb_refill_test_before_lock(rb_stream *stream);
+#endif
+
 /* [FIX 2026-11-06 视图世代门控] 读回填必须携带 rb_read 计划时的视图世代：
  * 不匹配（期间发生过任何丢视图操作）→ 放弃回填。读调用方仍可把已读数据
  * 交付给用户（IO 先于元数据操作=合法快照），只是不再污染缓存。 */
@@ -243,15 +249,29 @@ void rb_read_commit_gen(rb_stream *s, rb_u64 offset, const void *buf, size_t len
     if(RB_ALOAD64(&s->view_gen) != view_gen) return;   /* 世代失配：放弃回填 */
     eng=s->eng;
     rb_u64 end=offset+len, pos=offset; const unsigned char *in=(const unsigned char *)buf;
+    if (end < offset) return;
     ev("C0",offset,len);
+#if defined(RB_REFILL_TEST_HOOK) && !defined(RB_KERNEL_BUILD)
+    rb_refill_test_before_lock(s);
+#endif
     nh=lock_stripes(s,offset,end,held,0);
+    /* Range invalidation can finish while this fill waits for the stripes. */
+    if (RB_ALOAD64(&s->view_gen) != view_gen) {
+        unlock_stripes(s, held, nh);
+        return;
+    }
     while(pos<end){
         rb_u64 cs=(pos & ~eng->chunk_mask); rb_u32 idx=sub_index(eng,pos);
-        rb_u64 sub_start=cs+((rb_u64)idx<<eng->sub_shift), sub_end=sub_start+eng->block_size;
-        int full_cover=(pos<=sub_start)&&(end>=sub_end);
+        rb_u64 sub_start=cs+((rb_u64)idx<<eng->sub_shift);
+        rb_u64 remaining = end - pos;
+        rb_u64 block_remaining = eng->block_size - (pos - sub_start);
+        int full_cover = pos == sub_start && remaining >= eng->block_size;
         /* [OPT-EXCL] 排除区间不回填：否则临时文件读一遍就永久占住内存，
          * 与"这些写入不该占内存"的初衷相违。 */
-        if(!full_cover || excl_hit(s,sub_start)){ pos=cs+((rb_u64)(idx+1)<<eng->sub_shift); continue; }
+        if (!full_cover || excl_hit(s, sub_start)) {
+            pos += remaining < block_remaining ? remaining : block_remaining;
+            continue;
+        }
         if(full_cover){
             struct rb_chunk *c=chunk_lookup(s,cs);
             /* [FIX M17] 读回填同样受容量上限约束（写路径两处创建均走 can_create，
@@ -269,7 +289,7 @@ void rb_read_commit_gen(rb_stream *s, rb_u64 offset, const void *buf, size_t len
                 }
             }
         }
-        pos=cs+((rb_u64)(idx+1)<<eng->sub_shift);
+        pos += eng->block_size;
     }
     unlock_stripes(s,held,nh);
     { rb_u64 ch_,hi_,lo_; rb_effective_caps(eng,&ch_,&hi_,&lo_);

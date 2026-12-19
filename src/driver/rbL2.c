@@ -274,11 +274,10 @@ VOID RbL2DropRange(ULONG64 off, ULONG64 len)
      * free 之后继续遍历并写那块 8.4MB 非分页池 = UAF/OOB 写。drop 是纯内存
      * 操作，持计数不会把 5s 排空拖长。单一出口 :cleanup 严格配对。 */
     InterlockedIncrement(&s_Ops);
-    /* [174/P0-1] 停机态直接跳过 drop：容器即将关闭、索引即将整体释放，不存在
-     * "陈旧条目幸存"。此处也不 bump 世代——停机期间没有任何 Store 能落进
-     * 索引（RbL2Store 的 s_Halt 判据在计数之后，同样直接退出）。 */
+    /* [FIX 2026-12-13] Even when teardown owns the index, record the write
+     * so a later open cannot load an older persisted index. */
+    InterlockedIncrement64(&s_Gen);
     if (s_Halt) goto cleanup;
-    InterlockedIncrement64(&s_Gen);                /* ① 先 bump：在飞 Store 的写前快照据此失效 */
     /* ② 槽数只取一次快照：s_Slots 只在 PASSIVE 控制面被改，读安全；即使并发
      * Close 在循环中途把 s_Slots 归零，本地快照也不会让下面的取模除零（#DE）。 */
     slots = s_Slots;
@@ -310,8 +309,8 @@ VOID RbL2DropAll(VOID)
     /* [174/P0-1] 同 RbL2DropRange：持在飞计数后才触碰 s_Idx。这里一次
      * RtlZeroMemory 8.4MB（32GB 配置），不计数时是把整块已释放池清零。 */
     InterlockedIncrement(&s_Ops);
-    if (s_Halt) goto cleanup;                      /* [174/P0-1] 停机态：索引整体释放中，跳过 */
     InterlockedIncrement64(&s_Gen);
+    if (s_Halt) goto cleanup;                      /* [174/P0-1] 停机态：索引整体释放中，跳过 */
     if (s_Idx && s_Slots) RtlZeroMemory(s_Idx, (SIZE_T)s_Slots * sizeof(RB2_L2E));
 cleanup:
     InterlockedDecrement(&s_Ops);
@@ -648,8 +647,10 @@ VOID RbL2Periodic(VOID)                            /* Rb2Tick 每 60s */
          * 就是跨卷陈旧命中（FR-L2-02 要防的那件事）。保留 s_Reopen 让下一个
          * tick 再试，代价只是多等一个周期。 */
         if (RbL2CloseIntEx(FALSE)) {
-            InterlockedExchange(&s_Reopen, 0);
             RbLog(1, __LINE__, 0, L"l2: deferred reopen settled by periodic tick");
+            /* [FIX 2026-12-13] s_Halt blocks data requests after teardown,
+             * so the control path has to attempt the new open itself. */
+            RbL2LazyOpenInt(TRUE);
         }
     }
 
@@ -669,10 +670,10 @@ static VOID RbL2LazyOpenInt(BOOLEAN ControlPath)
     IO_STATUS_BLOCK ib; WCHAR path[96]; FILE_STANDARD_INFORMATION si;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;   /* 本模块全部例程仅 PASSIVE（含下方收尾/遍历） */
     /* [FIX S7-02] 控制面先清偿延迟闩（REFRESH 到达即关+清闩，随后重开捕获新卷身份） */
-    if (ControlPath && s_Reopen && s_File) {
-        /* [177/P0-C] 同 tick：关成才清闩（理由见 RbL2Periodic 处的注释）。 */
-        if (RbL2CloseIntEx(FALSE))
-            InterlockedExchange(&s_Reopen, 0);
+    if (s_Reopen && s_File) {
+        /* Do not reactivate the existing index when a requested teardown
+         * fails to drain. The control path can retry without holding s_Ops. */
+        if (!ControlPath || !RbL2CloseIntEx(FALSE)) return;
     }
     if (!(g_Rb2Flags & RB2F_L2)) {
         /* [D4/F3] 关 Flags：连带给容器收尾（索引先落盘），状态回零——`l2 disable` 后
@@ -682,25 +683,25 @@ static VOID RbL2LazyOpenInt(BOOLEAN ControlPath)
          * tick/REFRESH 重试；同时**不**把 s_State 报成 0——容器还在，说 off 是
          * 状态说谎，且会让下次 `l2 status` 误以为干净。 */
         if (!s_File) {
-            InterlockedExchange(&s_Reopen, 0);
             s_State = 0;
         } else if (RbL2CloseInt()) {
-            InterlockedExchange(&s_Reopen, 0);
             s_State = 0;
         }
         return;
     }
-    /* 300ms 节流（含已开复检：防探针热路径每次遍历 DevList）；
+    /* 仅数据面 300ms 节流（含已开复检：防探针热路径每次遍历 DevList）。
+     * 控制面 REFRESH 必须复核最新配置；否则快速 disable -> enable 会跳过
+     * 开容器，使 s_Halt 一直为 1，而探针在进入此函数之前已被停机闸挡住。
      * [FIX M14] KeQueryUnbiasedInterruptTime 单位为 100ns，300ms = 3,000,000（原 300 实为 30µs，节流失效）
      * [FIX S7-07] 64 位无符号差比较：原取低 32 位做 LONG 差，回绕周期 429.5s——
      * 空闲间隔落在负半区时开容器门最多多关 ~429s（300ms 语义失效）。 */
-    {
+    if (!ControlPath) {
         ULONG64 now = KeQueryUnbiasedInterruptTime();
         if (s_TryTick64 && now - s_TryTick64 < 3000000ULL) return;
         s_TryTick64 = now;
     }
 
-    /* [FIX R6-01/S7-02] 卷身份复检（节流后，≤每 300ms 一次 DevList 遍历）：
+    /* [FIX R6-01/S7-02] 卷身份复检（数据面节流，控制面立即检查）：
      * s_File 已开时验证当前被加速卷身份（detach 换卷/attach 第二卷场景）。
      * 数据路径只置延迟闩+停机（禁内联 close——自持 s_Ops 会死锁排空）；
      * 控制路径直接关闭。停机态下探针全 MISS，绝不跨卷伺服。 */
@@ -713,8 +714,7 @@ static VOID RbL2LazyOpenInt(BOOLEAN ControlPath)
             if (s_State != 2) { s_State = 2; }
             /* [177/P0-C] 关成才清闩（同 tick 处理由）：关不成说明另一线程正在
              * 装索引，容器仍在，清闩=放弃"换卷后必须重开"⇒ 跨卷陈旧命中。 */
-            if (ControlPath && RbL2CloseIntEx(FALSE))
-                InterlockedExchange(&s_Reopen, 0);
+            if (ControlPath) RbL2CloseIntEx(FALSE);
             return;
         }
     }
@@ -740,8 +740,7 @@ static VOID RbL2LazyOpenInt(BOOLEAN ControlPath)
          * 此时清闩会让"多卷拒绝"这条安全要求消失，而 s_Halt=1 只是临时闩，
          * 对方开完会把它清回去 ⇒ 多卷共享同一容器（跨卷污染）。保留闩重试。 */
         if (ControlPath) {
-            if (!s_File || RbL2CloseIntEx(FALSE))
-                InterlockedExchange(&s_Reopen, 0);
+            if (s_File) RbL2CloseIntEx(FALSE);
         }
         if (s_State != 2) { s_State = 2; RbLog(1, __LINE__, 0, L"l2: refused (multi-volume attached; M1 single-volume only)"); }
         return;
@@ -753,28 +752,9 @@ static VOID RbL2LazyOpenInt(BOOLEAN ControlPath)
         if (s_State != 3) { s_State = 3; RbLog(1, __LINE__, 0, L"l2: refused (block geometry: block_size*16 != 64KB record)"); }
         return;
     }
-    if (s_File) {                                    /* 已开且通过复检：无需重开（解除停机闸） */
-        /* [176/P0-A] 解除停机闸前必须确认没有 Close 在跑。
-         * 判据：RbL2CloseIntEx 从 CAS(s_Closing,1,0) 成功起、到 free 完
-         * 清 s_Closing 为止，s_Closing 恒为 1。而 Close 先 CAS 再置 s_Halt=1，
-         * 所以"读 s_Closing==0 后才写 s_Halt=0"与 Close 的交错只有两种：
-         *   ① 本线程先读→读到 0→Close 随后 CAS 成功并置 halt=1→本线程清 0
-         *      覆盖了它。但 Close 在 drain 通过后会**再置一次** halt=1（见
-         *      :706 一带），覆盖回来，且随后复查 s_Ops 非零即放弃关闭；
-         *   ② Close 先 CAS→本线程读到 1→不清，保持停机。
-         * 两条都不留"后到者持计数解引用已 free 的 s_Idx"的窗口。
-         * 反过来若不加这个条件，Close 在 drain 通过后、free 前的窗口里被本
-         * 行清 0，后到者的 `if (s_Halt)` 判据就全假 —— 这正是 175 §4.3 指出
-         * 174 未闭合的那条 UAF。 */
-        if (InterlockedOr(&s_Closing, 0) == 0) {
-            s_Halt = 0;
-            s_State = 1;
-            return;
-        }
-        /* 关闭进行中：本次不解除停机、也不打开。容器马上会被 Close 收掉，
-         * 下一次 miss 自然会重新打开（不在这里等待，避免拖着 probe 线程）。 */
-        return;
-    }
+    /* [FIX 2026-12-13] Only publishing a newly opened index can clear
+     * s_Halt. A live file can belong to a teardown that has deferred. */
+    if (s_File) return;
 
     /* [FIX S7-06] 无卷挂载时拒绝开容器：原此况下以 s_VolId=0 开容器，首卷
      * attach 后探测/存储门（Extp->VolId != 0）把新卷全部拒之门外——L2 对新卷
@@ -916,16 +896,10 @@ static VOID RbL2LazyOpenInt(BOOLEAN ControlPath)
             return;
         }
     }
-    /* [176/P0-A] 与上一处同款：解除停机闸前确认没有 Close 在跑。
-     * 这里更关键——本帧刚分配并装好了 s_Idx，若 Close 正在收摊，它的
-     * InterlockedExchangePointer(&s_Idx,NULL)+Rb2Free 会把我们这份新索引
-     * 摘走并释放，随后我们返回"已打开"就是典型的悬空。所以：
-     *   · s_Closing 非零 ⇒ 不解除 halt（本帧的 s_Idx 会被 Close 收走，安全：
-     *     后续 probe 读 !s_Idx 直接 MISS）；
-     *   · s_Closing 为零 ⇒ 解除（Close 在 drain 后还会再置一次 halt 兜底）。 */
-    s_State = 1;                                   /* [D7] 已打开 */
-    if (InterlockedOr(&s_Closing, 0) == 0)
-        s_Halt = 0;                                /* [F1] 开机闸解除 */
+    /* Publish the initialized index while s_Opening still excludes teardown.
+     * A Close that enters after we release s_Opening will set s_Halt itself. */
+    s_State = 1;
+    if (!ReadAcquire(&s_Reopen)) InterlockedExchange(&s_Halt, 0);
     InterlockedExchange(&s_Opening, 0);
 }
 /* 导出面 = 控制路径（REFRESH IOCTL）：允许执行延迟的关闭/重开。 */
@@ -937,7 +911,7 @@ VOID RbL2LazyOpen(VOID) { RbL2LazyOpenInt(TRUE); }
  * 由后续外部 REFRESH/关机路径重试；s_Halt 已保证此期间无新操作进入容器。 */
 static BOOLEAN RbL2CloseIntEx(BOOLEAN Persist)
 {
-    ULONG spin; PVOID old; LONG haltPrev;
+    ULONG spin; PVOID old;
     /* 同一时刻仅一个线程执行真正 teardown（防双 ZwClose/双 free） */
     if (InterlockedCompareExchange(&s_Closing, 1, 0) != 0) return FALSE;
     /* [177/P0-C] 与打开路径互斥。`s_Opening` 与 `s_Closing` 原是两把独立 CAS 门，
@@ -956,44 +930,26 @@ static BOOLEAN RbL2CloseIntEx(BOOLEAN Persist)
         InterlockedExchange(&s_Closing, 0);
         return FALSE;
     }
-    /* [176/P0-A] 记住进入时的停机态：下面无条件置 1 是为了闸断新操作，但若最终
-     * 走"放弃关闭"分支，必须把停机态**原样还原**——`s_Halt` 是单向闩：
-     * RbL2ProbeFill/Store 在 s_Halt 非零时直接 goto cleanup（`:901`/`:974`），
-     * **不会**调用 RbL2LazyOpenInt，因此清零点 `:631`/`:778` 永远到不了，
-     * L2 会静默永久失效直到用户手工 REFRESH。不还原就等于制造一个新的死闩。 */
-    haltPrev = s_Halt;
-    s_Halt = 1;                      /* [F1] 先闸断新操作（含随后 drain 超时的 leak 路径） */
-    /* 10ms 步进、5s 上限；调用方若自身持 s_Ops（probe/store 经 LazyOpen 嵌套进入），
-     * 计数永不可能自然归零——有界退避后走 leak 路径，绝不无界阻塞 I/O worker。 */
+    s_Halt = 1;
+    /* Request 1 ms per pass. Stop after 500 waits if readers have not drained. */
     for (spin = 0; InterlockedCompareExchange(&s_Ops, 0, 0) != 0; ) {
         if (++spin > 500) {
             RbLog(1, __LINE__, 0, L"l2: close deferred (ops in flight, leak-by-design)");
+            if (s_File) InterlockedExchange(&s_Reopen, 1);
             InterlockedExchange(&s_Closing, 0);
             return FALSE;
         }
         { LARGE_INTEGER d; d.QuadPart = -10000LL; KeDelayExecutionThread(KernelMode, FALSE, &d); }
     }
-    /* [176/P0-A] drain 通过后再置一次停机闸，然后复查计数。
-     * 为什么需要第二次置位：drain 期间（上限 5s）可能有 LazyOpenInt 的
-     * `:549`/`:683` 把 s_Halt 清回 0 —— 它读到的是"本 Close 尚未开始"的
-     * 快照（CAS 与读之间无屏障关系）。若不覆盖，本函数即将 Rb2Free(s_Idx)，
-     * 而后续 drop/probe 的 `if (s_Halt)` 判据会放行 ⇒ 解引用已释放内存，
-     * 即 175 §4.3 指出的那条 UAF。
-     * 置完立即复查 s_Ops：非零 = 确实已有后到者进门（它是在 halt 被清 0 的
-     * 那个窗口里进来的），此时**整体放弃本次关闭**——不关句柄、不摘指针、
-     * 不 free，容器原样保持可用，由下一次 tick / REFRESH 重试。放弃是安全
-     * 方向（代价只是一次没关成），而"已经 free 还有人用"不是。 */
-    s_Halt = 1;
+    /* [FIX 2026-12-13] Keep the admission gate closed after a failed drain.
+     * DropRange/DropAll may already have skipped changes to the live index. */
     if (InterlockedCompareExchange(&s_Ops, 0, 0) != 0) {
         RbLog(1, __LINE__, 0, L"l2: close aborted (ops entered after drain; container kept open)");
-        /* [176/P0-A] 还原停机态（不是"清 0"）：容器没被关闭，就该回到进入前的样子。
-         * 若进入前已是 1（数据路径设的延迟闩 / 卷身份变更），保持 1 —— 那种情况本
-         * 来就不该服务，清 0 会引入跨卷污染。 */
-        s_Halt = haltPrev;
+        if (s_File) InterlockedExchange(&s_Reopen, 1);
         InterlockedExchange(&s_Closing, 0);
         return FALSE;
     }
-    if (s_File && Persist) RbL2IdxSave();          /* 排空后才持久化；[FIX R6-01] 拒绝/换卷态不持久化 */
+    if (s_File && Persist && !s_Reopen) RbL2IdxSave();
     if (s_IdxFile) { ZwClose(s_IdxFile); s_IdxFile = NULL; }
     if (s_File)    { ZwClose(s_File);    s_File = NULL; }
     if (s_EvObj)   { ObDereferenceObject(s_EvObj); s_EvObj = NULL; }
@@ -1008,14 +964,12 @@ static BOOLEAN RbL2CloseIntEx(BOOLEAN Persist)
     RbL2RecPoolDrain();
     InterlockedExchange64(&s_VolId, 0);            /* [FIX R6-01] 容器身份随关闭作废 */
     s_State = 0;                                   /* [D7/F3] 关闭回零（拒绝码由调用方随后覆盖） */
+    InterlockedExchange(&s_Reopen, 0);
     InterlockedExchange(&s_Closing, 0);
     return TRUE;                                   /* [177/P0-C] 只有真正关成才返回 TRUE */
 }
-/* [177/P0-C] 返回值语义：TRUE = 容器确实已关闭；FALSE = 未关（门被占用 / 排空超时 /
- * 复查到后到者 / 打开路径在跑）。调用方**必须**据此决定是否清 s_Reopen 延迟闩——
- * 清了闩却没关成，等于把"换卷后必须重开"这条要求丢弃，后续 probe 会用旧 VolId
- * 的容器继续服务（跨卷陈旧命中）。原实现无论成败都 return void、调用方无条件清闩，
- * 本轮把这条缝一并堵上。 */
+/* TRUE means teardown removed the old index and cleared the deferred request.
+ * The caller can now perform a fresh open. */
 static BOOLEAN RbL2CloseInt(VOID) { return RbL2CloseIntEx(TRUE); }
 BOOLEAN RbL2Close(VOID) { return RbL2CloseInt(); }
 
@@ -1203,7 +1157,7 @@ NTSTATUS RbL2ProbeFill(PVOID Extp, ULONG64 lba, ULONG len, PVOID dst)
     rec = NULL; st = STATUS_NOT_FOUND;
     if (s_Halt) goto cleanup;                      /* [F1] 拒绝/关闭态：容器不可用（防跨卷污染） */
     RbL2LazyOpenInt(FALSE);                   /* [FIX S7-02] 数据路径：禁内联 close */
-    if (s_Halt) goto cleanup;                      /* 本次开路径恰好判罪（含延迟闩停机） */
+    if (s_Halt || ReadAcquire(&s_Opening) || ReadAcquire(&s_Reopen)) goto cleanup;
     /* [FIX B1 2026-11-15] 打开后复检卷身份：懒开刚把 s_VolId 写成
      * RbL2AttachedVolId()，若与本请求卷不一致，说明该卷不是本容器的加速
      * 目标（多卷/换卷的边角），本次放行的目的已经达成（容器已开），
@@ -1306,7 +1260,7 @@ VOID RbL2Store(PVOID Extp, ULONG64 lba, ULONG len, PVOID src, ULONG64 Gen)
     rec = NULL;
     if (s_Halt) goto cleanup;                      /* [F1] 拒绝/关闭态：容器不可用 */
     RbL2LazyOpenInt(FALSE);                   /* [FIX S7-02] 数据路径：禁内联 close */
-    if (s_Halt) goto cleanup;
+    if (s_Halt || ReadAcquire(&s_Opening) || ReadAcquire(&s_Reopen)) goto cleanup;
     if (!s_File) goto cleanup;
 
     blk = lba / RB2_L2BLK;

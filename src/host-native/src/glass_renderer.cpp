@@ -317,9 +317,8 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
                                 uint32_t winW, uint32_t winH,
                                 float sdrWhiteScale,
                                 float dtSeconds,
-                                bool isFullyOccluded,
                                 bool desktopDirtyIntersected) {
-    if (!pipelineReady_ || !targetRtv || !desktopSrv || isFullyOccluded || cards_.empty()) {
+    if (!pipelineReady_ || !targetRtv || !desktopSrv || cards_.empty()) {
         return false;
     }
 
@@ -490,6 +489,8 @@ bool GlassRenderer::RenderFrame(ID3D11RenderTargetView* targetRtv,
 
     const float blendFactor[4] = { 0, 0, 0, 0 };
     context_->OMSetBlendState(premulBlendState_.Get(), blendFactor, 0xFFFFFFFFu);
+    const float clearColor[4] = {};
+    context_->ClearRenderTargetView(targetRtv, clearColor);
     context_->OMSetRenderTargets(1, &targetRtv, nullptr);
 
     context_->IASetInputLayout(nullptr);

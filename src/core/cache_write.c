@@ -133,7 +133,7 @@ static void rb_write_pass1(rb_stream *s, rb_u64 offset, rb_u64 end,
     rb_u64 sub_i = 0;   /* 已遍历子块序号（bit i = pre_base+i*block_size） */
     nh=lock_stripes(s,offset,end,held,0);
     while(pos<end){
-        rb_u64 cs, sub_start, sub_end, remain, sr; rb_u32 idx; int full;
+        rb_u64 cs, sub_start, remain, sr; rb_u32 idx; int full;
         size_t n; struct rb_chunk *c;
         /* [OPT-BIGWR 2026-11-01] chunk-granular fast path for whole-chunk writes.
          * The per-sub loop below costs (per 64KiB chunk) 16 hash lookups, 16
@@ -145,7 +145,7 @@ static void rb_write_pass1(rb_stream *s, rb_u64 offset, rb_u64 end,
          * dirty set, same loaded set, same cached/stripe_wb accounting, same
          * pre[] snapshot taken before the first byte is written. */
         if(!(pos & eng->chunk_mask) && (end-pos)>=(rb_u64)eng->chunk_size &&
-           !excl_hit(s,pos) && !excl_hit(s,pos+(rb_u64)eng->chunk_size-1)){
+           !excl_overlaps(s,pos,pos+(eng->chunk_size-eng->block_size))){
             struct rb_chunk *cf=chunk_lookup(s,pos);
             if(!cf && can_create(eng) && lfu_admit(eng,pos)) cf=chunk_create(s,pos);
             if(cf){
@@ -171,10 +171,10 @@ static void rb_write_pass1(rb_stream *s, rb_u64 offset, rb_u64 end,
             }
         }
         cs=(pos & ~eng->chunk_mask); idx=sub_index(eng,pos);
-        sub_start=cs+((rb_u64)idx<<eng->sub_shift); sub_end=sub_start+eng->block_size;
-        full=(pos<=sub_start&&end>=sub_end);
-        remain=end-pos; sr=sub_end-pos;
+        sub_start=cs+((rb_u64)idx<<eng->sub_shift);
+        remain=end-pos; sr=eng->block_size-(pos-sub_start);
         n=(size_t)(remain<sr?remain:sr);
+        full=(n==eng->block_size);
         /* [OPT-EXCL] excluded sub-block: never absorbed, never dirtied, never
          * written back later - it goes straight to the lower device as a
          * "direct" range, exactly like a capacity-limit bypass. Checked before
@@ -184,6 +184,14 @@ static void rb_write_pass1(rb_stream *s, rb_u64 offset, rb_u64 end,
             direct_append(direct,dcount,max_direct,pos,n);
             RB_AADD64(&s->excl_bytes,(rb_i64)n);
             RB_AADD64(&s->excl_ops,1);          /* 子块级计数 */
+            pos+=n; sub_i++;
+            continue;
+        }
+        /* The last aligned block has no representable exclusive end. Cache
+         * writeback and read-modify-write both require an entire block. */
+        if(sub_start>UINT64_MAX-eng->block_size){
+            if(pre_ok && pre->dseq) pre->dseq[sub_i]=0;
+            direct_append(direct,dcount,max_direct,pos,n);
             pos+=n; sub_i++;
             continue;
         }
@@ -362,7 +370,7 @@ int rb_write_ex(rb_stream *s, rb_u64 offset, const void *buf, size_t len,
     if(pre){
         rb_u64 base = offset & ~((rb_u64)eng->block_size-1);
         rb_u64 nbits = ((end-1-base) >> eng->sub_shift) + 1;
-        if(!pre->mask || nbits > (rb_u64)pre->max_bits){
+        if(!pre->mask || pre->max_bits <= 0 || nbits > (rb_u64)pre->max_bits){
             pre->bits = -1;   /* 容量不足：绝不因快照失败一次写 */
         }else{
             pre->bits = (int)nbits;
@@ -409,14 +417,15 @@ int rb_stream_dirty_mask(rb_stream *s, rb_u64 offset, rb_u64 len,
                          uint32_t *dseq_out)
 {
     rb_engine *eng; rb_u32 held[RB_NSTRIPES]; int nh, nbits, i;
-    rb_u64 end, base;
+    rb_u64 end, base, count;
     if(!s||!mask||len==0)return 0;
     end=offset+len; if(end<offset)return -1;
     eng=s->eng;
     base=offset & ~((rb_u64)eng->block_size-1);
     if(base_out)*base_out=base;
-    nbits=(int)(((end-1-base)>>eng->sub_shift)+1);
-    if(nbits>max_bits)return -1;
+    count=((end-1-base)>>eng->sub_shift)+1;
+    if(max_bits<=0 || count>(rb_u64)max_bits)return -1;
+    nbits=(int)count;
     memset(mask,0,((size_t)nbits+7)/8);
     nh=lock_stripes(s,base,end,held,1);
     for(i=0;i<nbits;i++){
@@ -426,7 +435,7 @@ int rb_stream_dirty_mask(rb_stream *s, rb_u64 offset, rb_u64 len,
         /* [FIX R2-M6] dseq 无条件捕获（chunk 存在即采，无论是否已脏）：
          * 免账证据"现 dseq==快照+1"恰好需要"快照时未脏"子块的 dseq 基线——
          * 快照无 chunk 记 0，本次写新建块 dseq=1，0+1 判定自然成立 */
-        if(c && dseq_out) dseq_out[i]=c->dseq[idx];
+        if(dseq_out) dseq_out[i]=c ? c->dseq[idx] : 0;
         if(c&&(c->dirty&(uint16_t)(1u<<idx)))
             mask[i>>3]|=(uint8_t)(1u<<(i&7));
     }
@@ -443,9 +452,9 @@ int rb_stream_dirty_mask(rb_stream *s, rb_u64 offset, rb_u64 len,
  *   防窗口内把含失败写字节/旧内容的子块落盘——[FIX R2-M5]），锁外 readback
  *   从盘恢复被覆盖段，再一次 WLOCK 按 epoch+dseq 双校验完成"恢复+清位"，
  *   未覆盖段的早期 ack 数据继续待回写——早期数据不丢、失败写不持久化；
- * - 恢复失败：清 restoring+dirty+loaded，丢 + 计 lost（保守方向）；
- *   dseq 不符（窗口内他人已重写该子块）：仅清 restoring，缓存以新写为权威。
- * readback 盘 I/O 绝不持 stripe 锁（R2 纪律），恢复按 epoch+dseq 校验。 */
+ * - 仅置位的恢复能清自己的 restoring 位。若窗口内子块数据代已变化，
+ *   不使用此次 readback 结果，也不丢缓存；同代恢复失败则丢并计 lost。
+ * readback 盘 I/O 绝不持 stripe 锁（R2 纪律）。 */
 #define RB_INV_RESTORE_MAX 16
 struct rb_inv_restore { rb_u64 cs; rb_u64 seg_off; rb_u64 seg_len; rb_u32 idx; rb_u64 epoch; rb_u32 dseq; };
 void rb_stream_invalidate_range_ex2(rb_stream *s, rb_u64 offset, rb_u64 len,
@@ -469,11 +478,13 @@ void rb_stream_invalidate_range_ex2(rb_stream *s, rb_u64 offset, rb_u64 len,
     pos=offset;
     while(pos<end){
         rb_u64 cs=(pos & ~eng->chunk_mask); rb_u32 idx=sub_index(eng,pos);
-        rb_u64 sub_start=cs+((rb_u64)idx<<eng->sub_shift), sub_end=sub_start+eng->block_size;
+        rb_u64 sub_start=cs+((rb_u64)idx<<eng->sub_shift);
+        rb_u64 span=eng->block_size-(pos-sub_start);
         struct rb_chunk *c=chunk_lookup(s,cs);
+        if(span>end-pos) span=end-pos;
         if(c){
             int was_dirty=((c->dirty & (uint16_t)(1u<<idx))!=0);
-            int full=(offset<=sub_start)&&(end>=sub_end);
+            int full=(span==eng->block_size);
             int keep=0;
             if(was_dirty){
                 /* [150/N-150-7 2026-11-11] allow_keep=0 的调用方语义是
@@ -486,25 +497,26 @@ void rb_stream_invalidate_range_ex2(rb_stream *s, rb_u64 offset, rb_u64 len,
                      * dirty/loaded 均保留，恢复在锁外 readback + 短 WLOCK 内完成 */
                     uint16_t m=(uint16_t)(1u<<idx);
                     rst[nrst].cs=cs;
-                    rst[nrst].seg_off=(offset>sub_start)?offset:sub_start;
-                    rst[nrst].seg_len=((end<sub_end)?end:sub_end)-rst[nrst].seg_off;
+                    rst[nrst].seg_off=pos;
+                    rst[nrst].seg_len=span;
                     rst[nrst].idx=idx; rst[nrst].epoch=c->epoch;
                     /* [FIX DATA-3 R4] keep 也升脏代：置位前在途 stage run 凭
                      * dseq 在 stage_revalidate 处弃写（与 stage_run 复核双保险）；
                      * rst.dseq 记升代后值，恢复完成同代配对。 */
                     c->dseq[idx]++;
-                    rst[nrst].dseq=c->dseq[idx]; nrst++;
+                    c->restore_seq[idx]=c->dseq[idx];
+                    rst[nrst].dseq=c->restore_seq[idx]; nrst++;
                     c->restoring=(uint16_t)(c->restoring|m);
                     keep=1;
                 }else{
                     int pre=0, evidence=0;
-                    if(pre_dirty && sub_start>=pre_base){
+                    if(pre_dirty && pre_bits>0 && sub_start>=pre_base){
                         rb_u64 bit=(sub_start-pre_base)>>eng->sub_shift;
                         if(bit<(rb_u64)pre_bits) pre=(pre_dirty[bit>>3]>>(bit&7))&1;
                     }
                     /* [FIX R2-M6] dseq 证据：现 dseq==快照+1 → 脏仅由本次写产生
                      * （快照时无 chunk 记 0，新建块 dseq=1，判定自然成立） */
-                    if(pre_dseq && sub_start>=pre_base){
+                    if(pre_dseq && pre_bits>0 && sub_start>=pre_base){
                         rb_u64 bit=(sub_start-pre_base)>>eng->sub_shift;
                         if(bit<(rb_u64)pre_bits &&
                            c->dseq[idx]==(rb_u32)pre_dseq[bit]+1) evidence=1;
@@ -521,6 +533,7 @@ void rb_stream_invalidate_range_ex2(rb_stream *s, rb_u64 offset, rb_u64 len,
             }
             if(!keep){
                 c->loaded=(uint16_t)(c->loaded & ~(1u<<idx));
+                c->restoring=(uint16_t)(c->restoring & ~(1u<<idx));
                 if(was_dirty && c->dirty==0){
                     rb_u32 ck=chain_of(c->start);   /* [D2] 片锁 */
                     RB_M_LOCK(&s->chain[ck]);
@@ -532,12 +545,12 @@ void rb_stream_invalidate_range_ex2(rb_stream *s, rb_u64 offset, rb_u64 len,
                 }
             }
         }
-        pos=cs+((rb_u64)(idx+1)<<eng->sub_shift);
+        pos+=span;
     }
     unlock_stripes(s,held,nh);
     if(lost) RB_AADD64(&eng->stats.lost_dirty_bytes,lost);
 
-    /* 锁外恢复混合子块（盘 I/O 不持锁）；落锁后 epoch+dseq 双校验后短临界区手术 */
+    /* 锁外 readback，完成时分别校验恢复所有权与数据版本。 */
     for(i=0;i<nrst;i++){
         unsigned char *tmp=(unsigned char *)CORE_MALLOC((size_t)rst[i].seg_len);
         int rr=1; rb_u32 k; struct rb_chunk *c;
@@ -548,10 +561,14 @@ void rb_stream_invalidate_range_ex2(rb_stream *s, rb_u64 offset, rb_u64 len,
         k=stripe_of(rst[i].cs);
         RB_RW_WLOCK(&s->stripes[k]);
         c=chunk_lookup(s,rst[i].cs);
-        if(c && c->epoch==rst[i].epoch){
-            uint16_t m=(uint16_t)(1u<<rst[i].idx);
-            c->restoring=(uint16_t)(c->restoring & ~m);   /* 任何出口先解除恢复中位 */
-            if(tmp && rr==0 && c->dseq[rst[i].idx]==rst[i].dseq){
+        rb_u32 idx=rst[i].idx;
+        uint16_t m=(uint16_t)(1u<<idx);
+        if(c && c->epoch==rst[i].epoch && (c->restoring&m) &&
+           c->restore_seq[idx]==rst[i].dseq){
+            c->restoring=(uint16_t)(c->restoring & ~m);
+            if(c->dseq[idx]!=rst[i].dseq){
+                /* 子块已更新，不再复制磁盘数据或因本次失败丢弃子块。 */
+            }else if(tmp && rr==0){
                 /* [FIX R2-M5] epoch+dseq 双校验通过：窗口内无人重写该子块，
                  * 盘上内容即恢复源，原子换入被覆盖段；dirty 保留待回写
                  * （组合数据 = 未覆盖段早期 ack + 覆盖段盘面内容） */
@@ -559,21 +576,18 @@ void rb_stream_invalidate_range_ex2(rb_stream *s, rb_u64 offset, rb_u64 len,
                  * 径撕裂检测桩（seq 与 dseq 是两套代——R4 的 dseq 升代只封闭
                  * 回写复检，快读者只认 seq；缺桩=恢复换入期间并发快读可拷到
                  * 半换入内容且 seq 不变=撕裂漏检）。 */
-                RB_SEQ_BUMP(c,rst[i].idx);
+                RB_SEQ_BUMP(c,idx);
                 memcpy(c->data+(size_t)(rst[i].seg_off-rst[i].cs),tmp,(size_t)rst[i].seg_len);
-                RB_SEQ_BUMP(c,rst[i].idx);
+                RB_SEQ_BUMP(c,idx);
                 /* [FIX WS-RACE-2] 数据已改：升脏代使在途回写落盘前复检弃写 */
-                c->dseq[rst[i].idx]++;
-            }else if(tmp && rr==0){
-                /* [FIX R2-M5(c)] 窗口内他人已重写该子块（dseq 不符）：
-                 * 缓存以新写为权威，绝不 memcpy 旧盘数据压垮已 ack 字节 */
+                c->dseq[idx]++;
             }else{
                 /* 恢复失败（readback 错/无内存）：丢该子块，如实记账。
                  * 摘链/销毁统一走 chunk_destroy（内部含 hash/lru/dirty 摘链） */
                 int was_dirty = (c->dirty != 0);   /* [FIX R6C-01] 迁移前捕获链表成员身份 */
                 if(c->dirty&m){
                     c->dirty=(uint16_t)(c->dirty & ~m);
-                    c->dseq[rst[i].idx]++;   /* [FIX WS-RACE-2] 状态已变：升代 */
+                    c->dseq[idx]++;   /* [FIX WS-RACE-2] 状态已变：升代 */
                     RB_AADD64(&eng->total_dirty,-(rb_i64)eng->block_size);
                     RB_AADD64(&s->dirty_bytes,-(rb_i64)eng->block_size);
                     RB_AADD64(&eng->stats.lost_dirty_bytes,(rb_i64)eng->block_size);

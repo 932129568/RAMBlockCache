@@ -16,7 +16,7 @@
     Gate18 (check_proto_codegen.py) : C 头 ──生成器──▶ 生成物（逐字节）
     本门 (Gate12)                   : C 头 ──▶ 生成物字段表 逐字段比对
                                       + 三处副本「确实由生成表驱动」的结构断言
-                                      + http-transport.ts zod 键集 ⊆ RB_CONFIG
+                                      + 当前 GET_CONFIG schema 键集 ⊆ RB_CONFIG
 
   仍是"先剥离注释再比对"：只加 `//` 前缀的移除必须能被检出。
 
@@ -36,12 +36,13 @@ SCRIPT_NAME = "check_config_decode_contract.py"
 # 161 号 §1.4：解码侧被 Gate12 锁死，编码侧裸奔——"少编码一个字段，驱动
 # RbApplyConfig 收到 0 并持久化"（66 号白屏事故的结构性成因）。
 #   #4 bridge/server/index.ts  encodeParams(method===2)：全量编码 RB_CONFIG
-#   #5 src/bridge/http-transport.ts  configSchema：zod 校验键集
+#   #5 GET_CONFIG 的 configSchema：zod 校验键集
 #   #6 src/protocol/types.ts          RbConfig 类型
 # [166 2026-11-12] #4/#6 与 decodeConfig 已改为**遍历生成表**（不再手写偏移）；
 # 生成物由 src/ctl/rb_proto.h 产出，Gate18 守 C 头 ↔ 生成物，本门守生成物 ↔ 消费方。
 INDEX_TS = ROOT / "src/ui/web" / "bridge" / "server" / "index.ts"
 HTTP_TS = ROOT / "src/ui/web" / "src" / "bridge" / "http-transport.ts"
+RPC_SCHEMA_TS = ROOT / "src/ui/web" / "src" / "protocol" / "v11-rpc.ts"
 TYPES_TS = ROOT / "src/ui/web" / "src" / "protocol" / "types.ts"
 CODEGEN_TS = ROOT / "src/ui/web" / "src" / "protocol" / "rb-config.generated.ts"
 
@@ -231,7 +232,9 @@ def main():
     fails = []
     RUST_DAEMON = ROOT / "src" / "bridge-daemon" / "src" / "main.rs"
     v11_mode = (not DECODE_TS.is_file() or not INDEX_TS.is_file()) and RUST_DAEMON.is_file()
-    req_files = (PROTO_H, RUST_DAEMON, HTTP_TS, TYPES_TS, CODEGEN_TS, CI_YML) if v11_mode else (PROTO_H, DECODE_TS, INDEX_TS, HTTP_TS, TYPES_TS, CODEGEN_TS, CI_YML)
+    schema_path = RPC_SCHEMA_TS if v11_mode else HTTP_TS
+    bridge_files = (RUST_DAEMON, RPC_SCHEMA_TS) if v11_mode else (DECODE_TS, INDEX_TS)
+    req_files = (PROTO_H, HTTP_TS, TYPES_TS, CODEGEN_TS, CI_YML) + bridge_files
     for p in req_files:
         if not p.is_file():
             fails.append("missing file: " + str(p))
@@ -262,7 +265,14 @@ def main():
     enc = check_encoder(strip_ts_comments(index_raw))
     types_raw = TYPES_TS.read_text(encoding="utf-8-sig")
     tys = parse_ts_interface(types_raw)
-    schema = parse_zod_keys(HTTP_TS.read_text(encoding="utf-8-sig"), "configSchema")
+    http = strip_ts_comments(HTTP_TS.read_text(encoding="utf-8-sig"))
+    schema_src = strip_ts_comments(schema_path.read_text(encoding="utf-8-sig")) if v11_mode else http
+    schema = parse_zod_keys(schema_src, "configSchema")
+    if v11_mode and (
+        not re.search(r"""import\s*\{[^}]*\bconfigSchema\b[^}]*\}\s*from\s*['"]@protocol/v11-rpc['"]""", http)
+        or not re.search(r"this\.call\(\s*RB_MSG\.GET_CONFIG\s*,\s*configSchema\b", http)
+    ):
+        fails.append("http-transport.ts: GET_CONFIG must use configSchema from @protocol/v11-rpc")
 
     if c_fields is None:
         fails.append("rb_proto.h: RB_CONFIG struct not found")
@@ -310,12 +320,23 @@ def main():
     # ── B. 三处副本必须由生成表驱动（不再手写偏移）──
     # 这些断言守的是"不得退回手写副本"，不是"手写副本是否与 C 一致"：
     # 一旦有人把偏移表抄回来，即使数值暂时正确也 FAIL。
-    rust_raw = RUST_DAEMON.read_text(encoding="utf-8") if v11_mode else ""
     if v11_mode:
-        if "fn decode_config_json(data: &[u8])" not in rust_raw or "read_u32(data, 152)" not in rust_raw:
-            fails.append("bridge-daemon/src/main.rs: decode_config_json missing TinyLFU@152")
-        if "fn encode_config_payload(body: &str) -> [u8; 156]" not in rust_raw or "out[152..156]" not in rust_raw:
-            fails.append("bridge-daemon/src/main.rs: encode_config_payload missing TinyLFU@152 or [u8; 156]")
+        rust = strip_ts_comments(RUST_DAEMON.read_text(encoding="utf-8-sig"))
+        size_match = re.search(r"(?m)^const\s+RB_CONFIG_SIZE\s*:\s*usize\s*=\s*(\d+)\s*;", rust)
+        rust_size = int(size_match.group(1)) if size_match else None
+        if rust_size is None or rust_size != sizeof or rust_size != gen_size:
+            fails.append("bridge-daemon/src/main.rs: RB_CONFIG_SIZE=%r must match C/TS sizes %r/%r"
+                         % (rust_size, sizeof, gen_size))
+        tiny_offset = dict(c_fields or []).get("TinyLFU")
+        if sizeof is None or tiny_offset != sizeof - 4:
+            fails.append("rb_proto.h: TinyLFU must be the final u32 in RB_CONFIG")
+        decoder = re.search(r"^fn decode_config_json\(data: &\[u8\]\).*?^}", rust, re.M | re.S)
+        encoder = re.search(r"^fn encode_config_payload\(body: &str\)\s*->\s*\[u8;\s*RB_CONFIG_SIZE\]\s*\{.*?^}",
+                            rust, re.M | re.S)
+        if tiny_offset is None or not decoder or f"read_u32(data, {tiny_offset})" not in decoder.group(0):
+            fails.append("bridge-daemon/src/main.rs: decode_config_json must read TinyLFU at its C wire offset")
+        if tiny_offset is None or not encoder or f"out[{tiny_offset}..{sizeof}]" not in encoder.group(0):
+            fails.append("bridge-daemon/src/main.rs: encode_config_payload must use RB_CONFIG_SIZE and write TinyLFU at its C wire offset")
     elif not dec["found"]:
         fails.append("proto-decode.ts: decodeConfig() not found")
     else:
@@ -367,14 +388,14 @@ def main():
         c_full = c_full[:vf_off // 4] + ["VolumeFilter"] + c_full[vf_off // 4:]
 
     if schema is None:
-        fails.append("http-transport.ts: configSchema zod object not found")
+        fails.append(f"{schema_path.name}: configSchema zod object not found")
     else:
         unknown = [k for k in schema if k not in c_full]
         if unknown:
-            fails.append("http-transport.ts: configSchema keys not in RB_CONFIG: %s" % unknown)
+            fails.append(f"{schema_path.name}: configSchema keys not in RB_CONFIG: {unknown}")
         lost = [k for k in SCHEMA_FLOOR if k not in schema]
         if lost:
-            fails.append("http-transport.ts: configSchema dropped published key(s): %s" % lost)
+            fails.append(f"{schema_path.name}: configSchema dropped published key(s): {lost}")
 
     print("== check_config_decode_contract (Gate12) ==")
     print("  C  u32 fields : %s" % (len(c_fields) if c_fields else "n/a"))

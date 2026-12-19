@@ -11,10 +11,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod log_archive;
+mod boot_policy;
+mod feature_request;
+mod process_exclusions;
+mod v12;
+mod workers;
+
 const RB_MSG_SIZE: usize = 8224;
 const RB_MSG_HEADER_SIZE: usize = 16;
+const RB_CONFIG_SIZE: usize = 156;
+// RB_CONFIG_APPLIED_REPLY in src/ctl/rb_proto.h.
+const RB_CONFIG_APPLIED_REPLY: u32 = 0x52424341;
 const IOCTL_RB_REQUEST: u32 = (0x00000022u32 << 16) | (0x800u32 << 2);
-const IOCTL_RB_EXCLUDE: u32 = (0x00000022u32 << 16) | (0x808u32 << 2);
+static FEATURE_UPDATE: Mutex<()> = Mutex::new(());
 const IOCTL_RB_BOOTCFG: u32 = (0x00000022u32 << 16) | (0x80Au32 << 2);
 const RB_BOOTCFG_SIZE: usize = 80;
 const RB2_IOCTL_STATS: u32 = (0x00000022u32 << 16) | (0x901u32 << 2);
@@ -69,6 +79,12 @@ enum IoctlError {
     DriverAbsent(u32),
     AccessDenied(u32),
     Failed(u32, String),
+}
+
+struct RbIoctlReply {
+    status: i32,
+    buffer: Vec<u8>,
+    returned: usize,
 }
 
 #[cfg(windows)]
@@ -129,7 +145,7 @@ mod win32 {
     }
 
     pub type HKEY = *mut c_void;
-    pub const HKEY_LOCAL_MACHINE: HKEY = 0x80000002usize as HKEY;
+    pub const HKEY_LOCAL_MACHINE: HKEY = 0x80000002u32 as i32 as isize as HKEY;
     pub const KEY_READ: u32 = 0x20019;
     pub const KEY_SET_VALUE: u32 = 0x0002;
     pub const REG_DWORD: u32 = 4;
@@ -246,7 +262,7 @@ mod win32 {
     pub type HANDLE = *mut core::ffi::c_void;
 }
 
-fn send_rb_ioctl(method: u32, payload_init: &[u8]) -> Result<(i32, Vec<u8>), IoctlError> {
+fn send_rb_ioctl(method: u32, payload_init: &[u8]) -> Result<RbIoctlReply, IoctlError> {
     #[cfg(windows)]
     unsafe {
         let handle = open_rb_device()?;
@@ -280,7 +296,7 @@ fn send_rb_ioctl(method: u32, payload_init: &[u8]) -> Result<(i32, Vec<u8>), Ioc
             ));
         }
         let status = i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-        Ok((status, buf))
+        Ok(RbIoctlReply { status, buffer: buf, returned: returned as usize })
     }
 
     #[cfg(not(windows))]
@@ -330,13 +346,17 @@ fn reg_features_subkey() -> Vec<u16> {
 }
 
 fn reg_get_dword(name: &str, default: u32) -> u32 {
+    reg_read_dword(name, default).unwrap_or(default)
+}
+
+fn reg_read_dword(name: &str, default: u32) -> Option<u32> {
     #[cfg(windows)]
     unsafe {
         let sub = reg_features_subkey();
         let val_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let mut hkey: win32::HKEY = std::ptr::null_mut();
         if win32::RegOpenKeyExW(win32::HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, win32::KEY_READ, &mut hkey) != 0 {
-            return default;
+            return None;
         }
         let mut ty: u32 = 0;
         let mut data: u32 = default;
@@ -350,16 +370,21 @@ fn reg_get_dword(name: &str, default: u32) -> u32 {
             &mut sz,
         );
         win32::RegCloseKey(hkey);
-        if rc == 0 && ty == win32::REG_DWORD && sz >= 4 {
-            return data;
+        if rc == 2 { return Some(default); }
+        if rc == 0 && ty == win32::REG_DWORD && sz == 4 {
+            return Some(data);
         }
     }
     #[cfg(not(windows))]
     let _ = name;
-    default
+    None
 }
 
 fn reg_set_dword(name: &str, val: u32) -> Result<(), String> {
+    reg_write(name, 4, &val.to_le_bytes())
+}
+
+fn reg_write(name: &str, ty: u32, data: &[u8]) -> Result<(), String> {
     #[cfg(windows)]
     unsafe {
         let sub = reg_features_subkey();
@@ -383,9 +408,9 @@ fn reg_set_dword(name: &str, val: u32) -> Result<(), String> {
             hkey,
             val_name.as_ptr(),
             0,
-            win32::REG_DWORD,
-            &val as *const u32 as *const u8,
-            4,
+            ty,
+            data.as_ptr(),
+            data.len() as u32,
         );
         win32::RegCloseKey(hkey);
         if rc2 != 0 {
@@ -395,62 +420,59 @@ fn reg_set_dword(name: &str, val: u32) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = (name, val);
+        let _ = (name, ty, data);
         Err("unsupported platform".to_string())
     }
 }
 
-fn reg_delete_value(name: &str) {
+fn reg_delete_value(name: &str) -> Result<(), String> {
     #[cfg(windows)]
     unsafe {
         let sub = reg_features_subkey();
         let val_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let mut hkey: win32::HKEY = std::ptr::null_mut();
-        if win32::RegOpenKeyExW(win32::HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, win32::KEY_SET_VALUE, &mut hkey) == 0 {
-            win32::RegDeleteValueW(hkey, val_name.as_ptr());
-            win32::RegCloseKey(hkey);
-        }
+        let rc = win32::RegOpenKeyExW(win32::HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, win32::KEY_SET_VALUE, &mut hkey);
+        if rc != 0 { return Err(format!("RegOpenKeyExW failed: {rc}")); }
+        let rc = win32::RegDeleteValueW(hkey, val_name.as_ptr());
+        win32::RegCloseKey(hkey);
+        if rc == 0 || rc == 2 { return Ok(()); }
+        return Err(format!("RegDeleteValueW({name}) failed: {rc}"));
     }
     #[cfg(not(windows))]
-    let _ = name;
+    { let _ = name; Err("unsupported platform".into()) }
 }
 
-fn reg_get_multi_sz(name: &str) -> Vec<String> {
+fn reg_get_multi_sz(name: &str) -> Result<Vec<String>, String> {
     #[cfg(windows)]
     unsafe {
         let sub = reg_features_subkey();
-        let val_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut hkey: win32::HKEY = std::ptr::null_mut();
-        if win32::RegOpenKeyExW(win32::HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, win32::KEY_READ, &mut hkey) != 0 {
-            return Vec::new();
+        let value: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut key = std::ptr::null_mut();
+        let rc = win32::RegOpenKeyExW(win32::HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, win32::KEY_READ, &mut key);
+        if rc != 0 { return Err(format!("无法打开特性配置 ({rc})")); }
+        let mut buf = vec![0u16; 8192];
+        let mut size = (buf.len() * 2) as u32;
+        let mut ty = 0;
+        let rc = win32::RegQueryValueExW(key, value.as_ptr(), std::ptr::null(), &mut ty,
+                                         buf.as_mut_ptr().cast(), &mut size);
+        win32::RegCloseKey(key);
+        if rc == 2 { return Ok(Vec::new()); } // ERROR_FILE_NOT_FOUND
+        if rc != 0 || ty != win32::REG_MULTI_SZ || size % 2 != 0 {
+            return Err(format!("无法读取进程排除名单 ({rc})"));
         }
-        let mut ty: u32 = 0;
-        let mut sz: u32 = 0;
-        let rc = win32::RegQueryValueExW(hkey, val_name.as_ptr(), std::ptr::null(), &mut ty, std::ptr::null_mut(), &mut sz);
-        if rc != 0 || ty != win32::REG_MULTI_SZ || sz < 4 {
-            win32::RegCloseKey(hkey);
-            return Vec::new();
-        }
-        let mut buf = vec![0u8; sz as usize];
-        let rc2 = win32::RegQueryValueExW(hkey, val_name.as_ptr(), std::ptr::null(), &mut ty, buf.as_mut_ptr(), &mut sz);
-        win32::RegCloseKey(hkey);
-        if rc2 != 0 {
-            return Vec::new();
-        }
-        let u16s: Vec<u16> = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let mut out = Vec::new();
-        for part in u16s.split(|&x| x == 0) {
-            if part.is_empty() {
-                break;
-            }
-            out.push(String::from_utf16_lossy(part));
-        }
-        return out;
+        buf.truncate(size as usize / 2);
+        if buf == [0] || buf == [0, 0] { return Ok(Vec::new()); }
+        let invalid = "进程排除名单格式无效";
+        let entries = buf.strip_suffix(&[0, 0]).ok_or(invalid)?;
+        entries.split(|&x| x == 0).map(|part| {
+            if part.is_empty() { return Err(invalid.to_string()); }
+            String::from_utf16(part).map_err(|_| invalid.to_string())
+        }).collect()
     }
     #[cfg(not(windows))]
     {
         let _ = name;
-        Vec::new()
+        Err("unsupported platform".to_string())
     }
 }
 
@@ -646,7 +668,66 @@ fn decode_version_json(data: &[u8]) -> String {
     )
 }
 
+// Only decode returned bytes. The allocation is sized for every RPC and its
+// zeroed tail is not evidence that the driver provided a statistics sample.
+fn stats_reply_json(reply: &RbIoctlReply) -> Option<String> {
+    let received = reply.buffer.get(..reply.returned)?;
+    let data = received.get(RB_MSG_HEADER_SIZE..)?;
+    if reply.status != 0 || read_u32(received, 0) != RB_MSG_GET_STATS
+        || read_u32(received, 4) as usize != RB_MSG_SIZE
+        // Failsafe, B-12 and U1 predate geometry. Older bridges also
+        // accept the four complete u32 prefixes of the geometry extension.
+        || !(matches!(data.len(), 1248 | 1256 | 1280 | 1284 | 1288 | 1292 | 1296)
+             || (data.len() >= 1304 && data.len() % 8 == 0)) {
+        return None;
+    }
+    Some(decode_stats_json(data))
+}
+
+#[cfg(test)]
+mod stats_reply_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_partial_statistics_and_never_reads_unreturned_geometry() {
+        let mut reply = RbIoctlReply { status: 0, buffer: vec![0; RB_MSG_SIZE], returned: 0 };
+        reply.buffer[..4].copy_from_slice(&RB_MSG_GET_STATS.to_le_bytes());
+        reply.buffer[4..8].copy_from_slice(&(RB_MSG_SIZE as u32).to_le_bytes());
+        let geometry = RB_MSG_HEADER_SIZE + 1280;
+        reply.buffer[geometry..geometry+4].copy_from_slice(&65536u32.to_le_bytes());
+        for bad in [0, 15, 16, geometry-33, geometry-25, geometry-1, geometry+1,
+                    geometry+23, geometry+25, RB_MSG_SIZE+1] {
+            reply.returned = bad;
+            assert!(stats_reply_json(&reply).is_none());
+        }
+        reply.buffer[geometry-24..geometry-20].copy_from_slice(&123u32.to_le_bytes());
+        for old in [1248, 1256] {
+            reply.returned = RB_MSG_HEADER_SIZE + old;
+            let json = stats_reply_json(&reply).unwrap();
+            assert!(json.contains(r#""CacheReadLatP50Us":0,"#));
+            assert!(json.contains(r#""EngineBlockSize":0,"#));
+        }
+        for extra in [0, 4, 8, 12, 16, 24, 32] {
+            reply.returned = geometry + extra;
+            let json = stats_reply_json(&reply).unwrap();
+            assert!(json.contains(if extra == 0 { r#""EngineBlockSize":0,"# } else { r#""EngineBlockSize":65536,"# }));
+            assert!(json.contains(r#""BridgeClockId":""#));
+            assert!(json.contains(r#""BridgeSampleUs":"#));
+        }
+        reply.status = -1;
+        assert!(stats_reply_json(&reply).is_none());
+        reply.status = 0;
+        reply.buffer[0] = 0;
+        assert!(stats_reply_json(&reply).is_none());
+    }
+}
+
 fn decode_stats_json(data: &[u8]) -> String {
+    // Add metadata only to the JSON view. A new daemon starts a new clock.
+    static CLOCK: std::sync::OnceLock<(Instant, u128)> = std::sync::OnceLock::new();
+    let (origin, clock_id) = CLOCK.get_or_init(|| (Instant::now(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    let sampled_us = origin.elapsed().as_micros();
     let mut stripe_read = String::from("[");
     let mut stripe_write = String::from("[");
     for i in 0..64 {
@@ -662,7 +743,8 @@ fn decode_stats_json(data: &[u8]) -> String {
 
     format!(
         concat!(
-            r#"{{"ReadReq":{},"ReadHit":{},"ReadBytes":{},"ReadHitBytes":{},"#,
+            r#"{{"BridgeClockId":"{}","BridgeSampleUs":{},"#,
+            r#""ReadReq":{},"ReadHit":{},"ReadBytes":{},"ReadHitBytes":{},"#,
             r#""WriteReq":{},"WriteBytes":{},"WriteCached":{},"WbFlush":{},"WbBytes":{},"#,
             r#""EvictBytes":{},"CurBytes":{},"DirtyBytes":{},"ChunkCount":{},"#,
             r#""InstanceCount":{},"CacheSizeMB":{},"EffectiveCacheMB":{},"WriteBackMode":{},"#,
@@ -677,6 +759,7 @@ fn decode_stats_json(data: &[u8]) -> String {
             r#""DiskReadLatP50Us":{},"DiskReadLatP95Us":{},"DiskReadLatP99Us":{},"#,
             r#""EngineBlockSize":{},"GeometryRebuildCount":{},"GeometryRebuildLastStatus":{},"GeometryRebuildInProgress":{},"LastGeometryRebuildUtc":{}}}"#
         ),
+        clock_id, sampled_us,
         read_u64(data, 0),
         read_u64(data, 8),
         read_u64(data, 16),
@@ -774,6 +857,54 @@ fn decode_config_json(data: &[u8]) -> String {
     )
 }
 
+fn decode_applied_config(reply: &RbIoctlReply) -> Option<String> {
+    let received = reply.buffer.get(..reply.returned)?;
+    if reply.status != 0
+        || received.len() != RB_MSG_HEADER_SIZE + RB_CONFIG_SIZE
+        || read_u32(received, 0) != RB_MSG_SET_CONFIG
+        || read_u32(received, 4) as usize != RB_MSG_SIZE
+        || read_u32(received, 12) != RB_CONFIG_APPLIED_REPLY
+    {
+        return None;
+    }
+    Some(decode_config_json(&received[RB_MSG_HEADER_SIZE..]))
+}
+
+#[cfg(test)]
+mod config_reply_tests {
+    use super::*;
+
+    #[test]
+    fn requires_a_complete_marked_success_reply_for_set_config() {
+        let mut reply = RbIoctlReply {
+            status: 0,
+            buffer: vec![0; RB_MSG_SIZE],
+            returned: RB_MSG_HEADER_SIZE + RB_CONFIG_SIZE,
+        };
+        reply.buffer[0..4].copy_from_slice(&RB_MSG_SET_CONFIG.to_le_bytes());
+        reply.buffer[4..8].copy_from_slice(&(RB_MSG_SIZE as u32).to_le_bytes());
+        reply.buffer[12..16].copy_from_slice(&RB_CONFIG_APPLIED_REPLY.to_le_bytes());
+        reply.buffer[RB_MSG_HEADER_SIZE..RB_MSG_HEADER_SIZE + 4].copy_from_slice(&1u32.to_le_bytes());
+        let complete = reply.returned;
+        let decoded = decode_applied_config(&reply).unwrap();
+        assert!(decoded.starts_with(r#"{"Enabled":1,"#));
+
+        for returned in [0, RB_MSG_HEADER_SIZE, complete - 1, complete + 1, RB_MSG_SIZE + 1] {
+            reply.returned = returned;
+            assert!(decode_applied_config(&reply).is_none());
+        }
+        reply.returned = complete;
+        reply.status = -1;
+        assert!(decode_applied_config(&reply).is_none());
+        reply.status = 0;
+        reply.buffer[0..4].copy_from_slice(&RB_MSG_GET_CONFIG.to_le_bytes());
+        assert!(decode_applied_config(&reply).is_none());
+        reply.buffer[0..4].copy_from_slice(&RB_MSG_SET_CONFIG.to_le_bytes());
+        reply.buffer[12..16].fill(0);
+        assert!(decode_applied_config(&reply).is_none());
+    }
+}
+
 fn decode_volumes_json(data: &[u8]) -> String {
     let count = read_u32(data, 0).min(8) as usize;
     let mut items = Vec::with_capacity(count);
@@ -845,12 +976,12 @@ fn decode_events_json(data: &[u8]) -> String {
     )
 }
 
-fn encode_config_payload(body: &str) -> [u8; 156] {
-    let mut out = [0u8; 156];
+fn encode_config_payload(body: &str) -> [u8; RB_CONFIG_SIZE] {
+    let mut out = [0u8; RB_CONFIG_SIZE];
     let mut got_existing = false;
-    if let Ok((0, raw)) = send_rb_ioctl(RB_MSG_GET_CONFIG, &[]) {
-        if raw.len() >= RB_MSG_HEADER_SIZE + 156 {
-            out.copy_from_slice(&raw[RB_MSG_HEADER_SIZE..RB_MSG_HEADER_SIZE + 156]);
+    if let Ok(RbIoctlReply { status: 0, buffer, .. }) = send_rb_ioctl(RB_MSG_GET_CONFIG, &[]) {
+        if buffer.len() >= RB_MSG_HEADER_SIZE + RB_CONFIG_SIZE {
+            out.copy_from_slice(&buffer[RB_MSG_HEADER_SIZE..RB_MSG_HEADER_SIZE + RB_CONFIG_SIZE]);
             got_existing = true;
         }
     }
@@ -979,20 +1110,173 @@ fn sanitize_rel_path(url_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-fn send_response_cached(mut stream: TcpStream, status: &str, content_type: &str, cache_control: &str, body: &[u8]) {
+fn send_response_with_headers(mut stream: TcpStream, status: &str, content_type: &str,
+                              cache_control: &str, extra_headers: &'static str, body: &[u8]) {
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nAccess-Control-Allow-Origin: http://127.0.0.1:5199\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nAccess-Control-Allow-Origin: http://127.0.0.1:5199\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         cache_control,
+        extra_headers,
         body.len()
     );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(body);
+    if let Err(error) = write_http_parts(&mut stream, header, body) {
+        // Navigation commonly cancels a pending response. Do not retry a
+        // partially written response or send the body after a header failure.
+        if !matches!(error.kind(), std::io::ErrorKind::BrokenPipe |
+            std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset) {
+            eprintln!("[rbc-bridge-daemon] response write failed: {error}");
+        }
+    }
+}
+
+fn write_http_parts(out: &mut impl Write, header: String, body: &[u8]) -> std::io::Result<()> {
+    // Send short status replies together, without copying large asset bodies.
+    if body.len() <= 4096 {
+        let mut combined = header.into_bytes();
+        combined.extend_from_slice(body);
+        out.write_all(&combined)
+    } else {
+        out.write_all(header.as_bytes())?;
+        out.write_all(body)
+    }
+}
+
+fn send_response_cached(stream: TcpStream, status: &str, content_type: &str,
+                        cache_control: &str, body: &[u8]) {
+    send_response_with_headers(stream, status, content_type, cache_control, "", body);
 }
 
 fn send_response(stream: TcpStream, status: &str, content_type: &str, body: &[u8]) {
     send_response_cached(stream, status, content_type, "no-cache", body);
+}
+
+#[derive(Default)]
+struct AcceptedEncoding {
+    brotli: Option<f32>,
+    gzip: Option<f32>,
+    identity: Option<f32>,
+    wildcard: Option<f32>,
+}
+
+impl AcceptedEncoding {
+    fn parse(headers: &str) -> Self {
+        let mut accepted = Self::default();
+        for line in headers.lines().skip(1) {
+            let Some((name, value)) = line.split_once(':') else { continue };
+            if !name.trim().eq_ignore_ascii_case("accept-encoding") { continue; }
+            for entry in value.split(',') {
+                let mut parts = entry.split(';');
+                let encoding = parts.next().unwrap_or("").trim();
+                let slot = if encoding.eq_ignore_ascii_case("br") {
+                    &mut accepted.brotli
+                } else if encoding.eq_ignore_ascii_case("gzip") {
+                    &mut accepted.gzip
+                } else if encoding.eq_ignore_ascii_case("identity") {
+                    &mut accepted.identity
+                } else if encoding == "*" {
+                    &mut accepted.wildcard
+                } else {
+                    continue;
+                };
+                let quality = parts.find_map(|parameter| {
+                    let (key, value) = parameter.split_once('=')?;
+                    key.trim().eq_ignore_ascii_case("q").then(|| {
+                        value.trim().parse::<f32>().ok()
+                            .filter(|weight| (0.0..=1.0).contains(weight)).unwrap_or(0.0)
+                    })
+                }).unwrap_or(1.0);
+                *slot = Some(slot.map_or(quality, |existing| existing.min(quality)));
+            }
+        }
+        accepted
+    }
+
+    fn identity_quality(&self) -> f32 {
+        self.identity.unwrap_or(if self.wildcard == Some(0.0) { 0.0 } else { 1.0 })
+    }
+
+    fn compressed_candidates(&self) -> impl Iterator<Item = &'static str> {
+        let score = |explicit: Option<f32>| explicit.or(self.wildcard).unwrap_or(0.0);
+        let br = ("br", score(self.brotli));
+        let gz = ("gzip", score(self.gzip));
+        let ordered = if br.1 >= gz.1 { [br, gz] } else { [gz, br] };
+        let identity = self.identity_quality();
+        ordered.into_iter().filter(move |(_, quality)| *quality > 0.0 && *quality >= identity)
+            .map(|(coding, _)| coding)
+    }
+}
+
+fn has_compressed_asset_name(path: &Path) -> bool {
+    if !matches!(path.extension().and_then(|value| value.to_str()), Some("js" | "css")) {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else { return false };
+    let Some(prefix_end) = stem.len().checked_sub(9) else { return false };
+    let suffix = &stem.as_bytes()[prefix_end..];
+    suffix[0] == b'-' && suffix[1..].iter().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_')
+    })
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    #[test]
+    fn response_boundaries_and_short_writes() {
+        #[derive(Default)]
+        struct Sink { calls: usize, limit: usize, bytes: Vec<u8> }
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                let n = bytes.len().min(self.limit);
+                self.bytes.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        for len in [0, 1, 4096, 4097] {
+            let payload = vec![0xff; len];
+            for limit in [31, usize::MAX] {
+                let mut sink = Sink { limit, ..Sink::default() };
+                write_http_parts(&mut sink, "header".into(), &payload).unwrap();
+                assert_eq!(&sink.bytes[..6], b"header");
+                assert_eq!(&sink.bytes[6..], &payload);
+                if limit == usize::MAX { assert_eq!(sink.calls, if len <= 4096 { 1 } else { 2 }); }
+            }
+            let mut closed = Sink::default();
+            assert!(write_http_parts(&mut closed, "header".into(), &payload).is_err());
+            assert_eq!(closed.calls, 1);
+        }
+    }
+
+    #[test]
+    fn respects_encoding_weights_and_explicit_rejection() {
+        let base = "GET /assets/index-DeadBeef.js HTTP/1.1";
+        let candidates = |header: &str| AcceptedEncoding::parse(&format!("{base}\n{header}"))
+            .compressed_candidates().collect::<Vec<_>>();
+        assert!(candidates("").is_empty());
+        assert_eq!(candidates("Accept-Encoding: br, GZip"), ["br", "gzip"]);
+        assert_eq!(candidates("Accept-Encoding: *"), ["br", "gzip"]);
+        assert_eq!(candidates("Accept-Encoding: br;q=0, gzip, *"), ["gzip"]);
+        assert_eq!(candidates("Accept-Encoding: br;q=0.8, gzip;q=1, identity;q=0.5"), ["gzip", "br"]);
+        assert!(candidates("Accept-Encoding: br;q=0.2, gzip;q=0.2, identity;q=0.8").is_empty());
+        let restricted = AcceptedEncoding::parse(&format!(
+            "{base}\nAccept-Encoding: *;q=0\nAccept-Encoding: gzip;q=0, identity;q=0"
+        ));
+        assert!(restricted.compressed_candidates().next().is_none());
+        assert_eq!(restricted.identity_quality(), 0.0);
+    }
+
+    #[test]
+    fn negotiates_only_hash_named_build_assets() {
+        assert!(has_compressed_asset_name(Path::new("assets/router-D-eF12_0.js")));
+        assert!(has_compressed_asset_name(Path::new("assets/index-Abc123_-.css")));
+        assert!(!has_compressed_asset_name(Path::new("index.html")));
+        assert!(!has_compressed_asset_name(Path::new("assets/runtime.js")));
+        assert!(!has_compressed_asset_name(Path::new("assets/router-D-eF12_0.js.gz")));
+    }
 }
 
 fn is_loopback_host_or_origin(hdr_str: &str) -> bool {
@@ -1023,9 +1307,9 @@ fn is_loopback_host_or_origin(hdr_str: &str) -> bool {
     true
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String, AcceptedEncoding)> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut header_end = None;
@@ -1077,7 +1361,12 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
     let method = parts.next()?.to_string();
     let raw_path = parts.next()?.to_string();
     let body = String::from_utf8_lossy(&raw[hend..need_end]).into_owned();
-    Some((method, raw_path, body))
+    let encoding = if method == "GET" && raw_path.starts_with("/assets/") {
+        AcceptedEncoding::parse(&hdr_str)
+    } else {
+        AcceptedEncoding::default()
+    };
+    Some((method, raw_path, body, encoding))
 }
 
 fn handle_rb_rpc(stream: TcpStream, req_body: &str) {
@@ -1125,13 +1414,22 @@ fn handle_rb_rpc(stream: TcpStream, req_body: &str) {
     };
 
     match send_rb_ioctl(method, &payload) {
-        Ok((status, raw)) => {
-            let data = &raw[RB_MSG_HEADER_SIZE..];
+        Ok(reply) => {
+            let status = reply.status;
+            let data = &reply.buffer[RB_MSG_HEADER_SIZE..];
             let data_json = if status == 0 {
                 match method {
                     RB_MSG_GET_VERSION => decode_version_json(data),
-                    RB_MSG_GET_STATS => decode_stats_json(data),
+                    RB_MSG_GET_STATS => match stats_reply_json(&reply) {
+                        Some(json) => json,
+                        None => {
+                            send_response(stream, "200 OK", "application/json; charset=utf-8",
+                                br#"{"status":-1,"message":"invalid driver statistics reply"}"#);
+                            return;
+                        }
+                    },
                     RB_MSG_GET_CONFIG => decode_config_json(data),
+                    RB_MSG_SET_CONFIG => decode_applied_config(&reply).unwrap_or_else(|| "null".to_string()),
                     RB_MSG_GET_VOLUMES => decode_volumes_json(data),
                     RB_MSG_GET_LOG => decode_logs_json(data),
                     RB_MSG_GET_EVENTS => decode_events_json(data),
@@ -1185,7 +1483,7 @@ fn handle_client(
     cfg_lock: &Arc<Mutex<RuntimeConfig>>,
     running: &Arc<AtomicBool>,
 ) {
-    let Some((method, raw_path, req_body)) = read_http_request(&mut stream) else {
+    let Some((method, raw_path, req_body, accepted_encoding)) = read_http_request(&mut stream) else {
         return;
     };
     let path_only = raw_path.split('?').next().unwrap_or("/");
@@ -1195,14 +1493,35 @@ fn handle_client(
         return;
     }
 
+    if method == "GET" && path_only == "/api/ready" {
+        send_response_cached(stream, "200 OK", "application/json; charset=utf-8",
+            "no-store", br#"{"ready":true}"#);
+        return;
+    }
+
     if method == "POST" && path_only == "/api/shutdown" {
-        running.store(false, Ordering::Release);
+        let listener_addr = stream.local_addr().ok();
         send_response(stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true,"shuttingDown":true}"#);
+        running.store(false, Ordering::Release);
+        // Wake the blocking accept after the shutdown reply has been sent.
+        if let Some(addr) = listener_addr {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        }
         return;
     }
 
     if method == "POST" && path_only == "/rb/rpc" {
         handle_rb_rpc(stream, &req_body);
+        return;
+    }
+
+    if method == "GET" && path_only == "/rb/v12/status" {
+        if let Some(body) = v12::status_json() {
+            send_response_cached(stream, "200 OK", "application/json; charset=utf-8", "no-store", body.as_bytes());
+        } else {
+            send_response_cached(stream, "503 Service Unavailable", "application/json; charset=utf-8",
+                "no-store", br#"{"error":"v12_sample_busy"}"#);
+        }
         return;
     }
 
@@ -1212,38 +1531,10 @@ fn handle_client(
     }
 
     if method == "GET" && path_only == "/rb/logs" {
-        let dir = resolve_logs_dir();
-        let exists = dir.is_dir();
-        let mut items = Vec::new();
-        if exists {
-            if let Ok(rd) = fs::read_dir(&dir) {
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if p.is_file() {
-                        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                            let meta = ent.metadata().ok();
-                            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                            let mtime = meta
-                                .and_then(|m| m.modified().ok())
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            items.push(format!(
-                                r#"{{"name":"{}","size":{},"mtime":{}}}"#,
-                                json_escape(name), size, mtime
-                            ));
-                        }
-                    }
-                }
-            }
+        match log_archive::list(&resolve_logs_dir()) {
+            Ok(body) => send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes()),
+            Err(_) => send_response(stream, "500 Internal Server Error", "application/json; charset=utf-8", br#"{"ok":false,"error":"log_list_failed"}"#),
         }
-        let body = format!(
-            r#"{{"dir":"{}","exists":{},"files":[{}]}}"#,
-            json_escape(&dir.to_string_lossy()),
-            exists,
-            items.join(",")
-        );
-        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
         return;
     }
 
@@ -1264,68 +1555,67 @@ fn handle_client(
 
     if method == "GET" && path_only.starts_with("/rb/logs/") {
         let name = path_only.strip_prefix("/rb/logs/").unwrap_or("");
-        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        let Some(name) = log_archive::filename(name) else {
             send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"ok":false,"error":"invalid_filename"}"#);
             return;
-        }
-        let full = resolve_logs_dir().join(name);
-        match fs::read(&full) {
-            Ok(bytes) => {
-                const MAX_TAIL: usize = 65536;
-                let truncated = bytes.len() > MAX_TAIL;
-                let mut start = if truncated { bytes.len() - MAX_TAIL } else { 0 };
-                while start < bytes.len() && (bytes[start] & 0xC0) == 0x80 {
-                    start += 1;
-                }
-                let slice = &bytes[start..];
-                let text = String::from_utf8_lossy(slice);
-                let body = format!(
-                    r#"{{"name":"{}","size":{},"truncated":{},"text":"{}"}}"#,
-                    json_escape(name), bytes.len(), truncated, json_escape(&text)
-                );
-                send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
-            }
-            Err(_) => {
-                send_response(stream, "404 Not Found", "application/json; charset=utf-8", br#"{"ok":false,"error":"log_not_found"}"#);
-            }
+        };
+        match log_archive::read(&resolve_logs_dir(), &name) {
+            Ok(body) => send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+                send_response(stream, "404 Not Found", "application/json; charset=utf-8", br#"{"ok":false,"error":"log_not_found"}"#),
+            Err(_) => send_response(stream, "500 Internal Server Error", "application/json; charset=utf-8", br#"{"ok":false,"error":"log_read_failed"}"#),
         }
         return;
     }
 
     if path_only == "/rb/bootcfg" {
-        let mut buf = [0u8; RB_BOOTCFG_SIZE];
-        if method == "GET" {
-            buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // Get = 1
+        let mut buf = if method == "GET" {
+            boot_policy::query()
         } else if method == "POST" {
-            buf[0..4].copy_from_slice(&0u32.to_le_bytes()); // Get = 0
-            let aa = u32::try_from(extract_json_u64(&req_body, "AutoAttach").unwrap_or(0xFF)).unwrap_or(0xFF);
-            let rb = u32::try_from(extract_json_u64(&req_body, "ResumeOnBoot").unwrap_or(0xFF)).unwrap_or(0xFF);
-            buf[4..8].copy_from_slice(&aa.to_le_bytes());
-            buf[8..12].copy_from_slice(&rb.to_le_bytes());
+            let Some(update) = boot_policy::update(&req_body) else {
+                send_response(stream, "400 Bad Request", "application/json; charset=utf-8",
+                              br#"{"ok":false,"error":"invalid_boot_policy"}"#);
+                return;
+            };
+            update
         } else {
             send_response(stream, "405 Method Not Allowed", "application/json; charset=utf-8", br#"{"ok":false}"#);
             return;
-        }
+        };
         match send_raw_ioctl(IOCTL_RB_BOOTCFG, &mut buf) {
-            Ok(_) => {
-                let aa = read_u32(&buf, 4);
-                let rb = read_u32(&buf, 8);
-                let letters = read_utf16_z(&buf, 16, 32);
-                let body = format!(
-                    r#"{{"ok":true,"AutoAttach":{},"ResumeOnBoot":{},"ResumeLetters":"{}"}}"#,
-                    aa, rb, json_escape(&letters)
-                );
-                send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
-            }
+            Ok(returned) => match boot_policy::decode(&buf, returned) {
+                Some(body) => send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes()),
+                None => send_response(stream, "502 Bad Gateway", "application/json; charset=utf-8",
+                                      br#"{"ok":false,"error":"invalid_boot_policy_reply"}"#),
+            },
             Err(e) => send_ioctl_err(stream, e),
         }
         return;
     }
 
+    // Registry updates share a refresh and must see the previous write.
+    let _update = (method == "POST" && matches!(path_only, "/rb/rbfeat" | "/rb/l2" | "/rb/excl"))
+        .then(|| FEATURE_UPDATE.lock().unwrap_or_else(|e| e.into_inner()));
+    let current_flags = if _update.is_some() {
+        let mut stats = [0; RB_STATS2_SIZE];
+        if send_raw_ioctl(RB2_IOCTL_STATS, &mut stats).ok() != Some(RB_STATS2_SIZE as u32) {
+            send_response(stream, "503 Service Unavailable", "application/json; charset=utf-8", br#"{"code":1,"out":"V11 features unavailable"}"#);
+            return;
+        }
+        let Some(flags) = reg_read_dword("Flags", 0) else {
+            send_response(stream, "500 Internal Server Error", "application/json; charset=utf-8", br#"{"code":1,"out":"cannot read feature settings"}"#);
+            return;
+        };
+        if flags & 8 != 0 && feature_request::flag(&req_body) != Some(("WBCOAL", false)) {
+            send_response(stream, "409 Conflict", "application/json; charset=utf-8", br#"{"code":4,"out":"disable WBCOAL before refresh"}"#);
+            return;
+        }
+        flags
+    } else { 0 };
     if path_only == "/rb/rbfeat" {
         if method == "GET" {
             let mut stats_buf = [0u8; RB_STATS2_SIZE];
-            let ioctl_ok = send_raw_ioctl(RB2_IOCTL_STATS, &mut stats_buf).is_ok();
+            let ioctl_ok = send_raw_ioctl(RB2_IOCTL_STATS, &mut stats_buf).ok() == Some(RB_STATS2_SIZE as u32);
             let flags = if ioctl_ok { read_u32(&stats_buf, 4) } else { reg_get_dword("Flags", 0) };
             let cpu_groups = read_u32(&stats_buf, 8);
             let workers = read_u32(&stats_buf, 12);
@@ -1362,10 +1652,13 @@ fn handle_client(
             );
             let use_def_excl = reg_get_dword("UseDefaultExcl", 1);
             let excl_entries = reg_get_multi_sz("ProcessExclude");
-            let mut excl_text = format!("UseDefaultExcl={}", use_def_excl);
-            for e in &excl_entries {
-                excl_text.push_str("\r\n  ");
-                excl_text.push_str(e);
+            let mut excl_text = String::new();
+            if let Ok(entries) = excl_entries {
+                excl_text = format!("UseDefaultExcl={}", use_def_excl);
+                for e in entries {
+                    excl_text.push_str("\r\n  ");
+                    excl_text.push_str(&e);
+                }
             }
             let stats_json = if ioctl_ok {
                 format!(
@@ -1385,7 +1678,10 @@ fn handle_client(
             return;
         }
         if method == "POST" {
-            let name = extract_json_str(&req_body, "name").unwrap_or("");
+            let Some((name, on)) = feature_request::flag(&req_body) else {
+                send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"code":2,"out":"invalid feature command"}"#);
+                return;
+            };
             let bit: u32 = match name {
                 "PREFETCH" => 1,
                 "HOT" => 2,
@@ -1399,12 +1695,15 @@ fn handle_client(
                     return;
                 }
             };
-            let on = req_body.contains(r#""on":true"#) || req_body.contains(r#""on": true"#) || extract_json_u64(&req_body, "on") == Some(1);
+            if on && bit == 16 {
+                send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"code":2,"out":"MEMGUARD unsupported by driver"}"#);
+                return;
+            }
             if on && bit == 8 {
                 send_response(stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"code":4,"out":"WBCOAL red line (R4): never enabled via control surface"}"#);
                 return;
             }
-            let cur = reg_get_dword("Flags", 0);
+            let cur = current_flags;
             if on && bit == 4 && (cur & 8) != 0 {
                 send_response(stream, "409 Conflict", "application/json; charset=utf-8", br#"{"code":4,"out":"WBCOAL is ON: L2 and WBCOAL must not both be 1"}"#);
                 return;
@@ -1427,33 +1726,29 @@ fn handle_client(
     }
 
     if method == "POST" && path_only == "/rb/l2" {
-        let letter = extract_json_str(&req_body, "letter").unwrap_or("");
-        let gb = extract_json_u64(&req_body, "gb").unwrap_or(32).clamp(1, 128) as u32;
-        let enable = req_body.contains(r#""enable":true"#)
-            || req_body.contains(r#""enable": true"#)
-            || req_body.contains(r#""op":"enable""#)
-            || req_body.contains(r#""op": "enable""#)
-            || extract_json_u64(&req_body, "enable") == Some(1);
-        let cur = reg_get_dword("Flags", 0);
-        if enable {
+        let Some(action) = feature_request::l2(&req_body) else {
+            send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"code":2,"out":"invalid L2 command"}"#);
+            return;
+        };
+        let cur = current_flags;
+        if let feature_request::L2::Enable(ch, gb) = action {
             if (cur & 8) != 0 {
                 send_response(stream, "409 Conflict", "application/json; charset=utf-8", br#"{"code":4,"out":"WBCOAL is ON: L2 and WBCOAL must not both be 1"}"#);
                 return;
             }
-            let ch = letter.chars().next().map(|c| c.to_ascii_uppercase()).filter(|c| c.is_ascii_alphabetic());
-            let Some(ch) = ch else {
-                send_response(stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"code":2,"out":"invalid drive letter"}"#);
-                return;
-            };
             if let Err(e) = reg_set_dword("L2Letter", ch as u32).and_then(|_| reg_set_dword("L2SizeGB", gb)).and_then(|_| reg_set_dword("Flags", cur | 4)) {
                 let body = format!(r#"{{"code":1,"out":"{}"}}"#, json_escape(&e));
                 send_response(stream, "500 Internal Server Error", "application/json; charset=utf-8", body.as_bytes());
                 return;
             }
         } else {
-            let _ = reg_set_dword("Flags", cur & !4);
-            reg_delete_value("L2Letter");
-            reg_delete_value("L2SizeGB");
+            if let Err(e) = reg_set_dword("Flags", cur & !4)
+                .and_then(|_| reg_delete_value("L2Letter"))
+                .and_then(|_| reg_delete_value("L2SizeGB")) {
+                let body = format!(r#"{{"code":1,"out":"{}"}}"#, json_escape(&e));
+                send_response(stream, "500 Internal Server Error", "application/json; charset=utf-8", body.as_bytes());
+                return;
+            }
         }
         let mut empty = [];
         let (code, msg) = match send_raw_ioctl(RB2_IOCTL_REFRESH, &mut empty) {
@@ -1466,16 +1761,11 @@ fn handle_client(
     }
 
     if method == "POST" && path_only == "/rb/excl" {
-        let mut req = [0u8; 32];
-        if let Some(letter) = extract_json_str(&req_body, "letter").or_else(|| extract_json_str(&req_body, "Letter")) {
-            if let Some(ch) = letter.chars().next() {
-                req[0..4].copy_from_slice(&(ch as u32).to_le_bytes());
-            }
-        }
-        match send_raw_ioctl(IOCTL_RB_EXCLUDE, &mut req) {
-            Ok(_) => send_response(stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true,"code":0}"#),
-            Err(e) => send_ioctl_err(stream, e),
-        }
+        let body = match process_exclusions::apply(&req_body) {
+            Ok(()) => r#"{"ok":true,"code":0}"#.to_string(),
+            Err(e) => format!(r#"{{"ok":false,"code":1,"out":"{}"}}"#, json_escape(&e)),
+        };
+        send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
         return;
     }
 
@@ -1485,13 +1775,33 @@ fn handle_client(
         if let Some(rel_path) = sanitize_rel_path(path_only) {
             let full_path = web_root.join(&rel_path);
             if full_path.is_file() {
+                let immutable = path_only.starts_with("/assets/");
+                let cc = if immutable { "public, max-age=31536000, immutable" } else { "no-cache" };
+                let negotiate = immutable && has_compressed_asset_name(&full_path);
+                let vary = if negotiate { "Vary: Accept-Encoding\r\n" } else { "" };
+                if negotiate {
+                    for coding in accepted_encoding.compressed_candidates() {
+                        let mut compressed = full_path.as_os_str().to_os_string();
+                        let (suffix, headers) = if coding == "br" {
+                            (".br", "Vary: Accept-Encoding\r\nContent-Encoding: br\r\n")
+                        } else {
+                            (".gz", "Vary: Accept-Encoding\r\nContent-Encoding: gzip\r\n")
+                        };
+                        compressed.push(suffix);
+                        if let Ok(bytes) = fs::read(PathBuf::from(compressed)) {
+                            send_response_with_headers(stream, "200 OK", content_type_for(&full_path), cc,
+                                headers, &bytes);
+                            return;
+                        }
+                    }
+                }
+                if negotiate && accepted_encoding.identity_quality() == 0.0 {
+                    send_response_with_headers(stream, "406 Not Acceptable", "text/plain; charset=utf-8",
+                        "no-cache", vary, b"No acceptable asset encoding");
+                    return;
+                }
                 if let Ok(bytes) = fs::read(&full_path) {
-                    let cc = if path_only.starts_with("/assets/") {
-                        "public, max-age=31536000, immutable"
-                    } else {
-                        "no-cache"
-                    };
-                    send_response_cached(stream, "200 OK", content_type_for(&full_path), cc, &bytes);
+                    send_response_with_headers(stream, "200 OK", content_type_for(&full_path), cc, vary, &bytes);
                     return;
                 }
             }
@@ -1581,8 +1891,7 @@ fn handle_client(
 
     if method == "GET" && (path_only == "/api/status" || path_only == "/api/stats") {
         let (driver_connected, stats_json) = match send_rb_ioctl(RB_MSG_GET_STATS, &[]) {
-            Ok((0, raw)) => (true, decode_stats_json(&raw[RB_MSG_HEADER_SIZE..])),
-            Ok(_) => (true, "null".to_string()),
+            Ok(reply) => (true, stats_reply_json(&reply).unwrap_or_else(|| "null".to_string())),
             Err(_) => (false, "null".to_string()),
         };
         let mode_str = if driver_connected {
@@ -1608,8 +1917,8 @@ fn handle_client(
 
     if method == "GET" && path_only == "/api/volumes" {
         match send_rb_ioctl(RB_MSG_GET_VOLUMES, &[]) {
-            Ok((0, raw)) => {
-                let vols = decode_volumes_json(&raw[RB_MSG_HEADER_SIZE..]);
+            Ok(RbIoctlReply { status: 0, buffer, .. }) => {
+                let vols = decode_volumes_json(&buffer[RB_MSG_HEADER_SIZE..]);
                 let body = format!(r#"{{"ok":true,"driverConnected":true,"data":{}}}"#, vols);
                 send_response(stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
             }
@@ -1710,24 +2019,30 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let serve = {
+        let run_flag = Arc::clone(&running);
+        move |(stream, _guard): (TcpStream, ConnGuard)| {
+            handle_client(stream, start_time, &web_root, &cfg_lock, &run_flag);
+        }
+    };
+    let workers = workers::Workers::new(serve);
+
     while running.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if !running.load(Ordering::Acquire) {
+                    break;
+                }
                 if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
                     send_response(stream, "503 Service Unavailable", "application/json; charset=utf-8", br#"{"ok":false,"error":"too_many_connections"}"#);
                     continue;
                 }
                 let _ = stream.set_nodelay(true);
-                let st = start_time;
-                let wr = Arc::clone(&web_root);
-                let cl = Arc::clone(&cfg_lock);
-                let run_flag = Arc::clone(&running);
                 active_conns.fetch_add(1, Ordering::AcqRel);
                 let guard = ConnGuard(Arc::clone(&active_conns));
-                std::thread::spawn(move || {
-                    let _g = guard;
-                    handle_client(stream, st, &wr, &cl, &run_flag);
-                });
+                if let Err(err) = workers.dispatch((stream, guard)) {
+                    eprintln!("[rbc-bridge-daemon] cannot start connection worker: {err}");
+                }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,

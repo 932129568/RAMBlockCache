@@ -295,6 +295,14 @@ RB_NOINLINE static VOID RbMsgGetConfig(RB_MSG *msg, NTSTATUS *pst, ULONG *pinfo)
     *pinfo = offsetof(RB_MSG, Data) + sizeof(RB_CONFIG);
 }
 
+/* The caller owns Recreating, but no worker has been queued. */
+static VOID RbAbortGeometryRequest(NTSTATUS status)
+{
+    InterlockedExchange(&g_Rb.GeometryRebuildLastStatus, (LONG)status);
+    InterlockedExchange(&g_Rb.GeometryRebuildInProgress, 0);
+    InterlockedExchange(&g_Rb.Recreating, 0);
+}
+
 RB_NOINLINE static VOID RbMsgSetConfig(RB_MSG *msg, NTSTATUS *pst, ULONG *pinfo)
 {
     ULONG newBs;
@@ -302,6 +310,7 @@ RB_NOINLINE static VOID RbMsgSetConfig(RB_MSG *msg, NTSTATUS *pst, ULONG *pinfo)
     /* [83 2026-11-07 M2] 入队失败/并发拒绝必须如实写回 *pst：
      * 旧实现 UNREFERENCED_PARAMETER(pst) 恒返成功，重建被拒时 CLI 会误判。 */
     if (pst) *pst = STATUS_SUCCESS;
+    msg->Reserved = 0;
     /* [P2-4] VolumeFilter（缓存卷白名单）当前【无消费点】：卷缓存由
      * ATTACH_VOLUME 逐卷控制。旧代码接受该字段后既不持久化也不生效，
      * CLI 却打印成功——静默空操作。此处显式告警（失败可观测）。 */
@@ -376,6 +385,9 @@ RB_NOINLINE static VOID RbMsgSetConfig(RB_MSG *msg, NTSTATUS *pst, ULONG *pinfo)
             msg->Data.Config = g_Rb.Config;   /* 回显运行配置副本 */
             ExReleaseFastMutex(&g_Rb.CfgLock);
             *pinfo = offsetof(RB_MSG, Data) + sizeof(RB_CONFIG);
+            if (isRebuildRequest) {
+                RbAbortGeometryRequest(ast);
+            }
             return;
         }
     }
@@ -386,8 +398,6 @@ RB_NOINLINE static VOID RbMsgSetConfig(RB_MSG *msg, NTSTATUS *pst, ULONG *pinfo)
             /* 抢主已成功但入队失败（s_RebuildInFlight 冲突 / E5 注入）：清门控 +
              * 回滚配置副本到旧引擎几何并重新持久化，避免「注册表新、引擎旧、没排队」。 */
             RB_CONFIG rollback;
-            InterlockedExchange(&g_Rb.Recreating, 0);
-            InterlockedExchange(&g_Rb.GeometryRebuildInProgress, 0);
             ExAcquireFastMutex(&g_Rb.CfgLock);
             rollback = g_Rb.Config;
             rollback.BlockSize = (ULONG)(g_Rb.Engine ? rb_engine_block_size(g_Rb.Engine) : 4096u);
@@ -396,6 +406,7 @@ RB_NOINLINE static VOID RbMsgSetConfig(RB_MSG *msg, NTSTATUS *pst, ULONG *pinfo)
             RbSaveConfig(&rollback);
             RbLog(2, __LINE__, qst, L"SET_CONFIG: rebuild enqueue failed, config rolled back");
             if (pst) *pst = qst;
+            RbAbortGeometryRequest(qst);
         }
     }
     /* FIX[audit 假回读]: 应答回填 clamp 后的实际生效配置，而非回显输入。
@@ -404,6 +415,9 @@ RB_NOINLINE static VOID RbMsgSetConfig(RB_MSG *msg, NTSTATUS *pst, ULONG *pinfo)
     msg->Data.Config = g_Rb.Config;
     ExReleaseFastMutex(&g_Rb.CfgLock);
     *pinfo = offsetof(RB_MSG, Data) + sizeof(RB_CONFIG);
+    if (!isRebuildRequest) {
+        msg->Reserved = RB_CONFIG_APPLIED_REPLY;
+    }
 }
 
 RB_NOINLINE static VOID RbMsgFlush(RB_MSG *msg, NTSTATUS *pst, ULONG *pinfo)

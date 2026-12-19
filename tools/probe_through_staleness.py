@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -80,6 +81,9 @@ def unbuffered_sha(path, chunk=1 << 20):
     if not h or h == INVALID_HANDLE_VALUE:
         raise OSError(ctypes.get_last_error(), 'CreateFileW failed: %s' % path)
     buf = k32.VirtualAlloc(None, chunk, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+    if not buf:
+        k32.CloseHandle(h)
+        raise MemoryError('VirtualAlloc failed')
     got = wt.DWORD(0)
     digest = hashlib.sha256()
     total = 0
@@ -100,12 +104,15 @@ def unbuffered_sha(path, chunk=1 << 20):
 def write_pattern(path, mb, seed):
     """Deterministic per-seed content, pushed to disk through the volume stack."""
     blk = seed.to_bytes(4, 'little') * 256   # 1 KiB
+    digest = hashlib.sha256()
     with open(path, 'wb') as f:
         for _ in range((mb << 20) // len(blk)):
             f.write(blk)
+            digest.update(blk)
         f.flush()
         os.fsync(f.fileno())
-    return hashlib.sha256(open(path, 'rb').read()).hexdigest()
+    # Use the source bytes as the oracle, never a potentially stale readback.
+    return digest.hexdigest()
 
 
 def main():
@@ -115,6 +122,8 @@ def main():
     ap.add_argument('--mb', type=int, default=64)
     ap.add_argument('--json', default=None)
     a = ap.parse_args()
+    if a.mb <= 0:
+        ap.error('--mb must be positive')
 
     d = a.dir
     if not d:
@@ -127,13 +136,13 @@ def main():
         print('FAIL: no data drive found')
         return 2
 
-    path = os.path.join(d, 'rbc-stale-probe.bin')
-    out = {'dir': d, 'path': path, 'mb': a.mb}
-    try:
-        s0 = stats(a.base)
-        if s0.get('InstanceCount', 0) < 1:
-            print('SKIP: no attached volume (InstanceCount=0) -- attach one first')
-            return 2
+    s0 = stats(a.base)
+    if s0.get('InstanceCount', 0) < 1:
+        print('SKIP: no attached volume (InstanceCount=0) -- attach one first')
+        return 2
+    with tempfile.TemporaryDirectory(prefix='rbc-stale-', dir=d) as root:
+        path = os.path.join(root, 'probe.bin')
+        out = {'dir': d, 'path': path, 'mb': a.mb}
 
         # 1/2: content A on disk, then read it so the cache holds A
         sha_a = write_pattern(path, a.mb, 0xAAAA)
@@ -149,10 +158,7 @@ def main():
         # 3: overwrite with B (write-through -> driver sees MJ_WRITE, disk=B)
         sha_b = write_pattern(path, a.mb, 0xBBBB)
         # 4: flush whatever the driver may hold (no-op in pure write-through)
-        try:
-            rpc(a.base, 3)
-        except Exception as e:
-            print('  (FLUSH failed: %s)' % e)
+        rpc(a.base, 3)
         time.sleep(0.2)
 
         # 5: unbuffered read again
@@ -165,9 +171,15 @@ def main():
         out['ReadReq'] = s2['ReadReq']
 
         print('step3/5: disk=B %s  read=%s' % (sha_b[:16], sha_read2[:16]))
-        if sha_read2 == sha_b:
+        if n != a.mb << 20 or sha_read1 != sha_a:
+            verdict, rc = 'FAIL', 1
+            msg = 'initial read did not match A; the warm-up was invalid'
+        elif n2 != a.mb << 20:
+            verdict, rc = 'FAIL', 1
+            msg = 'second read returned an unexpected byte count'
+        elif sha_read2 == sha_b:
             verdict, rc = 'PASS', 0
-            msg = 'read returned B: cache view was invalidated/updated after the write'
+            msg = 'read returned B after the overwrite'
         elif sha_read2 == sha_a:
             verdict, rc = 'FAIL', 1
             msg = 'read returned A (STALE): cached clean block survived an on-disk overwrite'
@@ -176,18 +188,13 @@ def main():
             msg = 'read returned neither A nor B (torn/partial): investigate immediately'
         out['verdict'] = verdict
         out['message'] = msg
-        print('VERDICT: %s -- %s' % (verdict, msg))
         print('counters: ReadReq=%d ReadHit=%d CurBytes=%d'
               % (s2['ReadReq'], s2['ReadHit'], s2['CurBytes']))
-        if a.json:
-            with open(a.json, 'w') as f:
-                json.dump(out, f, indent=2)
-        return rc
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    if a.json:
+        with open(a.json, 'w') as f:
+            json.dump(out, f, indent=2)
+    print('VERDICT: %s -- %s' % (verdict, msg))
+    return rc
 
 
 if __name__ == '__main__':

@@ -1,0 +1,20 @@
+[package]
+name = "rbc-core"
+version = "13.0.0-dev.2"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+replay = []
+
+[[bin]]
+name = "rbc-replay"
+path = "src/replay.rs"
+required-features = ["replay"]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1

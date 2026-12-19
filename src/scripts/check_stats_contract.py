@@ -42,6 +42,7 @@ PROTO_H   = ROOT / "src" / "ctl" / "rb_proto.h"
 DECODE_TS = ROOT / "src/ui/web" / "bridge" / "server" / "proto-decode.ts"
 TYPES_TS  = ROOT / "src/ui/web" / "src" / "protocol" / "types.ts"
 HTTP_TS   = ROOT / "src/ui/web" / "src" / "bridge" / "http-transport.ts"
+RPC_SCHEMA_TS = ROOT / "src/ui/web" / "src" / "protocol" / "v11-rpc.ts"
 STAT_TEST = ROOT / "src/ui/web" / "src" / "state" / "stats-history.test.ts"
 CTL_C     = ROOT / "src" / "ctl" / "ramboostctl.c"
 CI_YML    = ROOT / ".github" / "workflows" / "ci.yml"
@@ -66,8 +67,9 @@ def main():
     fails = []
     RUST_DAEMON = ROOT / "src" / "bridge-daemon" / "src" / "main.rs"
     v11_mode = not DECODE_TS.is_file() and RUST_DAEMON.is_file()
+    schema_path = RPC_SCHEMA_TS if v11_mode else HTTP_TS
     paths = (PROTO_H, RUST_DAEMON if v11_mode else DECODE_TS, TYPES_TS, HTTP_TS, STAT_TEST, CTL_C, CI_YML,
-             RBCTL_C, CTL_CONN)
+             RBCTL_C, CTL_CONN) + ((RPC_SCHEMA_TS,) if v11_mode else ())
     for p in paths:
         if not p.is_file():
             fails.append("missing file: %s" % p.relative_to(ROOT).as_posix())
@@ -82,7 +84,8 @@ def main():
     decode = strip_ts_comments(DECODE_TS.read_text(encoding="utf-8-sig")) if not v11_mode else ""
     rust_src = RUST_DAEMON.read_text(encoding="utf-8-sig") if v11_mode else ""
     types = TYPES_TS.read_text(encoding="utf-8-sig")
-    http = HTTP_TS.read_text(encoding="utf-8-sig")
+    http = strip_ts_comments(HTTP_TS.read_text(encoding="utf-8-sig"))
+    schema_src = strip_ts_comments(schema_path.read_text(encoding="utf-8-sig")) if v11_mode else http
     test = STAT_TEST.read_text(encoding="utf-8-sig")
     ctl = CTL_C.read_text(encoding="utf-8-sig")
     ci = CI_YML.read_text(encoding="utf-8")
@@ -151,15 +154,22 @@ def main():
             if not re.search(r"\b%s\s*:\s*number\b" % re.escape(name), ibody):
                 fails.append("types.ts: RbStats.%s missing (or not typed number)" % name)
 
-    # --- 4) http-transport.ts statsSchema: five fields with .default(0) ---
-    ms = re.search(r"const statsSchema\s*=\s*z\.looseObject\(\{(.*?)\}\);", http, re.S)
+    # --- 4) GET_STATS schema: five fields default to zero for old replies ---
+    if v11_mode and (
+        not re.search(r"""import\s*\{[^}]*\bstatsSchema\b[^}]*\}\s*from\s*['"]@protocol/v11-rpc['"]""", http)
+        or not re.search(r"this\.call\(\s*RB_MSG\.GET_STATS\s*,\s*statsSchema\b", http)
+    ):
+        fails.append("http-transport.ts: GET_STATS must use statsSchema from @protocol/v11-rpc")
+    ms = re.search(r"const statsSchema\s*=\s*z\.looseObject\(\{(.*?)\}\);", schema_src, re.S)
     if not ms:
-        fails.append("http-transport.ts: statsSchema not found")
+        fails.append(f"{schema_path.name}: statsSchema not found")
     else:
         sbody = ms.group(1)
+        default_zero = (r"z\._default\(\s*z\.number\(\)\s*,\s*0\s*\)"
+                        if v11_mode else r"z\.number\(\)\.default\(\s*0\s*\)")
         for name in NAMES:
-            if not re.search(r"%s\s*:\s*z\.number\(\)\.default\(0\)" % re.escape(name), sbody):
-                fails.append("http-transport.ts: statsSchema.%s missing (or no .default(0))" % name)
+            if not re.search(rf"(?m)^\s*{re.escape(name)}\s*:\s*{default_zero}\s*(?:,|$)", sbody):
+                fails.append(f"{schema_path.name}: statsSchema.{name} missing or does not default to zero")
 
     # --- 5) ramboostctl.c statval: five CLI keys ---
     for key in STATVAL_KEYS:

@@ -13,26 +13,62 @@
 #include <cwchar>
 #include <cmath>
 #include <algorithm>
+#include <system_error>
+#include <thread>
 
 namespace {
 
 constexpr wchar_t kWindowClassName[] = L"RAMBlockCache_V11_LiquidHost";
 constexpr UINT kTrayMsgId = WM_APP + 101;
+constexpr UINT kBridgeCompleted = WM_APP + 102;
+constexpr UINT kWebViewCompleted = WM_APP + 103;
+constexpr UINT kWebViewProcessFailed = WM_APP + 104;
 constexpr UINT kCmdToggleDemoMode = 4001;
 constexpr UINT kCmdRestartDaemon  = 4002;
 constexpr UINT kCmdResetWindow    = 4004;
 constexpr UINT kCmdExit           = 4003;
 constexpr UINT_PTR kDragTimerId   = 101;
+constexpr UINT_PTR kConsoleLoadTimer = 102;
+constexpr UINT_PTR kConsoleRetryTimer = 103;
+constexpr UINT kConsoleLoadTimeoutMs = 15000;
+constexpr UINT kConsoleRetryDelayMs = 750;
 constexpr int kAppIconId          = 101;
+constexpr SIZE kPreferredWindowSize{1280, 820};
+constexpr SIZE kMinimumWindowSize{720, 480};
+
+// Per-monitor v2 uses physical pixels here, including negative monitor origins.
+constexpr SIZE FitToWorkArea(SIZE desired, const RECT& work) {
+    return { std::min(desired.cx, work.right - work.left),
+             std::min(desired.cy, work.bottom - work.top) };
+}
+
+RECT DefaultWindowRect(HMONITOR monitor) {
+    MONITORINFO info{sizeof(MONITORINFO)};
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) {
+        if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &info.rcWork, 0)) {
+            info.rcWork = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+        }
+    }
+    const RECT& work = info.rcWork;
+    const SIZE size = FitToWorkArea(kPreferredWindowSize, work);
+    const LONG x = work.left + (work.right - work.left - size.cx) / 2;
+    const LONG y = work.top + (work.bottom - work.top - size.cy) / 2;
+    return { x, y, x + size.cx, y + size.cy };
+}
+
+enum class ConsolePhase { Waiting, Loading, Ready, RetryDelay, ProcessRetryDelay, Failed, Notified };
 
 struct AppState {
     rbc::DCompCompositor compositor;
     rbc::DesktopCaptureService capture;
     rbc::GlassRenderer renderer;
     rbc::WebViewHost webview;
-    rbc::DriverBridgeClient bridgeClient;
+    std::jthread bridgeWorker;
     rbc::DisplayColorInfo colorInfo;
     HMONITOR currentMonitor = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> lastCleanDesktop;
+    bool wasCaptureExcluded = true;
+    int lastSentPolarity = -1;
     NOTIFYICONDATAW trayIcon{};
     LARGE_INTEGER qpcFreq{};
     LARGE_INTEGER lastQpc{};
@@ -40,7 +76,29 @@ struct AppState {
     LONG lastWinY = 0;
     bool inRender = false;
     bool hasJsGlassCards = false;
+    bool bridgeSettled = false;
+    bool bridgeAvailable = false;
+    ConsolePhase console = ConsolePhase::Waiting;
+    bool retriedConsole = false;
+    bool webViewFailed = false;
+    bool retriedWebViewProcess = false;
+    LPARAM webViewGeneration = 0;
+
+    bool InitializeCapture() {
+        lastCleanDesktop.Reset();
+        wasCaptureExcluded = true;
+        return capture.Initialize(compositor.GetDevice(), currentMonitor, colorInfo.isHdrActive);
+    }
+
+    void UpdateFallbackGlass(uint32_t width, uint32_t height) {
+        if (hasJsGlassCards || !width || !height) return;
+        renderer.UpdateCards({
+            { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 14.0f, 16.0f, 22.0f, 0, 0.0f }
+        });
+    }
 };
+
+void InitializeConsoleWebView(HWND hwnd, AppState& state);
 
 float ExtractJsonFloat(const std::wstring& obj, const wchar_t* key, float defVal) {
     std::wstring needle = std::wstring(L"\"") + key + L"\":";
@@ -85,13 +143,15 @@ std::vector<rbc::GlassCardInput> ParseGlassRoiMessage(const std::wstring& json) 
     return cards;
 }
 
-void LaunchLocalDaemonIfNeeded(rbc::DriverBridgeClient& client) {
-    if (client.PingHealth(120)) return;
+bool LaunchLocalDaemonIfNeeded(std::stop_token stop) {
+    rbc::DriverBridgeClient client;
+    if (stop.stop_requested()) return false;
+    if (client.PingReady(120)) return true;
     wchar_t exePath[MAX_PATH]{};
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return;
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return false;
     std::wstring dir(exePath);
     size_t slash = dir.find_last_of(L"\\/");
-    if (slash == std::wstring::npos) return;
+    if (slash == std::wstring::npos) return false;
     dir.resize(slash);
 
     const std::wstring candidates[] = {
@@ -107,7 +167,7 @@ void LaunchLocalDaemonIfNeeded(rbc::DriverBridgeClient& client) {
             break;
         }
     }
-    if (daemonExe.empty()) return;
+    if (daemonExe.empty() || stop.stop_requested()) return false;
 
     if (GetEnvironmentVariableW(L"RBC_WEB_ROOT", nullptr, 0) == 0) {
         const std::wstring webCandidates[] = {
@@ -133,14 +193,114 @@ void LaunchLocalDaemonIfNeeded(rbc::DriverBridgeClient& client) {
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
-    if (CreateProcessW(daemonExe.c_str(), nullptr, nullptr, nullptr, FALSE,
-                       CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, workDir.c_str(), &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        for (int attempt = 0; attempt < 30; ++attempt) {
-            if (client.PingHealth(100)) break;
-            Sleep(100);
+    if (!CreateProcessW(daemonExe.c_str(), nullptr, nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, workDir.c_str(), &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    bool available = false;
+    for (int attempt = 0; attempt < 30 && !stop.stop_requested(); ++attempt) {
+        available = client.PingReady(100);
+        if (available || WaitForSingleObject(pi.hProcess, 100) != WAIT_TIMEOUT) break;
+    }
+    CloseHandle(pi.hProcess);
+    return available;
+}
+
+void StartBridgeWorker(HWND hwnd, AppState& state) {
+    if (state.bridgeWorker.joinable()) return;
+    try {
+        state.bridgeWorker = std::jthread([hwnd](std::stop_token stop) {
+            bool available = false;
+            try { available = LaunchLocalDaemonIfNeeded(stop); } catch (...) {}
+            if (!stop.stop_requested()) PostMessageW(hwnd, kBridgeCompleted, available, 0);
+        });
+    } catch (const std::system_error&) {
+        PostMessageW(hwnd, kBridgeCompleted, FALSE, 0);
+    }
+}
+
+void RestartConsole(HWND hwnd, AppState& state) {
+    KillTimer(hwnd, kConsoleLoadTimer);
+    KillTimer(hwnd, kConsoleRetryTimer);
+    state.console = ConsolePhase::Waiting;
+    state.bridgeSettled = false;
+    if (state.webViewFailed) InitializeConsoleWebView(hwnd, state);
+    StartBridgeWorker(hwnd, state);
+}
+
+void ConsoleLoadFailed(HWND hwnd, AppState& state) {
+    KillTimer(hwnd, kConsoleLoadTimer);
+    if (!state.retriedConsole && !state.webViewFailed) {
+        state.retriedConsole = true;
+        if (SetTimer(hwnd, kConsoleRetryTimer, kConsoleRetryDelayMs, nullptr)) {
+            state.console = ConsolePhase::RetryDelay;
+            return;
         }
+    }
+    state.console = ConsolePhase::Failed;
+}
+
+void ConsoleProcessFailed(HWND hwnd, AppState& state, rbc::WebViewHost::ProcessFailure failure) {
+    KillTimer(hwnd, kConsoleLoadTimer);
+    if (failure == rbc::WebViewHost::ProcessFailure::Browser) {
+        // Drop messages from the retired controller before constructing its replacement.
+        ++state.webViewGeneration;
+        state.webview.Shutdown();
+        state.webViewFailed = true;
+    }
+    // A retiring browser may also report loss of its renderer.
+    if (state.console == ConsolePhase::ProcessRetryDelay) return;
+
+    KillTimer(hwnd, kConsoleRetryTimer);
+    // A page can acknowledge readiness immediately before crashing again.
+    // Only a deliberate reconnect opens another automatic recovery attempt.
+    if (!state.retriedWebViewProcess) {
+        state.retriedWebViewProcess = true;
+        if (SetTimer(hwnd, kConsoleRetryTimer, kConsoleRetryDelayMs, nullptr)) {
+            state.console = ConsolePhase::ProcessRetryDelay;
+            return;
+        }
+    }
+    state.console = ConsolePhase::Failed;
+}
+
+void WatchConsoleLoad(HWND hwnd, AppState& state) {
+    state.console = ConsolePhase::Loading;
+    if (!SetTimer(hwnd, kConsoleLoadTimer, kConsoleLoadTimeoutMs, nullptr)) ConsoleLoadFailed(hwnd, state);
+}
+
+void NavigateConsoleWhenReady(HWND hwnd, AppState& state) {
+    if (state.console == ConsolePhase::Waiting && state.bridgeSettled) {
+        if (!state.bridgeAvailable || state.webViewFailed) {
+            ConsoleLoadFailed(hwnd, state);
+        } else if (state.webview.IsReady()) {
+            WatchConsoleLoad(hwnd, state);
+            if (state.console == ConsolePhase::Loading && !state.webview.Navigate(rbc::kConsoleUrl)) {
+                ConsoleLoadFailed(hwnd, state);
+            }
+        }
+    }
+    if (state.console != ConsolePhase::Failed || IsIconic(hwnd) || !IsWindowVisible(hwnd)) return;
+    state.console = ConsolePhase::Notified;
+    if (state.bridgeAvailable && state.webViewFailed) {
+        if (MessageBoxW(hwnd, L"内置浏览器未能启动。要在默认浏览器打开控制台吗？",
+                        L"RAMBlockCache", MB_YESNO | MB_ICONWARNING) == IDYES && IsWindow(hwnd)) {
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", rbc::kConsoleUrl, nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+                MessageBoxW(hwnd, L"无法启动默认浏览器。可从托盘菜单重新连接控制台。",
+                            L"RAMBlockCache", MB_OK | MB_ICONWARNING);
+            }
+        }
+        return;
+    }
+    const wchar_t* reason = state.bridgeAvailable
+        ? L"控制台页面加载失败。可以重试，或稍后从托盘菜单重新连接。"
+        : L"本地桥接服务未就绪。可以重试，或稍后从托盘菜单重新连接。";
+    if (MessageBoxW(hwnd, reason, L"RAMBlockCache", MB_RETRYCANCEL | MB_ICONWARNING) == IDRETRY &&
+        IsWindow(hwnd) && state.console == ConsolePhase::Notified) {
+        state.retriedConsole = false;
+        state.retriedWebViewProcess = false;
+        RestartConsole(hwnd, state);
     }
 }
 
@@ -192,8 +352,8 @@ void ShowTrayContextMenu(HWND hwnd, bool captureExcluded) {
     if (!menu) return;
     AppendMenuW(menu, MF_STRING | (captureExcluded ? 0 : MF_CHECKED),
                 kCmdToggleDemoMode, L"演示/截图可见模式 (Toggle Demo Capture)");
-    AppendMenuW(menu, MF_STRING, kCmdRestartDaemon, L"重启本地守护进程 (Restart Bridge Daemon)");
-    AppendMenuW(menu, MF_STRING, kCmdResetWindow, L"重置窗口尺寸与位置 (1280x820)");
+    AppendMenuW(menu, MF_STRING, kCmdRestartDaemon, L"重新连接本地控制台");
+    AppendMenuW(menu, MF_STRING, kCmdResetWindow, L"重置窗口尺寸并居中");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdExit, L"退出 RAMBlockCache Host");
 
@@ -205,8 +365,8 @@ void ShowTrayContextMenu(HWND hwnd, bool captureExcluded) {
 }
 
 
-void RenderOneFrame(AppState& state, HWND hwnd, bool forceMoveDirty, bool syncPresent = true, bool knownOccluded = false) {
-    if (state.inRender || IsIconic(hwnd)) return;
+void RenderOneFrame(AppState& state, HWND hwnd, bool forceMoveDirty, bool syncPresent = true) {
+    if (state.inRender || IsIconic(hwnd) || !IsWindowVisible(hwnd)) return;
     state.inRender = true;
 
     LARGE_INTEGER now{};
@@ -216,7 +376,6 @@ void RenderOneFrame(AppState& state, HWND hwnd, bool forceMoveDirty, bool syncPr
     if (dt < 0.0f || dt > 0.1f) dt = 0.016f;
     state.lastQpc = now;
 
-    const bool occluded = knownOccluded;
     RECT winRect{};
     GetClientRect(hwnd, &winRect);
     MapWindowPoints(hwnd, nullptr, reinterpret_cast<LPPOINT>(&winRect), 2);
@@ -232,42 +391,39 @@ void RenderOneFrame(AppState& state, HWND hwnd, bool forceMoveDirty, bool syncPr
         if (activeMon != state.currentMonitor) {
             state.currentMonitor = activeMon;
             state.colorInfo = rbc::QueryMonitorColorInfo(activeMon);
-            state.capture.Initialize(state.compositor.GetDevice(), activeMon, state.colorInfo.isHdrActive);
+            state.InitializeCapture();
         }
     }
     const float relOriginX = static_cast<float>(winRect.left - mi.rcMonitor.left);
     const float relOriginY = static_cast<float>(winRect.top - mi.rcMonitor.top);
 
-    static bool s_wasExcluded = true;
-    static ID3D11ShaderResourceView* s_lastCleanSrv = nullptr;
     ID3D11ShaderResourceView* desktopSrv = nullptr;
     bool dirty = false;
     const bool isExcluded = state.compositor.IsCaptureExcluded();
-    if (!occluded && isExcluded) {
+    if (isExcluded) {
         state.capture.AcquireLatestFrame(winRect, &desktopSrv, dirty);
-        s_lastCleanSrv = desktopSrv;
-        s_wasExcluded = true;
-    } else if (!occluded) {
-        if (!s_lastCleanSrv) {
-            state.capture.AcquireLatestFrame(winRect, &s_lastCleanSrv, dirty);
+        if (desktopSrv != state.lastCleanDesktop.Get()) {
+            state.lastCleanDesktop = desktopSrv;
         }
-        desktopSrv = s_lastCleanSrv;
-        dirty = s_wasExcluded;
-        s_wasExcluded = false;
+    } else {
+        desktopSrv = state.lastCleanDesktop.Get();
+        if (!desktopSrv) {
+            desktopSrv = state.capture.GetFallbackView();
+        }
     }
+    dirty |= (isExcluded != state.wasCaptureExcluded);
+    state.wasCaptureExcluded = isExcluded;
 
-    ID3D11RenderTargetView* rtv = nullptr;
-    if (state.compositor.BeginFrame(&rtv)) {
+    if (auto* rtv = state.compositor.GetRenderTarget()) {
         if (state.renderer.RenderFrame(rtv, desktopSrv,
                                        state.capture.GetScreenWidth(), state.capture.GetScreenHeight(),
                                        relOriginX, relOriginY,
                                        state.compositor.GetWidth(), state.compositor.GetHeight(),
-                                       state.colorInfo.sdrWhiteScale, dt, occluded, dirty || moved || forceMoveDirty)) {
+                                       state.colorInfo.sdrWhiteScale, dt, dirty || moved || forceMoveDirty)) {
             state.compositor.EndFrameAndPresent(!syncPresent);
-            static int s_lastPol = -1;
             const int curPol = state.renderer.IsDarkPolarity() ? 1 : 0;
-            if (state.webview.IsReady() && curPol != s_lastPol) {
-                s_lastPol = curPol;
+            if (state.webview.IsReady() && curPol != state.lastSentPolarity) {
+                state.lastSentPolarity = curPol;
                 wchar_t msgBuf[192]{};
                 swprintf_s(msgBuf,
                            L"{\"type\":\"RBC_APCA_POLARITY\",\"payload\":{\"polarity\":\"%ls\",\"avgLumaY\":%.3f,\"demoVisibleMode\":%ls}}",
@@ -281,6 +437,105 @@ void RenderOneFrame(AppState& state, HWND hwnd, bool forceMoveDirty, bool syncPr
     state.inRender = false;
 }
 
+void InitializeConsoleWebView(HWND hwnd, AppState& state) {
+    state.webViewFailed = false;
+    const LPARAM generation = ++state.webViewGeneration;
+    if (!state.webview.Initialize(
+        hwnd,
+        state.compositor.GetDCompDevice(),
+        state.compositor.GetWebVisual(),
+        [&state, hwnd](const std::wstring& json) {
+            if (json.find(L"rbc-window-drag") != std::wstring::npos ||
+                json.find(L"rbc-win-drag") != std::wstring::npos) {
+                ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                return;
+            }
+            if (json.find(L"rbc-window-control") != std::wstring::npos) {
+                if (json.find(L"\"minimize\"") != std::wstring::npos) {
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                    return;
+                }
+                if (json.find(L"\"maximize\"") != std::wstring::npos) {
+                    ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                    return;
+                }
+                if (json.find(L"\"close\"") != std::wstring::npos) {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    return;
+                }
+            }
+            if (json.find(L"rbc-win-min") != std::wstring::npos) {
+                ShowWindow(hwnd, SW_MINIMIZE);
+                return;
+            }
+            if (json.find(L"rbc-win-max") != std::wstring::npos) {
+                ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                return;
+            }
+            if (json.find(L"rbc-win-close") != std::wstring::npos) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                return;
+            }
+            if (json == L"\"rbc-entry-failed\"") {
+                if (state.console == ConsolePhase::Loading) ConsoleLoadFailed(hwnd, state);
+                return;
+            }
+            if (json.find(L"rbc-web-ready") != std::wstring::npos) {
+                // [FIX 2026-12-12] A successful Navigate() only queues the request.
+                if (state.console != ConsolePhase::Waiting && state.console != ConsolePhase::ProcessRetryDelay) {
+                    KillTimer(hwnd, kConsoleLoadTimer);
+                    KillTimer(hwnd, kConsoleRetryTimer);
+                    state.console = ConsolePhase::Ready;
+                    state.retriedConsole = false;
+                }
+                state.lastSentPolarity = -1;
+                state.webview.PostJsonMessage(
+                    IsZoomed(hwnd)
+                        ? L"{\"type\":\"rbc-window-state\",\"maximized\":true}"
+                        : L"{\"type\":\"rbc-window-state\",\"maximized\":false}");
+                RenderOneFrame(state, hwnd, true, false);
+                return;
+            }
+            if (json.find(L"RBC_SET_TRANSLUCENCY") != std::wstring::npos) {
+                const float t = std::clamp(ExtractJsonFloat(json, L"value", 0.35f), 0.10f, 0.85f);
+                state.renderer.SetUserTranslucency(t);
+                RenderOneFrame(state, hwnd, true, false);
+                return;
+            }
+            auto parsed = ParseGlassRoiMessage(json);
+            if (!parsed.empty()) {
+                state.hasJsGlassCards = true;
+                static bool s_sentInitialWinState = false;
+                if (!s_sentInitialWinState && state.webview.IsReady()) {
+                    s_sentInitialWinState = true;
+                    state.webview.PostJsonMessage(
+                        IsZoomed(hwnd)
+                            ? L"{\"type\":\"rbc-window-state\",\"maximized\":true}"
+                            : L"{\"type\":\"rbc-window-state\",\"maximized\":false}");
+                }
+                state.renderer.UpdateCards(parsed);
+            }
+        },
+        [hwnd, generation](bool ready) { PostMessageW(hwnd, kWebViewCompleted, ready ? TRUE : FALSE, generation); },
+        [&state, hwnd](bool starting) {
+            if (starting) {
+                if (state.console == ConsolePhase::ProcessRetryDelay ||
+                    state.console == ConsolePhase::Failed || state.console == ConsolePhase::Notified) return;
+                KillTimer(hwnd, kConsoleRetryTimer);
+                WatchConsoleLoad(hwnd, state);
+            } else if (state.console == ConsolePhase::Loading) {
+                ConsoleLoadFailed(hwnd, state);
+            }
+        },
+        [hwnd, generation](rbc::WebViewHost::ProcessFailure failure) {
+            PostMessageW(hwnd, kWebViewProcessFailed, static_cast<WPARAM>(failure), generation);
+        }
+    )) {
+        state.webViewFailed = true;
+    }
+}
+
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* state = reinterpret_cast<AppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
@@ -291,22 +546,23 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return TRUE;
     }
     case WM_NCCALCSIZE: {
-        if (wParam == TRUE) return 0;
-        break;
+        // Keep the full window as our client area on creation and resize.
+        return 0;
     }
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
         HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
+        SIZE minimum = kMinimumWindowSize;
         if (mon && GetMonitorInfoW(mon, &mi)) {
             mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
             mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
             mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
             mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+            minimum = FitToWorkArea(minimum, mi.rcWork);
         }
-        mmi->ptMinTrackSize.x = 720;
-        mmi->ptMinTrackSize.y = 480;
+        mmi->ptMinTrackSize = { minimum.cx, minimum.cy };
         return 0;
     }
     case WM_SETFOCUS: {
@@ -359,6 +615,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
     case WM_TIMER: {
+        if (state && wParam == kConsoleLoadTimer) {
+            if (state->console == ConsolePhase::Loading) ConsoleLoadFailed(hwnd, *state);
+            return 0;
+        }
+        if (state && wParam == kConsoleRetryTimer) {
+            KillTimer(hwnd, kConsoleRetryTimer);
+            if (state->console == ConsolePhase::RetryDelay || state->console == ConsolePhase::ProcessRetryDelay) {
+                RestartConsole(hwnd, *state);
+            }
+            return 0;
+        }
         if (state && wParam == kDragTimerId) {
             RenderOneFrame(*state, hwnd, true, false);
             return 0;
@@ -407,20 +674,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 state->compositor.SetSuspended(true);
             } else {
                 LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                if (ex & WS_EX_TRANSPARENT) {
+                const bool showing = IsWindowVisible(hwnd) && !IsIconic(hwnd);
+                if (showing && (ex & WS_EX_TRANSPARENT)) {
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT);
                 }
-                state->compositor.SetSuspended(false);
-                state->webview.SetVisible(true);
+                state->compositor.SetSuspended(!showing);
+                state->webview.SetVisible(showing);
                 uint32_t w = LOWORD(lParam);
                 uint32_t h = HIWORD(lParam);
                 state->compositor.Resize(w, h);
                 state->webview.Resize(w, h);
-                if (!state->hasJsGlassCards && w > 0 && h > 0) {
-                    state->renderer.UpdateCards({
-                        { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 14.0f, 16.0f, 22.0f, 0, 0.0f }
-                    });
-                }
+                state->UpdateFallbackGlass(w, h);
                 if (state->webview.IsReady()) {
                     state->webview.PostJsonMessage(
                         IsZoomed(hwnd)
@@ -442,7 +706,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (mon != state->currentMonitor) {
                 state->currentMonitor = mon;
                 state->colorInfo = rbc::QueryMonitorColorInfo(mon);
-                state->capture.Initialize(state->compositor.GetDevice(), mon, state->colorInfo.isHdrActive);
+                state->InitializeCapture();
             }
         }
         return 0;
@@ -472,17 +736,49 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         return 0;
     }
+    case kBridgeCompleted:
+        if (state) {
+            if (state->bridgeWorker.joinable()) state->bridgeWorker.join();
+            state->bridgeAvailable = wParam != 0;
+            state->bridgeSettled = true;
+        }
+        return 0;
+    case kWebViewCompleted:
+        if (state && lParam == state->webViewGeneration) state->webViewFailed = wParam == FALSE;
+        return 0;
+    case kWebViewProcessFailed:
+        if (state && lParam == state->webViewGeneration) {
+            ConsoleProcessFailed(hwnd, *state, static_cast<rbc::WebViewHost::ProcessFailure>(wParam));
+        }
+        return 0;
     case WM_COMMAND: {
         if (state && LOWORD(wParam) == kCmdToggleDemoMode) {
             state->compositor.SetCaptureExclusion(!state->compositor.IsCaptureExcluded());
         } else if (state && LOWORD(wParam) == kCmdRestartDaemon) {
-            LaunchLocalDaemonIfNeeded(state->bridgeClient);
+            state->retriedWebViewProcess = false;
+            if (state->console == ConsolePhase::Ready || state->console == ConsolePhase::Loading) {
+                StartBridgeWorker(hwnd, *state);
+            } else {
+                state->retriedConsole = false;
+                RestartConsole(hwnd, *state);
+            }
+        } else if (LOWORD(wParam) == kCmdResetWindow) {
+            const RECT bounds = DefaultWindowRect(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+            ShowWindow(hwnd, SW_RESTORE);
+            SetWindowPos(hwnd, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+                         bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
         } else if (LOWORD(wParam) == kCmdExit) {
             DestroyWindow(hwnd);
         }
         return 0;
     }
     case WM_DESTROY:
+        KillTimer(hwnd, kConsoleRetryTimer);
+        KillTimer(hwnd, kConsoleLoadTimer);
+        if (state) {
+            state->bridgeWorker.request_stop();
+            state->webview.Shutdown();
+        }
         KillTimer(hwnd, kDragTimerId);
         UnregisterHotKey(hwnd, 1);
         if (state && state->trayIcon.cbSize != 0) {
@@ -490,9 +786,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         PostQuitMessage(0);
         return 0;
-    default:
-        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 } // namespace
@@ -525,20 +820,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     QueryPerformanceFrequency(&state.qpcFreq);
     QueryPerformanceCounter(&state.lastQpc);
 
-    LaunchLocalDaemonIfNeeded(state.bridgeClient);
-
+    const RECT initial = DefaultWindowRect(MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY));
     HWND hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP,
         kWindowClassName,
         L"RAMBlockCache V11.0.300",
         WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820,
+        initial.left, initial.top, initial.right - initial.left, initial.bottom - initial.top,
         nullptr, nullptr, hInst, &state
     );
     if (!hwnd) {
         if (comInitialized) CoUninitialize();
         return 1;
     }
+    StartBridgeWorker(hwnd, state);
 
     state.trayIcon.cbSize = sizeof(NOTIFYICONDATAW);
     state.trayIcon.hWnd = hwnd;
@@ -554,91 +849,33 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     state.currentMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     state.colorInfo = rbc::QueryMonitorColorInfo(state.currentMonitor);
 
-    if (!state.compositor.Initialize(hwnd, 1280, 820, state.colorInfo.isHdrActive)) {
+    RECT client{};
+    if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0 ||
+        !state.compositor.Initialize(hwnd, static_cast<uint32_t>(client.right),
+                                     static_cast<uint32_t>(client.bottom), state.colorInfo.isHdrActive)) {
+        DestroyWindow(hwnd);
         if (comInitialized) CoUninitialize();
         return 2;
     }
-    if (!state.capture.Initialize(state.compositor.GetDevice(), state.currentMonitor, state.colorInfo.isHdrActive)) {
+    if (!state.InitializeCapture()) {
         OutputDebugStringW(L"[RAMBlockCacheHost] DesktopCapture Initialize failed; falling back to backdrop-only.\n");
     }
     if (!state.renderer.Initialize(state.compositor.GetDevice(), state.compositor.GetContext(), nullptr)) {
         OutputDebugStringW(L"[RAMBlockCacheHost] GlassRenderer Initialize failed; degraded rendering.\n");
     }
 
-    state.renderer.UpdateCards({
-        { 0.0f, 0.0f, 1280.0f, 820.0f, 14.0f, 16.0f, 22.0f, 0, 0.0f }
-    });
+    state.UpdateFallbackGlass(state.compositor.GetWidth(), state.compositor.GetHeight());
 
     RegisterHotKey(hwnd, 1, 0, VK_F9);
-    if (!state.webview.Initialize(
-        hwnd,
-        state.compositor.GetDCompDevice(),
-        state.compositor.GetWebVisual(),
-        L"http://127.0.0.1:5199/",
-        [&state, hwnd](const std::wstring& json) {
-            if (json.find(L"rbc-window-drag") != std::wstring::npos ||
-                json.find(L"rbc-win-drag") != std::wstring::npos) {
-                ReleaseCapture();
-                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-                return;
-            }
-            if (json.find(L"rbc-window-control") != std::wstring::npos) {
-                if (json.find(L"\"minimize\"") != std::wstring::npos) {
-                    ShowWindow(hwnd, SW_MINIMIZE);
-                    return;
-                }
-                if (json.find(L"\"maximize\"") != std::wstring::npos) {
-                    ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
-                    return;
-                }
-                if (json.find(L"\"close\"") != std::wstring::npos) {
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                    return;
-                }
-            }
-            if (json.find(L"rbc-win-min") != std::wstring::npos) {
-                ShowWindow(hwnd, SW_MINIMIZE);
-                return;
-            }
-            if (json.find(L"rbc-win-max") != std::wstring::npos) {
-                ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
-                return;
-            }
-            if (json.find(L"rbc-win-close") != std::wstring::npos) {
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                return;
-            }
-            if (json.find(L"RBC_SET_TRANSLUCENCY") != std::wstring::npos) {
-                const float t = std::clamp(ExtractJsonFloat(json, L"value", 0.35f), 0.10f, 0.85f);
-                state.renderer.SetUserTranslucency(t);
-                RenderOneFrame(state, hwnd, true, false);
-                return;
-            }
-            auto parsed = ParseGlassRoiMessage(json);
-            if (!parsed.empty()) {
-                state.hasJsGlassCards = true;
-                static bool s_sentInitialWinState = false;
-                if (!s_sentInitialWinState && state.webview.IsReady()) {
-                    s_sentInitialWinState = true;
-                    state.webview.PostJsonMessage(
-                        IsZoomed(hwnd)
-                            ? L"{\"type\":\"rbc-window-state\",\"maximized\":true}"
-                            : L"{\"type\":\"rbc-window-state\",\"maximized\":false}");
-                }
-                state.renderer.UpdateCards(parsed);
-            }
-        }
-    )) {
-        MessageBoxW(hwnd,
-                    L"未找到 WebView2Loader.dll，无法在透明窗口内加载控制台界面。\n将为您在默认浏览器中打开 http://127.0.0.1:5199/。",
-                    L"RAMBlockCache V11.0.300", MB_ICONWARNING | MB_OK);
-        ShellExecuteW(hwnd, L"open", L"http://127.0.0.1:5199/", nullptr, nullptr, SW_SHOWNORMAL);
-    }
+    InitializeConsoleWebView(hwnd, state);
 
     ShowWindow(hwnd, nCmdShow);
 
     MSG msg{};
     bool running = true;
+    bool occluded = false;
+    ULONGLONG nextOcclusionCheck = 0;
+    constexpr DWORD kOcclusionCheckMs = 120;
     while (running) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
@@ -649,26 +886,39 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
             DispatchMessageW(&msg);
         }
         if (!running) break;
+        NavigateConsoleWhenReady(hwnd, state);
+        if (!IsWindow(hwnd)) break;
 
-        if (IsIconic(hwnd)) {
-            MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (IsIconic(hwnd) || !IsWindowVisible(hwnd)) {
+            if (MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) {
+                Sleep(100);
+            }
             QueryPerformanceCounter(&state.lastQpc);
             continue;
         }
 
-        static bool s_cachedOccluded = false;
-        static ULONGLONG s_lastOccTick = 0;
-        ULONGLONG nowTick = GetTickCount64();
-        if (nowTick - s_lastOccTick >= 120) {
-            s_lastOccTick = nowTick;
-            s_cachedOccluded = IsWindowFullyOccluded(hwnd);
+        const ULONGLONG nowTick = GetTickCount64();
+        bool uncovered = false;
+        if (nowTick >= nextOcclusionCheck) {
+            const bool previouslyOccluded = occluded;
+            occluded = IsWindowFullyOccluded(hwnd);
+            uncovered = previouslyOccluded && !occluded;
+            nextOcclusionCheck = nowTick + kOcclusionCheckMs;
         }
-        if (s_cachedOccluded) {
-            MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        } else {
+        if (occluded) {
+            const auto waitMs = static_cast<DWORD>(nextOcclusionCheck - nowTick);
+            if (MsgWaitForMultipleObjectsEx(0, nullptr, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) {
+                Sleep(waitMs);
+            }
+            continue;
+        }
+
+        if (!uncovered) {
             WaitForSingleObjectEx(state.compositor.GetFrameWaitable(), 16, TRUE);
+        } else {
+            QueryPerformanceCounter(&state.lastQpc);
         }
-        RenderOneFrame(state, hwnd, false, true, s_cachedOccluded);
+        RenderOneFrame(state, hwnd, uncovered);
     }
 
     state.webview.Shutdown();

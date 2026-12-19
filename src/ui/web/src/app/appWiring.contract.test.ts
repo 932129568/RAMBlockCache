@@ -1,6 +1,6 @@
 // @vitest-environment node
 // src/ui/web/src/app/appWiring.contract.test.ts
-// V11.0 接线契约：App.tsx 必须真实调用 useNativeGlassSync('[data-rbc-glass]')，
+// 共享窗口框架必须调用 useNativeGlassSync，保持宿主与页面玻璃区域同步。
 // main.tsx 必须导入 liquid-glass-v11.css，杜绝空转孤岛与 V10 残留引用。
 
 import { readFileSync } from 'node:fs';
@@ -13,8 +13,8 @@ const webRoot = resolve(here, '../..');
 
 const readRel = (p: string): string => readFileSync(resolve(webRoot, p), 'utf8');
 
-describe('App.tsx V11 接线契约', () => {
-  const appSrc = readRel('src/app/App.tsx');
+describe('共享窗口框架接线契约', () => {
+  const appSrc = readRel('src/app/ConsoleFrame.tsx');
   const mainSrc = readRel('src/main.tsx');
   const syncSrc = readRel('src/hooks/useNativeGlassSync.ts');
 

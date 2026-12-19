@@ -178,4 +178,45 @@ describe('commitSequentialEngineSettings (SettingsPage save path)', () => {
     expect((err as PartialSettingsCommitError).engineConfigApplied).toBe(false);
     expect((err as PartialSettingsCommitError).message).toBe('denied');
   });
+
+  it('does not start a write after the session is revoked', async () => {
+    const push = vi.fn(async () => okVoid);
+    await expect(commitSequentialEngineSettings(push, { config: seq(4096) }, () => false))
+      .rejects.toMatchObject({ completedSteps: [], engineConfigApplied: false });
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it('records an acknowledged write and stops before later steps after session loss', async () => {
+    let active = true;
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const push = async () => {
+      active = false;
+      return okVoid;
+    };
+    await expect(commitSequentialEngineSettings(push, {
+      config: seq(4096),
+      bootCfg: { AutoAttach: 0, ResumeOnBoot: 1 },
+      features: { PREFETCH: true },
+    }, () => active)).rejects.toMatchObject({
+      completedSteps: ['SET_CONFIG(method=2)'],
+      engineConfigApplied: true,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reports partial completion when the boot policy network request fails', async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new TypeError('network disconnected'));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(commitSequentialEngineSettings(async () => okVoid, {
+      config: seq(4096),
+      bootCfg: { AutoAttach: 0, ResumeOnBoot: 1 },
+      features: { PREFETCH: true },
+    })).rejects.toMatchObject({
+      message: 'network disconnected',
+      completedSteps: ['SET_CONFIG(method=2)'],
+      engineConfigApplied: true,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

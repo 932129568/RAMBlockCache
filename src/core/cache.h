@@ -158,11 +158,11 @@ void rb_stream_destroy(rb_stream *s);
  * 违例返回 -2，不触碰任何输出。 */
 int rb_read(rb_stream *s, rb_u64 offset, void *buf, size_t len,
             rb_direct_range *miss, int *miss_count, int max_miss);
-/* [OPT F8 2026-11-01] 纯缓存命中内联尝试：范围内全部子块已加载时持共享锁
- * 拷贝并返回 1（调用方就地完成 IRP，省 dispatch→worker 往返）；任一 miss
- * 返回 0 且【未拷贝未计数】（调用方回退 rb_read miss 路径）。
- * 统计口径与 rb_read 一致（本函数成功时计入 req/bytes/hit）。
- * 调用契约：IRQL≤APC（共享 ERESOURCE）；命中路径无阻塞。 */
+/* Try to satisfy the entire read from L1 at IRQL <= APC_LEVEL. Return 1
+ * after all requested bytes pass the cache sequence checks. On 0, scratch
+ * may contain partial or rejected data. Discard it, or fully overwrite it
+ * before using it for I/O completion. Full-request statistics count hits
+ * only on success. Chunk access uses bucket locks and references. */
 int rb_read_try_cache(rb_stream *s, rb_u64 offset, void *buf, size_t len);
 void rb_read_commit(rb_stream *s, rb_u64 offset, const void *buf, size_t len);
 /* [FIX 2026-11-06 视图世代门控] 读回填必须携带 rb_read 计划时的视图世代
@@ -286,6 +286,8 @@ void rb_engine_set_max_bytes(rb_engine *eng, rb_u64 max_bytes);
 void rb_engine_reclaim(rb_engine *eng);
 int rb_stream_has_dirty_range(rb_stream *s, rb_u64 offset, size_t len);
 void rb_engine_tick(rb_engine *eng, rb_u64 now_ms);
+/* Request-driven mode for engines without a periodic tick. Do not mix clocks. */
+rb_u64 rb_engine_observe_time(rb_engine *eng, rb_u64 now_ms);
 void rb_engine_set_idle_reclaim(rb_engine *eng, rb_u64 ms);
 void rb_engine_set_write_release(rb_engine *eng, int enable);
 /* [F1 2026-11-06] TinyLFU 准入开关（运行期可切；SET_CONFIG 下发生效）。 */

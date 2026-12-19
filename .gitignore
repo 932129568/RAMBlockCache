@@ -59,10 +59,12 @@ src/ui/web/bridge/native/target/
 # Rust: bridge-daemon 构建产物与本地锁文件（V11 覆盖包不发 Cargo.lock，
 # 由 cargo build 在本地生成；入库会造成依赖版本被动固定，故不入库）
 src/bridge-daemon/target/
+src/core-rs/target/
 src/bridge-daemon/Cargo.lock
 
 # C++/WinRT 宿主（host-native-v11）本地构建产物：cl/fxc 直接输出 exe + obj
 src/host-native/build/
+src/tools/rbprewarm/build/
 
 # Python bytecode / per-target build dirs
 **/__pycache__/
@@ -189,6 +191,12 @@ deliverables/*
 !deliverables/RB-restore-paging.cmd
 !deliverables/HANDOVER-CURRENT.md
 !deliverables/FROZEN-BASELINE.md
+!deliverables/design/
+deliverables/design/*
+!deliverables/design/architecture-iteration-ledger.md
+!deliverables/design/language-strategy.md
+!deliverables/design/v13-rust-core.md
+!deliverables/design/v12-application-acceleration-roadmap.md
 !deliverables/308-v11-integration-issues-2026-11-30.md
 docs/
 dist/

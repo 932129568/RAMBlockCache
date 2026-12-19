@@ -11,7 +11,9 @@ import type { RbStats } from '@protocol/types';
 export interface StatsSample {
   /** 采样时刻（本地毫秒） */
   t: number;
-  /** 字节命中率 %；无读流量 = null（不画假值） */
+  /** Elapsed time between valid snapshots, absent for a new baseline or a reset. */
+  intervalMs: number | null;
+  /** 采样区间内字节命中率 %，无有效读差值时断线 */
   hitRate: number | null;
   /** 命中读 MB/s（本采样周期差值） */
   hitMBps: number;
@@ -32,16 +34,37 @@ export interface StatsSample {
 }
 
 const RING_MAX = 120; // 1s × 120 = 2 分钟窗口
+const WINDOW_MS = 120_000;
 const ring: StatsSample[] = [];
 let prev: { t: number; stats: RbStats } | null = null;
 
 const MB = 1024 * 1024;
 
+function sampleIntervalMs(previous: RbStats, current: RbStats, fallbackMs: number): number | null {
+  const a = previous.BridgeSampleUs;
+  const b = current.BridgeSampleUs;
+  if (a === undefined && b === undefined &&
+      previous.BridgeClockId === undefined && current.BridgeClockId === undefined) return fallbackMs;
+  // Never compare timestamps across bridge restarts or across clock sources.
+  if (typeof current.BridgeClockId !== 'string' || !current.BridgeClockId ||
+      previous.BridgeClockId !== current.BridgeClockId ||
+      typeof a !== 'number' || typeof b !== 'number' ||
+      !Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 0 || b <= a) return null;
+  return (b - a) / 1000;
+}
+
+export function endStatsSession() {
+  prev = null;
+  ring.length = 0;
+}
+
 export function recordStatsSample(stats: RbStats): void {
   const now = Date.now();
+  if (prev && now < prev.t) endStatsSession();
   const sample: StatsSample = {
     t: now,
-    hitRate: stats.ReadBytes > 0 ? (stats.ReadHitBytes / stats.ReadBytes) * 100 : null,
+    intervalMs: null,
+    hitRate: null,
     hitMBps: 0,
     diskMBps: 0,
     cacheLatUs: stats.CacheReadLatencyUs,
@@ -52,9 +75,13 @@ export function recordStatsSample(stats: RbStats): void {
     stripeWriteRate: new Array<number>(64).fill(0),
   };
 
-  if (prev) {
-    const dt = (now - prev.t) / 1000;
-    if (dt > 0.05) {
+  // Background throttling and reconnects can leave much older samples in the ring.
+  while (ring.length && now - ring[0]!.t >= WINDOW_MS) ring.shift();
+  if (prev && now - prev.t < WINDOW_MS) {
+    const elapsed = sampleIntervalMs(prev.stats, stats, now - prev.t);
+    if (elapsed === null || elapsed >= WINDOW_MS) {
+      endStatsSession();
+    } else if (elapsed > 50) {
       /* [FIX 2026-11-13] 回退检测必须在**原始计数器**上做，不能对派生差值做。
        * 旧实现用 `ReadBytes - ReadHitBytes` 的差值比较：驱动重启后
        * ReadBytes 归零再涨、ReadHitBytes 归零，两个派生差值可能满足
@@ -62,26 +89,27 @@ export function recordStatsSample(stats: RbStats): void {
        * （例：prev 10,000,000/5,000,000 → 重启后 10,000,001/1，
        *  派生差值 5,000,000 → 10,000,000，被当成 +4.77 MB/s 的真实流量）。
        * 现改为：任一原始计数器回退 ⇒ 本次采样整体视为重建，全部记 0。 */
-      const diff = (cur: number, old: number): number | null =>
-        cur >= old ? cur - old : null; // null = 该计数器回退（驱动重启）
-      const rate = (bytes: number | null): number => (bytes === null ? 0 : bytes / dt / MB);
-
-      const dRead = diff(stats.ReadBytes, prev.stats.ReadBytes);
-      const dHit = diff(stats.ReadHitBytes, prev.stats.ReadHitBytes);
-      // 两个原始量都有效才计算「下盘读」；dHit > dRead 属不可能的计数组合，按 0 处理
-      const dDisk =
-        dRead === null || dHit === null ? null : Math.max(0, dRead - dHit);
-
-      sample.hitMBps = rate(dHit);
-      sample.diskMBps = rate(dDisk);
-      sample.writeMBps = rate(diff(stats.WriteBytes, prev.stats.WriteBytes));
-      sample.cachedWriteMBps = rate(diff(stats.WriteCached, prev.stats.WriteCached));
-      for (let i = 0; i < 64; i++) {
-        // noUncheckedIndexedAccess：数组索引访问按可能缺失处理，缺位记 0
-        sample.stripeRate[i] = rate(diff(stats.StripeRead[i] ?? 0, prev.stats.StripeRead[i] ?? 0));
-        sample.stripeWriteRate[i] = rate(
-          diff(stats.StripeWrite[i] ?? 0, prev.stats.StripeWrite[i] ?? 0),
-        );
+      const old = prev.stats;
+      const read = stats.ReadBytes - old.ReadBytes;
+      const hit = stats.ReadHitBytes - old.ReadHitBytes;
+      const write = stats.WriteBytes - old.WriteBytes;
+      const cached = stats.WriteCached - old.WriteCached;
+      const scale = 1000 / (elapsed * MB);
+      if (read >= 0 && hit >= 0 && write >= 0 && cached >= 0) {
+        sample.intervalMs = elapsed;
+        // Counters are sampled independently. A hit delta larger than the read
+        // delta cannot describe a complete interval.
+        if (read > 0 && hit <= read) {
+          sample.hitRate = (hit / read) * 100;
+          sample.hitMBps = hit * scale;
+          sample.diskMBps = (read - hit) * scale;
+        }
+        sample.writeMBps = write * scale;
+        sample.cachedWriteMBps = cached * scale;
+        for (let i = 0; i < 64; i++) {
+          sample.stripeRate[i] = Math.max(0, (stats.StripeRead[i] ?? 0) - (old.StripeRead[i] ?? 0)) * scale;
+          sample.stripeWriteRate[i] = Math.max(0, (stats.StripeWrite[i] ?? 0) - (old.StripeWrite[i] ?? 0)) * scale;
+        }
       }
     }
   }

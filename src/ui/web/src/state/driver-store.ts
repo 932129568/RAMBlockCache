@@ -34,6 +34,8 @@ interface DriverState {
   reportSuccess(): void;
 }
 
+let handshake: Promise<void> | undefined;
+
 export const useDriverStore = create<DriverState>((set, get) => ({
   // [适配 2026-10-31] 通道健康埋点经回调注入（bridge 不 import state，依赖方向不变）
   transport: new HttpTransport('/rb', 1500, (t) => {
@@ -44,19 +46,25 @@ export const useDriverStore = create<DriverState>((set, get) => ({
   version: null,
   lastError: null,
 
-  async connect() {
-    set({ phase: 'connecting', lastError: null });
-    const result = await get().transport.getVersion();
+  connect() {
+    if (handshake) return handshake;
 
-    if (!result.ok) {
-      set({
-        phase: result.error.code === 'PROTO_MISMATCH' ? 'degraded' : 'offline',
-        lastError: result.error,
-      });
-      return;
-    }
+    // Register the shared request before publishing any state to subscribers.
+    handshake = Promise.resolve().then(async () => {
+      if (get().phase !== 'online') set({ phase: 'connecting', lastError: null });
+      const result = await get().transport.getVersion();
+      if (!result.ok) {
+        set({
+          phase: result.error.code === 'PROTO_MISMATCH' ? 'degraded' : 'offline',
+          version: null,
+          lastError: result.error,
+        });
+        return;
+      }
 
-    set({ phase: 'online', version: result.value, lastError: null });
+      set({ phase: 'online', version: result.value, lastError: null });
+    }).finally(() => { handshake = undefined; });
+    return handshake;
   },
 
   reportError(error) {
@@ -69,6 +77,7 @@ export const useDriverStore = create<DriverState>((set, get) => ({
   },
 
   reportSuccess() {
+    if (get().version === null) return;
     if (get().phase !== 'online') {
       set({ phase: 'online' });
     }

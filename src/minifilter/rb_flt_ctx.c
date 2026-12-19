@@ -3,6 +3,20 @@
  */
 #include "rb_flt_common.h"
 
+/* The WDK hides these wire definitions when targeting older Windows versions. */
+#define RB_FLT_FSCTL_MANAGE_BYPASS_IO \
+    CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 274, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define RB_FLT_BYPASS_IO_QUERY 3u
+#define RB_FLT_BYPASS_IO_GET_INFO 8u
+
+typedef struct _RB_FLT_BYPASS_IO_INPUT {
+    ULONG   Operation;
+    ULONG   Flags;
+    ULONG64 Reserved1;
+    ULONG64 Reserved2;
+} RB_FLT_BYPASS_IO_INPUT;
+C_ASSERT(sizeof(RB_FLT_BYPASS_IO_INPUT) == 24);
+
 static BOOLEAN RbFltHasSubstrCI(const UNICODE_STRING *hay, PCWSTR needle)
 {
     UNICODE_STRING nd;
@@ -99,32 +113,53 @@ static VOID RbFltAdmitReadOnlyOpen(PCFLT_RELATED_OBJECTS FltObjects)
 {
     PFILE_OBJECT fileObject = FltObjects->FileObject;
     PRB_FLT_STREAM_CTX sctx = NULL;
-    FILE_ALIGNMENT_INFORMATION alignment;
     FILE_BASIC_INFORMATION basic;
     FILE_STANDARD_INFORMATION standard;
-    FILE_FS_SIZE_INFORMATION size;
-    IO_STATUS_BLOCK iosb;
+    FLT_VOLUME_PROPERTIES properties;
+    ULONG propertiesLength;
     NTSTATUS status;
 
-    if (!g_RbFlt.Engine ||
-        !NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance, fileObject,
-            &basic, sizeof(basic), FileBasicInformation, NULL)) ||
-        FlagOn(basic.FileAttributes, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_ENCRYPTED |
+    if (!g_RbFlt.Engine) {
+        RbFltCountAdmission(RbFltDiagOpenMetadata);
+        return;
+    }
+    if (!NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance, fileObject,
+            &basic, sizeof(basic), FileBasicInformation, NULL))) {
+        RbFltCountAdmission(RbFltDiagOpenBasic);
+        return;
+    }
+    if (FlagOn(basic.FileAttributes, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_ENCRYPTED |
                FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE |
-               FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_OFFLINE) ||
-        !NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance, fileObject,
-            &standard, sizeof(standard), FileStandardInformation, NULL)) ||
-        standard.Directory || standard.DeletePending || standard.EndOfFile.QuadPart <= 0 ||
-        !NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance, fileObject,
-            &alignment, sizeof(alignment), FileAlignmentInformation, NULL)) ||
-        !NT_SUCCESS(FltQueryVolumeInformation(FltObjects->Instance, &iosb,
-            &size, sizeof(size), FileFsSizeInformation)) || !size.BytesPerSector) {
+               FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_OFFLINE)) {
+        RbFltCountAdmission(RbFltDiagOpenAttributes);
+        return;
+    }
+    if (!NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance, fileObject,
+            &standard, sizeof(standard), FileStandardInformation, NULL))) {
+        RbFltCountAdmission(RbFltDiagOpenStandard);
+        return;
+    }
+    if (standard.Directory || standard.DeletePending || standard.EndOfFile.QuadPart <= 0) {
+        RbFltCountAdmission(RbFltDiagOpenFileState);
+        return;
+    }
+    /* The fixed volume properties contain the device buffer alignment and sector size.
+     * BUFFER_OVERFLOW means only the optional names did not fit. */
+    status = FltGetVolumeProperties(FltObjects->Volume, &properties, sizeof(properties),
+                                    &propertiesLength);
+    if (!NT_SUCCESS(status) && status != STATUS_BUFFER_OVERFLOW) {
+        RbFltCountAdmission(RbFltDiagOpenAlignment);
+        return;
+    }
+    if (!properties.SectorSize) {
+        RbFltCountAdmission(RbFltDiagOpenVolume);
         return;
     }
 
     /* The core allocates per-stream index and lock tables outside its data budget. */
     if (InterlockedIncrement(&g_RbFlt.ReadStreams) > RB_FLT_STREAM_LIMIT) {
         InterlockedDecrement(&g_RbFlt.ReadStreams);
+        RbFltCountAdmission(RbFltDiagOpenCapacity);
         return;
     }
     status = FltAllocateContext(g_RbFlt.Filter, FLT_STREAM_CONTEXT,
@@ -132,32 +167,50 @@ static VOID RbFltAdmitReadOnlyOpen(PCFLT_RELATED_OBJECTS FltObjects)
                                 (PFLT_CONTEXT *)&sctx);
     if (!NT_SUCCESS(status)) {
         InterlockedDecrement(&g_RbFlt.ReadStreams);
+        RbFltCountAdmission(RbFltDiagOpenAllocation);
         return;
     }
 
     RtlZeroMemory(sctx, sizeof(*sctx));
     sctx->Instance      = FltObjects->Instance;
     sctx->KnownFileSize = standard.EndOfFile.QuadPart;
-    sctx->SectorSize    = size.BytesPerSector;
-    sctx->AlignmentMask = alignment.AlignmentRequirement;
+    sctx->SectorSize    = properties.SectorSize;
+    sctx->AlignmentMask = properties.AlignmentRequirement;
     sctx->State         = RB_FLT_STREAM_ACTIVE_CACHED;
     sctx->Stream        = rb_stream_create(g_RbFlt.Engine, (rb_u64)(ULONG_PTR)sctx);
     if (sctx->Stream) {
         ObReferenceObject(fileObject);
         sctx->BackingFileObj = fileObject;
-        (void)FltSetStreamContext(FltObjects->Instance, fileObject,
-                                  FLT_SET_CONTEXT_KEEP_IF_EXISTS, sctx, NULL);
+        status = FltSetStreamContext(FltObjects->Instance, fileObject,
+                                     FLT_SET_CONTEXT_KEEP_IF_EXISTS, sctx, NULL);
+        RbFltCountAdmission(NT_SUCCESS(status) ? RbFltDiagOpenAdmitted : RbFltDiagOpenContext);
+    } else {
+        RbFltCountAdmission(RbFltDiagOpenAllocation);
     }
     FltReleaseContext(sctx);
 }
 
-FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreCreate(
-    PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext)
+static BOOLEAN RbFltRejectSectionState(PSECTION_OBJECT_POINTERS sections)
 {
-    UNREFERENCED_PARAMETER(Data);
-    UNREFERENCED_PARAMETER(FltObjects);
-    *CompletionContext = NULL;
-    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+    const BOOLEAN dataSection = sections && sections->DataSectionObject != NULL;
+    const BOOLEAN imageSection = sections && sections->ImageSectionObject != NULL;
+    if (sections && !dataSection && !imageSection) {
+        return FALSE;
+    }
+
+    /* [FIX 2026-12-13] Keep the aggregate counter for older readers. Data
+     * and image are independent observations and can both be present. */
+    RbFltCountAdmission(RbFltDiagOpenSections);
+    if (!sections) {
+        RbFltCountAdmission(RbFltDiagOpenSectionPointersMissing);
+    }
+    if (dataSection) {
+        RbFltCountAdmission(RbFltDiagOpenDataSection);
+    }
+    if (imageSection) {
+        RbFltCountAdmission(RbFltDiagOpenImageSection);
+    }
+    return TRUE;
 }
 
 FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostCreate(
@@ -189,18 +242,27 @@ FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostCreate(
     /* [FIX 2026-12-11] This experiment serves aligned, explicit-offset reads
      * on the exact exclusive, read-only NTFS file object that was admitted. */
     sections = fileObject->SectionObjectPointer;
-    if (g_RbFlt.ReadEnabledDefault &&
-        InterlockedCompareExchange(&g_RbFlt.Unloading, 0, 0) == 0 &&
-        Data->RequestorMode == UserMode && fileObject->ReadAccess &&
-        disposition == FILE_OPEN && Data->Iopb->Parameters.Create.ShareAccess == 0 &&
-        FlagOn(fileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING) &&
-        !FlagOn(fileObject->Flags, FO_SYNCHRONOUS_IO | FO_VOLUME_OPEN) &&
-        !FlagOn(options, FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT |
-                FILE_OPEN_REPARSE_POINT | FILE_OPEN_BY_FILE_ID) &&
-        sections && !sections->DataSectionObject && !sections->ImageSectionObject &&
-        !IoIsFileOriginRemote(fileObject) &&
-        NT_SUCCESS(FltGetFileSystemType(FltObjects->Instance, &fileSystem)) &&
-        fileSystem == FLT_FSTYPE_NTFS && !RbFltCheckDataNameBypass(Data)) {
+    if (!g_RbFlt.ReadEnabledDefault ||
+        InterlockedCompareExchange(&g_RbFlt.Unloading, 0, 0) != 0 ||
+        Data->RequestorMode != UserMode || !fileObject->ReadAccess ||
+        disposition != FILE_OPEN || Data->Iopb->Parameters.Create.ShareAccess != 0 ||
+        !FlagOn(fileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING) ||
+        FlagOn(fileObject->Flags, FO_SYNCHRONOUS_IO | FO_VOLUME_OPEN) ||
+        FlagOn(options, FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT |
+               FILE_OPEN_REPARSE_POINT | FILE_OPEN_BY_FILE_ID)) {
+        RbFltCountAdmission(RbFltDiagOpenOptions);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+    if (RbFltRejectSectionState(sections)) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+    if (IoIsFileOriginRemote(fileObject) ||
+        !NT_SUCCESS(FltGetFileSystemType(FltObjects->Instance, &fileSystem)) ||
+        fileSystem != FLT_FSTYPE_NTFS) {
+        RbFltCountAdmission(RbFltDiagOpenFilesystem);
+    } else if (RbFltCheckDataNameBypass(Data)) {
+        RbFltCountAdmission(RbFltDiagOpenName);
+    } else {
         RbFltAdmitReadOnlyOpen(FltObjects);
     }
 
@@ -220,8 +282,33 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreAcquireSectionSync(
 FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreFsctl(
     PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext)
 {
-    UNREFERENCED_PARAMETER(Data);
     UNREFERENCED_PARAMETER(CompletionContext);
+    if (FLT_IS_IRP_OPERATION(Data) &&
+        (Data->Iopb->MinorFunction == IRP_MN_USER_FS_REQUEST ||
+         Data->Iopb->MinorFunction == IRP_MN_KERNEL_CALL)) {
+        switch (Data->Iopb->Parameters.FileSystemControl.Common.FsControlCode) {
+        case FSCTL_GET_COMPRESSION:
+        case FSCTL_QUERY_ALLOCATED_RANGES:
+            /* [FIX 2026-12-13] These requests only report stream metadata. */
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        case RB_FLT_FSCTL_MANAGE_BYPASS_IO: {
+            const RB_FLT_BYPASS_IO_INPUT *request =
+                Data->Iopb->Parameters.FileSystemControl.Buffered.SystemBuffer;
+            if (Data->Iopb->Parameters.FileSystemControl.Buffered.InputBufferLength >=
+                    sizeof(RB_FLT_BYPASS_IO_INPUT) && request &&
+                (request->Operation == RB_FLT_BYPASS_IO_QUERY ||
+                 request->Operation == RB_FLT_BYPASS_IO_GET_INFO)) {
+                return FLT_PREOP_SUCCESS_NO_CALLBACK;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    /* Revoke before forwarding ENABLE, since later reads can skip this filter.
+     * The same context remains bypassed even if Windows later disables BypassIO. */
     RbFltRevokeStreamCache(FltObjects, RB_FLT_STREAM_BYPASS_CONCURRENT);
     return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
@@ -247,13 +334,19 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreLockControl(
 FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreCleanup(
     PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext)
 {
+    PFILE_OBJECT fileObject = FltObjects->FileObject;
     PRB_FLT_STREAM_CTX sctx = NULL;
     UNREFERENCED_PARAMETER(Data);
     UNREFERENCED_PARAMETER(CompletionContext);
 
-    if (NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
+    /* Only a no-intermediate-buffering open can own the stream context. */
+    if (!fileObject || !FlagOn(fileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    if (NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, fileObject,
                                        (PFLT_CONTEXT *)&sctx))) {
-        if (sctx->BackingFileObj == FltObjects->FileObject) {
+        if (sctx->BackingFileObj == fileObject) {
             RbFltSetBypass(sctx, RB_FLT_STREAM_BYPASS_CONCURRENT);
             FltDeleteContext(sctx);
             RbFltReleaseBackingFile(sctx);

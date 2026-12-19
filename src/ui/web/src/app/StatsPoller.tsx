@@ -1,6 +1,8 @@
 import { useQuery, keepPreviousData } from '@tanstack/react-query';
+import { useMatch } from 'react-router';
+import { useEffect } from 'react';
 import { useDriverStore } from '@state/driver-store';
-import { recordStatsSample } from '@state/stats-history';
+import { recordStatsSample, endStatsSession } from '@state/stats-history';
 
 /**
  * 全局唯一统计轮询（1s）+ 卷枚举轮询（5s）。
@@ -11,14 +13,18 @@ import { recordStatsSample } from '@state/stats-history';
  * 卷枚举同理收编（5s：低频变化），加速页改为观察者 + 手动刷新。
  */
 export default function StatsPoller() {
+  const benefit = useMatch('/benefit');
+  useEffect(() => endStatsSession, []);
   const transport = useDriverStore((s) => s.transport);
   const reportError = useDriverStore((s) => s.reportError);
   const reportSuccess = useDriverStore((s) => s.reportSuccess);
 
   useQuery({
     queryKey: ['rb', 'stats'],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const result = await transport.getStats();
+      // [FIX 2026-12-13] A canceled poll must leave the connection and history untouched.
+      signal.throwIfAborted();
       if (!result.ok) {
         reportError(result.error);
         throw new Error(result.error.message);
@@ -27,7 +33,10 @@ export default function StatsPoller() {
       recordStatsSample(result.value);
       return result.value;
     },
-    refetchInterval: 1000,
+    // Only the first pair on the benefit screen needs a shorter interval.
+    // Never start a second poller or speed up retries after a failed request.
+    refetchInterval: ({ state }) => benefit && state.status === 'success'
+      && state.dataUpdateCount === 1 ? 250 : 1000,
     refetchIntervalInBackground: false,
     retry: 0,
   });

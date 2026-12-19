@@ -1,0 +1,68 @@
+# V13 读缓存与真实应用验证
+
+更新于 2026-12-20。13.0.0.2 是未签名的 Windows x64 实验构建。仓库只交付源码。旧版 V11 的回写和 L2 不属于这个只读过滤器。
+
+## 代码与边界
+
+- `src/core-rs/src/read_plan.rs` 计算读窗口和完整回填区间。C 参考实现继续服务 V11/V12 和差分测试。
+- `src/core-rs/src/cache.rs` 管理按需分配的四路组相联读缓存、流身份、视图代次、并发访问、淘汰与低内存释放。冲突时放弃该次命中或回填。流关闭时跳过正在使用的组，未释放的块可由后续替换、内存压力或卸载回收。重新打开文件得到新身份。
+- 每组优先替换同键、空位及本流旧代数据。容量用尽时采用双峰插入策略，通常把新块放到最低优先级，每 32 次替换提升一次。命中提升优先级。这样长扫描可以复用一个位置，同时保留重复读取的数据。
+- `src/core-rs/platform.c` 负责 Windows 非分页池及 C 配置和统计结构。FltMgr 回调、MDL、文件对象引用与工作队列仍在 `src/minifilter`。V13 的链接输入排除了六个 C 缓存文件。普通缓冲读、映射和分页 I/O 仍交给 Windows，驱动只接纳符合原准入条件的读。内存预算统计覆盖块数据，元数据和暂存缓冲另计。
+- Rust 桥接按运行中的服务选择端口，两者同时运行时报告冲突。界面按实际版本显示 V12 或 V13。支持新版驱动的完整块和映射诊断，不把缺失字段当成零。
+
+## 本机复现
+
+在仓库根目录运行 PowerShell，使用 x64 MSVC、Windows SDK、WDK 和 Rust MSVC 工具链。本次使用 rustc 1.100.1。以下命令不安装驱动。
+
+```powershell
+./build/build.ps1 -Target v13-minifilter
+. ./build/paths.ps1
+Set-ToolchainEnv user
+cargo test --offline --manifest-path src/bridge-daemon/Cargo.toml
+cargo build --release --offline --features replay --manifest-path src/core-rs/Cargo.toml
+$bin = Join-Path $env:LOCALAPPDATA 'RAMBlockCache-Toolchain/V13-ClashVerge/portable'
+foreach ($exe in 'clash-verge.exe','verge-mihomo.exe') {
+    foreach ($mib in 16,64) {
+        ./src/core-rs/target/release/rbc-replay.exe (Join-Path $bin $exe) $mib
+    }
+}
+```
+
+仅验证用户态核心可用 `-Target v13-core`。构建检查 COFF 外部符号与向量寄存器，并检查链接图中的关键函数。Release 和 ASan 两套宿主各跑 889,598 个读规划差分样本、稀疏读取回归和 16,000 次并发操作。ASan 覆盖 C 宿主与用户态分配器，未对 Rust COFF 或内核插桩。驱动同款 Rust 对象由 C 宿主运行，回放程序通过 Cargo 从同一 Rust 源码单独构建。
+
+## 文件内容回放
+
+输入取自 [Clash Verge Rev 2.6.0 官方发布包](https://github.com/clash-verge-rev/clash-verge-rev/releases/tag/v2.6.0)，x64 安装包 SHA-256 为 `11c0acb973993910d49c85a6f8d3039372f4c88ddb64417005afc056656e93c0`。解包后两个文件分别测试。程序把文件读入一次，按 4 KiB 完整块模拟两遍顺序读。第一遍均为零命中，表中是第二遍逐字节验证通过的块数。
+
+| 文件 | 完整块 | 尾部未测字节 | 16 MiB 原策略 | 16 MiB 新策略 | 64 MiB 新策略 |
+|---|---:|---:|---:|---:|---:|
+| clash-verge.exe | 13,640 | 1,536 | 0 | 3,072 | 13,640 |
+| verge-mihomo.exe | 14,943 | 2,048 | 0 | 3,072 | 14,943 |
+
+四种配置都拒绝了过期回填，并在压力测试中释放全部驻留数据。文件按顺序回放，无法推断 Windows 加载器访问顺序、实际物理读盘量或启动提速比例。
+
+## 真实启动的证据与后续
+
+在同一台 Windows 虚拟机上，用空配置和独立 WebView2 数据启动原版应用。初次探测和正式批次初始化均不计入比较。正式批次一次初始化、六对交替顺序共 13 次启动，沿用 Windows 热缓存。原生窗口通过可见性、大小和 WM_NULL 响应判定，首页以 UI Automation 同时识别 Home 与 Settings 判定。测试使用强制可访问性选项，未等待代理服务联网。每次都重新创建进程，保留应用配置和 WebView2 数据。关闭测试进程树可能影响下次启动。
+
+下表时间单位为毫秒。常驻 `rbprewarm` 对主程序提交 16 MiB 映射预读，请求与创建进程并行。计时包括发送请求的时间，排除常驻进程自身初始化。六次请求均返回成功，每次一个映射视图，未用缓冲读取兜底。
+
+| 对次 | 顺序 | 直接窗口 | 预读窗口 | 直接首页 | 预读首页 | 首页差值 |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | 直接优先 | 502.69 | 524.62 | 915.35 | 881.88 | −33.47 |
+| 2 | 预读优先 | 438.63 | 478.03 | 791.57 | 789.12 | −2.45 |
+| 3 | 直接优先 | 418.49 | 501.35 | 814.65 | 761.01 | −53.64 |
+| 4 | 预读优先 | 422.78 | 403.95 | 842.87 | 834.79 | −8.08 |
+| 5 | 直接优先 | 402.13 | 481.79 | 846.81 | 832.88 | −13.93 |
+| 6 | 预读优先 | 472.78 | 410.41 | 838.38 | 766.16 | −72.22 |
+
+首页中位数从 840.625 降至 811.00，配对差中位数 −23.70。窗口中位数从 430.705 升至 479.91，配对差中位数 +30.665。首页六对均提前，窗口四对延后。暂不默认启用此预算。后续比较更小预算和精确范围，并采集磁盘 I/O。此时 V12 服务停止，V13 未加载。上述启动数据不能归因于驱动缓存。
+
+[上游系统代理逻辑](https://github.com/clash-verge-rev/clash-verge-rev/blob/v2.6.0/src-tauri/src/core/sysopt.rs) 在禁用代理时仍可能清除系统代理与 PAC。默认拒绝已有 Verge 配置或活动系统代理与 PAC。输出目录必须不存在。仅在允许短暂断开代理且无人同时编辑网络设置的实验环境使用 `--restore-proxy`。正式批次每次均检测到代理开关及两项连接配置变化，逐轮恢复，结束时六个字段与启动前一致。主进程逻辑读计数无法代表物理读盘。
+
+```powershell
+./build/build.ps1 -Target app-prewarm
+python -B tests/e2e/v13_clash_startup.py "$bin/clash-verge.exe" src/tools/rbprewarm/build/rbprewarm.exe "$env:TEMP/verge-pairs-01" --pairs 6 --mib 16
+```
+
+驱动实机验证另行进行。实验服务 `RAMBlockCacheV13Flt`、同名 SYS/INF、端口和实验高度与 V12 分开。实例仅手动挂载。测试高度 370030.13 不用于发布。当前尚未验证目录签名、装卸、写入与映射竞争、低内存下的内核行为、Driver Verifier 和重启恢复。需在可恢复的测试机和测试卷上验证，勿双层加载或将实验包覆盖到 V12。

@@ -7,12 +7,17 @@
 //   · 零命中形态下不出现「省掉 N 次寻道」这种没有数据支撑的收益说法；
 //   · 没有读流量时不初始化图表（不给读者看 0 曲线）。
 
-import { afterEach, describe, expect, it } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import type { RbStats } from '@protocol/types';
 import BenefitPage from './BenefitPage';
+import { recordStatsSample } from '@state/stats-history';
+
+vi.mock('./BenefitChart', () => ({
+  default: ({ label }: { label: string }) => <div role="img" aria-label={label} />,
+}));
 
 function makeStats(patch: Partial<RbStats>): RbStats {
   return {
@@ -35,7 +40,10 @@ function renderPage(stats?: RbStats) {
   return render(<BenefitPage />, { wrapper: Wrapper });
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe('BenefitPage 版式', () => {
   it('首屏 5+7 栅格，Hero 是 Tier 2，三块 KPI 是 Tier 3', () => {
@@ -81,6 +89,23 @@ describe('BenefitPage 版式', () => {
   it('没有读流量时不初始化任何图表', () => {
     renderPage(makeStats({ ReadBytes: 0 }));
     expect(document.querySelectorAll('[role="img"]')).toHaveLength(0);
+  });
+
+  it('纯写入只在展开时挂载写吞吐图，收起后释放画布', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const sample = makeStats({ StripeRead: [], StripeWrite: [], WriteBytes: 0, WriteCached: 0 });
+    recordStatsSample(sample);
+    now.mockReturnValue(2000);
+    const active = { ...sample, StripeWrite: [4096], WriteBytes: 4096 };
+    recordStatsSample(active);
+    renderPage(active);
+    expect(screen.getByTestId('benefit-heat').textContent).toContain('暂无分片读流量');
+    expect(screen.getByTestId('benefit-more').querySelector('div')).toBeNull();
+    fireEvent.click(screen.getByText(/更多趋势/));
+    await screen.findByRole('img', { name: /写吞吐折线图/ });
+    expect(screen.getAllByRole('img')).toHaveLength(1);
+    fireEvent.click(screen.getByText(/更多趋势/));
+    await waitFor(() => expect(screen.queryAllByRole('img', { hidden: true })).toHaveLength(0));
   });
 
   it('口径脚注仍在（字节口径 / 采样差值 / 计数器回退记 0）', () => {

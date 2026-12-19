@@ -484,18 +484,16 @@ def main():
     ap.add_argument('--sys', default=None, help='待检 RAMBlockCache.sys')
     ap.add_argument('--control', default=None,
                     help='对照件（默认取 %%SystemRoot%%\\System32\\ntoskrnl.exe）')
-    # [298f] 这里曾有 --no-dist-check，已删除。它能在同一命令行里把
-    # --require-dist-match 旁路掉：
-    #     --sys <Release> --no-dist-check --require-dist-match   =>  rc=0
-    # 而 --require-dist-match 正是「签名后必须复核」的唯一执行手段 ——
-    # 一个软开关压过强制开关，等于那条交付纪律可以被随手取消（QA F1）。
-    # 自比自现在由 samefile 自动识别，不需要调用方声明。
-    ap.add_argument('--require-dist-match', action='store_true',
-                    help='要求 dist 送签件与本次构建一致。签名前不必加（dist 是旧件'
-                         '属正常中间态），签名后/交付前必须加，否则 S5 只报警告。')
+    dist_mode = ap.add_mutually_exclusive_group()
+    dist_mode.add_argument('--post-link', action='store_true',
+                           help='只检查刚链接的目标件与对照件，适用于尚未生成 dist 的构建阶段。')
+    dist_mode.add_argument('--require-dist-match', action='store_true',
+                           help='发行与部署阶段要求 dist 送签件与本次构建一致。')
     ap.add_argument('--self-test', action='store_true',
                     help='变异自检：证明判据有牙（不是空跑）')
     args = ap.parse_args()
+    if args.post_link and not args.sys:
+        ap.error('--post-link requires the newly linked image passed with --sys')
 
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.dirname(os.path.dirname(here))
@@ -601,8 +599,11 @@ def main():
         print('  变异 %d/%d 符合预期' % (killed, total))
         return 0 if killed == total else 1
 
-    allfails += check_dist_matches_release(sys_path, root,
-                                           args.require_dist_match, report)
+    if args.post_link:
+        report.append('   [阶段] 链接后栈帧预算检查。发行件一致性由发布检查验证。')
+    else:
+        allfails += check_dist_matches_release(sys_path, root,
+                                               args.require_dist_match, report)
 
     allfails += audit(sys_path, 'RAMBlockCache.sys (目标件)', report)
     if os.path.isfile(ctl_path):

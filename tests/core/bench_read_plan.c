@@ -56,11 +56,27 @@ static double percentile(double *values, int count, double p)
     return values[rank];
 }
 
+static double *alloc_samples(int count)
+{
+    if (count <= 0 || (size_t)count > SIZE_MAX / sizeof(double)) return NULL;
+    return (double *)malloc((size_t)count * sizeof(double));
+}
+
+static double *copy_samples(const double *values, int count)
+{
+    double *copy = alloc_samples(count);
+    if (!copy) {
+        fprintf(stderr, "SETUP_ERROR read-plan statistics allocation (samples=%d)\n", count);
+        exit(EXIT_FAILURE);
+    }
+    memcpy(copy, values, (size_t)count * sizeof(double));
+    return copy;
+}
+
 static double median_of(const double *values, int count)
 {
-    double *copy = (double *)malloc((size_t)count * sizeof(double));
+    double *copy = copy_samples(values, count);
     double result;
-    memcpy(copy, values, (size_t)count * sizeof(double));
     qsort(copy, (size_t)count, sizeof(double), compare_double);
     result = copy[count / 2];
     free(copy);
@@ -69,9 +85,8 @@ static double median_of(const double *values, int count)
 
 static double p95_of(const double *values, int count)
 {
-    double *copy = (double *)malloc((size_t)count * sizeof(double));
+    double *copy = copy_samples(values, count);
     double result;
-    memcpy(copy, values, (size_t)count * sizeof(double));
     result = percentile(copy, count, 0.95);
     free(copy);
     return result;
@@ -121,18 +136,26 @@ static int measure_hot(const char *name, rb_u64 offset, size_t length,
 {
     HOT_CASE c;
     double *base = NULL, *planned = NULL;
-    size_t pre_len = ((size_t)offset + length + SUB_SIZE - 1) & ~(size_t)(SUB_SIZE - 1);
+    size_t pre_len;
     int i, failed = 0;
     double base_median, base_p95, plan_median, plan_p95, overhead;
+    if (!length || offset > MAX_SOURCE || length > MAX_SOURCE - offset) {
+        fprintf(stderr, "SETUP_ERROR %s invalid source range\n", name);
+        return 1;
+    }
+    pre_len = ((size_t)offset + length + SUB_SIZE - 1) & ~(size_t)(SUB_SIZE - 1);
     memset(&c, 0, sizeof(c));
     c.offset = offset;
     c.length = length;
     c.engine = make_engine(engine_bytes);
-    if (!c.engine) return 1;
+    if (!c.engine) {
+        fprintf(stderr, "SETUP_ERROR %s engine allocation\n", name);
+        return 1;
+    }
     c.stream = rb_stream_create(c.engine, 100);
     c.out = (unsigned char *)malloc(length);
-    base = (double *)malloc((size_t)samples * sizeof(double));
-    planned = (double *)malloc((size_t)samples * sizeof(double));
+    base = alloc_samples(samples);
+    planned = alloc_samples(samples);
     if (!c.stream || !c.out || !base || !planned) {
         printf("SETUP_ERROR %s allocation\n", name);
         failed = 1;
@@ -227,8 +250,8 @@ static int measure_sparse(int samples)
     rb_engine *engine = make_engine(16ULL * 1024 * 1024);
     rb_stream *stream = engine ? rb_stream_create(engine, 200) : NULL;
     unsigned char *out = (unsigned char *)malloc(SPARSE_LEN);
-    double *first = (double *)malloc((size_t)samples * sizeof(double));
-    double *second = (double *)malloc((size_t)samples * sizeof(double));
+    double *first = alloc_samples(samples);
+    double *second = alloc_samples(samples);
     rb_direct_range miss[MAX_MISS];
     int i, failed = 0, count = 0, old_rc;
     if (!engine || !stream || !out || !first || !second) {

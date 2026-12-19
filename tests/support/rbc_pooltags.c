@@ -3,6 +3,9 @@
  * out  : 每行 = tag(4) PagedAllocMB NonPagedAllocMB NonPagedFrees
  */
 #include <windows.h>
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -35,22 +38,53 @@ int main(int argc, char **argv)
     if (!q) { printf("no NtQuerySystemInformation\n"); return 1; }
 
     ULONG len = 1 << 20, need = 0;
-    PVOID buf = malloc(len);
+    PVOID buf;
     NTSTATUS st;
     for (;;) {
+        buf = malloc(len);
+        if (!buf) {
+            fprintf(stderr, "pool tag query allocation failed (%lu bytes)\n", len);
+            return 1;
+        }
+        need = 0;
         st = q(SystemPoolTagInformation, buf, len, &need);
-        if (st == 0xC0000004 /*STATUS_INFO_LENGTH_MISMATCH*/) {
-            free(buf); len = need + 65536; buf = malloc(len); continue;
+        if (st == (NTSTATUS)0xC0000004 /*STATUS_INFO_LENGTH_MISMATCH*/) {
+            free(buf);
+            if (need > ULONG_MAX - 65536UL || need + 65536UL <= len) {
+                fprintf(stderr, "invalid pool tag resize (%lu requested, %lu available)\n", need, len);
+                return 1;
+            }
+            len = need + 65536UL;
+            continue;
         }
         break;
     }
     if (st != 0) { printf("query failed 0x%08lX (需要管理员?)\n", (unsigned long)st); free(buf); return 1; }
 
+    const size_t header = offsetof(SYSTEM_POOLTAG_INFORMATION, TagInfo);
+    if (need < header || need > len) {
+        fprintf(stderr, "invalid pool tag response length: %lu\n", need);
+        free(buf);
+        return 1;
+    }
     SYSTEM_POOLTAG_INFORMATION *pi = (SYSTEM_POOLTAG_INFORMATION *)buf;
     ULONG n = pi->Count;
-    SYSTEM_POOLTAG **idx = malloc(n * sizeof(*idx));
-    for (ULONG i = 0; i < n; i++) idx[i] = &pi->TagInfo[i];
-    qsort(idx, n, sizeof(*idx), cmp);
+    SYSTEM_POOLTAG **idx = NULL;
+    if (n > (need - header) / sizeof(SYSTEM_POOLTAG) || (n && SIZE_MAX / n < sizeof(*idx))) {
+        fprintf(stderr, "invalid pool tag count: %lu\n", n);
+        free(buf);
+        return 1;
+    }
+    if (n) {
+        idx = malloc((size_t)n * sizeof(*idx));
+        if (!idx) {
+            fprintf(stderr, "pool tag index allocation failed (%lu entries)\n", n);
+            free(buf);
+            return 1;
+        }
+        for (ULONG i = 0; i < n; i++) idx[i] = &pi->TagInfo[i];
+        qsort(idx, n, sizeof(*idx), cmp);
+    }
 
     printf("tag  PagedMB   NPagedMB   NPAllocs      NPFrees   NPLeak(PA-FR)\n");
     for (int i = 0; i < top && i < (int)n; i++) {

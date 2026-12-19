@@ -11,12 +11,15 @@
     留着便于对比「源码构建结果 vs 现场资产」。
   * 文件名用 UTF-8 标志写入，中文路径解压不乱码。
 """
+from contextlib import contextmanager
 import os
+from pathlib import Path
 import sys
+import tempfile
 import zipfile
 
 ROOT = os.path.abspath('.')
-OUT = sys.argv[1]
+OUT = os.path.abspath(sys.argv[1])
 
 # ---- 目录级排除 ----
 EXCL_DIRS = {
@@ -59,8 +62,28 @@ count = 0
 total = 0
 skipped_big = []
 
-with zipfile.ZipFile(OUT, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-    for dirpath, dirnames, filenames in os.walk(ROOT):
+def fail_walk(error):
+    # os.walk silently ignores unreadable directories unless onerror is set.
+    raise error
+
+
+@contextmanager
+def staged_archive(destination):
+    # Same directory for atomic replacement. The .zip suffix also excludes
+    # this file from the walk when the destination is inside the repository.
+    tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(destination), suffix=".zip", delete=False)
+    staged = Path(tmp.name)
+    try:
+        with tmp, zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+            yield archive
+        os.replace(staged, destination)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+
+
+with staged_archive(OUT) as zf:
+    for dirpath, dirnames, filenames in os.walk(ROOT, onerror=fail_walk):
         rel_dir = os.path.relpath(dirpath, ROOT).replace('\\', '/')
         if rel_dir == '.':
             rel_dir = ''
@@ -71,6 +94,8 @@ with zipfile.ZipFile(OUT, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
                 continue
             if rel_dir == '' and d in EXCL_TOP_DIRS:
                 continue
+            if (rel_dir + '/' + d if rel_dir else d) in EXCL_REL_DIRS:
+                continue
             # dist 目录：只放行 src/ui/web/dist
             if d == 'dist' and rel_dir != 'src/ui/web':
                 continue
@@ -80,23 +105,19 @@ with zipfile.ZipFile(OUT, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for fn in sorted(filenames):
             abs_p = os.path.join(dirpath, fn)
             rel_p = (rel_dir + '/' + fn) if rel_dir else fn
-            if rel_p in EXCL_FILES:
+            if rel_p in EXCL_FILES or os.path.normcase(abs_p) == os.path.normcase(OUT):
                 continue
             ext = os.path.splitext(fn)[1].lower()
             if ext in EXCL_EXT:
                 continue
-            try:
-                sz = os.path.getsize(abs_p)
-            except OSError:
-                continue
+            sz = os.path.getsize(abs_p)
             if sz > 8_000_000 and not rel_p.startswith(ALLOW_DIST_PREFIX):
                 skipped_big.append((sz, rel_p))
                 continue
-            try:
-                with open(abs_p, 'rb') as fh:
-                    data = fh.read()
-            except OSError:
-                continue
+            with open(abs_p, 'rb') as fh:
+                data = fh.read()
+            if len(data) != sz:
+                raise OSError(f"source size changed during packaging: {abs_p}")
             zi = zipfile.ZipInfo(rel_p)
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = 0o644 << 16

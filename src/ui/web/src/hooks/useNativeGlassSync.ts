@@ -1,6 +1,6 @@
 // RAMBlockCache V11.0 - Native D3D11 Liquid Glass ROI & Pointer Sync Hook
 // Replaces CPU Float32Array putImageData wave rendering and dead SVG backdrop filters.
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 
 export interface NativeGlassCardDescriptor {
   id: string;
@@ -37,25 +37,38 @@ export function useNativeGlassSync(
   containerSelector = '[data-rbc-glass]',
   onPolarityChange?: (state: NativePolarityState) => void
 ) {
-  const rafIdRef = useRef<number | null>(null);
-  const lastSigRef = useRef<string>('');
-
   useEffect(() => {
-    if (window.chrome?.webview) {
-      document.documentElement.classList.add('rbc-host-transparent');
-    }
-    const radiusCache = new WeakMap<HTMLElement, number>();
+    const webview = window.chrome?.webview;
+    if (!webview) return;
+
+    document.documentElement.classList.add('rbc-host-transparent');
+    let rafId: number | null = null;
+    let lastSig = '';
+    let radiusCache = new WeakMap<HTMLElement, number>();
+    let targetsChanged = true;
+    let targets = new Set<HTMLElement>();
 
     const postLayout = () => {
-      rafIdRef.current = null;
+      rafId = null;
       const dpr = window.devicePixelRatio || 1;
-      const nodes = Array.from(document.querySelectorAll<HTMLElement>(containerSelector));
+      if (targetsChanged) {
+        const next = new Set(document.querySelectorAll<HTMLElement>(containerSelector));
+        for (const el of targets) {
+          if (!next.has(el)) resizeObserver.unobserve(el);
+        }
+        for (const el of next) {
+          if (!targets.has(el)) resizeObserver.observe(el);
+        }
+        targets = next;
+        targetsChanged = false;
+      }
       const cards: NativeGlassCardDescriptor[] = [];
 
-      for (const el of nodes) {
+      for (const el of targets) {
         const rect = el.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) continue;
-        if (rect.bottom < 0 || rect.top > window.innerHeight) continue;
+        if (rect.bottom <= 0 || rect.top >= window.innerHeight ||
+            rect.right <= 0 || rect.left >= window.innerWidth) continue;
 
         const tier = el.dataset.rbcGlass || 'regular';
         const isLip = tier === 'lip' || tier === 'nav-pill';
@@ -79,51 +92,107 @@ export function useNativeGlassSync(
           profileType: isLip ? 1 : 0,
           capsuleMergeK: isLip ? 14 * dpr : 0,
         });
+        if (cards.length === 32) break;
       }
 
-      const capped = cards.slice(0, 32);
-      const sig = `${dpr}:${capped.map((c) => `${c.id},${c.x},${c.y},${c.width},${c.height},${c.profileType}`).join(';')}`;
-      if (sig === lastSigRef.current) return;
-      lastSigRef.current = sig;
+      const sig = JSON.stringify([dpr, cards]);
+      if (sig === lastSig) return;
+      lastSig = sig;
 
-      window.chrome?.webview?.postMessage({
+      webview.postMessage({
         type: 'RBC_GLASS_ROI_SYNC',
         dpr,
-        cards: capped,
+        cards,
       });
     };
 
     const scheduleSync = () => {
-      if (rafIdRef.current === null) {
-        rafIdRef.current = window.requestAnimationFrame(postLayout);
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(postLayout);
       }
     };
 
-    const resizeObserver = new ResizeObserver(scheduleSync);
+    const invalidateStyles = () => {
+      radiusCache = new WeakMap<HTMLElement, number>();
+      scheduleSync();
+    };
+    const resizeObserver = new ResizeObserver(invalidateStyles);
     resizeObserver.observe(document.body);
-    const mutObserver = new MutationObserver(scheduleSync);
-    mutObserver.observe(document.body, { childList: true, subtree: true });
+    const mightChangeTargets = (node: Node) => {
+      if (!(node instanceof Element)) return false;
+      if (node.matches(containerSelector) || node.querySelector(containerSelector)) return true;
+      for (const target of targets) {
+        if (node.contains(target)) return true;
+      }
+      return false;
+    };
+    const mutObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        const affectsTargets = record.type === 'attributes'
+          ? mightChangeTargets(record.target)
+          : [...record.addedNodes, ...record.removedNodes].some(mightChangeTargets);
+        if (affectsTargets) {
+          targetsChanged = true;
+          invalidateStyles();
+          return;
+        }
+      }
+      scheduleSync();
+    });
+    mutObserver.observe(document.body, {
+      childList: true, subtree: true, attributes: true,
+      attributeFilter: ['class', 'data-rbc-glass', 'data-rbc-glass-id', 'data-rbc-native-glass'],
+    });
     window.addEventListener('scroll', scheduleSync, { passive: true, capture: true });
-    window.addEventListener('resize', scheduleSync, { passive: true });
+    window.addEventListener('resize', invalidateStyles, { passive: true });
 
+    // Transforms can move a card or its ancestor without changing its layout size.
+    // Only remeasure once the motion settles, even if several cards finish together.
+    const onMotionSettled = (event: AnimationEvent | TransitionEvent) => {
+      if (event.pseudoElement || !(event.target instanceof HTMLElement)) return;
+      if ('propertyName' in event) {
+        if (!['transform', 'translate', 'scale', 'rotate'].includes(event.propertyName)) return;
+      } else if (!['rbc-fade-up', 'rbc-console-enter', 'rbc-pop-in', 'rbc-pop-out'].includes(event.animationName)) {
+        return;
+      }
+      if (targets.has(event.target) || event.target.querySelector(containerSelector)) scheduleSync();
+    };
+    const motionEvents = ['animationend', 'animationcancel', 'transitionend', 'transitioncancel'] as const;
+    for (const type of motionEvents) document.body.addEventListener(type, onMotionSettled, true);
+
+    let nativePolarityActive = false;
     const handleHostMessage = (ev: { data: unknown }) => {
       const msg = ev.data as { type?: string; payload?: NativePolarityState } | null;
-      if (msg?.type === 'RBC_APCA_POLARITY' && msg.payload && onPolarityChange) {
-        document.documentElement.dataset.rbcPolarity = msg.payload.polarity;
-        onPolarityChange(msg.payload);
-      }
+      const payload = msg?.payload;
+      if (msg?.type !== 'RBC_APCA_POLARITY' || !payload) return;
+      if (payload.polarity !== 'dark' && payload.polarity !== 'light') return;
+      if (!Number.isFinite(payload.avgLumaY) || typeof payload.demoVisibleMode !== 'boolean') return;
+
+      const root = document.documentElement;
+      nativePolarityActive = true;
+      root.classList.replace('rbc-host-transparent', 'rbc-host-dcomp');
+      root.dataset.rbcPolarity = payload.polarity;
+      root.dataset.rbcApcaPolarity = payload.polarity === 'dark' ? 'light-text' : 'dark-text';
+      onPolarityChange?.(payload);
     };
 
-    window.chrome?.webview?.addEventListener('message', handleHostMessage);
+    webview.addEventListener('message', handleHostMessage);
     scheduleSync();
 
     return () => {
-      if (rafIdRef.current !== null) window.cancelAnimationFrame(rafIdRef.current);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
       mutObserver.disconnect();
       window.removeEventListener('scroll', scheduleSync, true);
-      window.removeEventListener('resize', scheduleSync);
-      window.chrome?.webview?.removeEventListener('message', handleHostMessage);
+      window.removeEventListener('resize', invalidateStyles);
+      for (const type of motionEvents) document.body.removeEventListener(type, onMotionSettled, true);
+      webview.removeEventListener('message', handleHostMessage);
+      if (nativePolarityActive) {
+        const root = document.documentElement;
+        root.classList.remove('rbc-host-dcomp');
+        delete root.dataset.rbcPolarity;
+        delete root.dataset.rbcApcaPolarity;
+      }
     };
   }, [containerSelector, onPolarityChange]);
 }

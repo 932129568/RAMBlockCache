@@ -257,14 +257,28 @@ export function assertSafeEnginePayload(payload: SequentialSavePayload): void {
  * fully synced" instead of a blanket "save failed".
  */
 export async function commitSequentialEngineSettings(
-  setConfigFn: (cfg: RbConfig) => Promise<Result<void>>,
+  setConfigFn: (cfg: RbConfig) => Promise<Result<RbConfig | void>>,
   payload: SequentialSavePayload,
-): Promise<{ steps: string[] }> {
+  canContinue: () => boolean = () => true,
+): Promise<{ steps: string[]; appliedConfig: RbConfig | undefined }> {
   assertSafeEnginePayload(payload);
   const steps: string[] = [];
+  const requireSession = () => {
+    if (!canContinue()) {
+      throw new PartialSettingsCommitError('驱动会话已中断，已停止后续写入。', steps);
+    }
+  };
+  const reportTransportFailure = (error: unknown): never => {
+    requireSession();
+    throw new PartialSettingsCommitError(
+      error instanceof Error ? error.message : String(error),
+      steps,
+    );
+  };
 
   // Step 1: full RB_CONFIG write through the real transport (/rb/rpc method 2).
-  const cfgRes = await setConfigFn(payload.config);
+  requireSession();
+  const cfgRes = await setConfigFn(payload.config).catch(reportTransportFailure);
   if (!cfgRes.ok) {
     throw new PartialSettingsCommitError(
       cfgRes.error.message || 'SET_CONFIG 返回失败',
@@ -276,6 +290,7 @@ export async function commitSequentialEngineSettings(
   // Step 2: only when the boot policy query has actually loaded. Passing
   // {0,0} on an undefined query would silently clear the user's AutoAttach.
   if (payload.bootCfg) {
+    requireSession();
     const bootRes = await fetch('/rb/bootcfg', {
       signal: AbortSignal.timeout(8000),
       method: 'POST',
@@ -284,7 +299,7 @@ export async function commitSequentialEngineSettings(
         AutoAttach: payload.bootCfg.AutoAttach ? 1 : 0,
         ResumeOnBoot: payload.bootCfg.ResumeOnBoot ? 1 : 0,
       }),
-    });
+    }).catch(reportTransportFailure);
     if (!bootRes.ok) {
       throw new PartialSettingsCommitError(
         `同步开机挂载策略 (/rb/bootcfg) 失败: HTTP ${bootRes.status}`,
@@ -300,12 +315,13 @@ export async function commitSequentialEngineSettings(
     for (const name of allowedKeys) {
       const on = payload.features[name];
       if (typeof on !== 'boolean') continue;
+      requireSession();
       const featRes = await fetch('/rb/rbfeat', {
         signal: AbortSignal.timeout(8000),
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, on }),
-      });
+      }).catch(reportTransportFailure);
       const body = (await featRes.json().catch(() => ({}))) as { code?: number; out?: string };
       if (!featRes.ok || body.code !== 0) {
         throw new PartialSettingsCommitError(
@@ -319,5 +335,5 @@ export async function commitSequentialEngineSettings(
     }
   }
 
-  return { steps };
+  return { steps, appliedConfig: cfgRes.value ?? undefined };
 }

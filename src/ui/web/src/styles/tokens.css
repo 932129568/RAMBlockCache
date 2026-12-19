@@ -10,7 +10,7 @@
 
 /* ---- Tailwind 4 规范注册：令牌 → 原子类（bg-surface/text-secondary/...）----
  * [适配 2026-10-31] 与下方 :root 变量同源：@theme 生成工具类，:root 供
- * style={} 与 echarts/运行时取值。两侧必须一致，改动同步。
+ * style={} 与 SVG 图表共用令牌。两侧必须一致，改动同步。
  * [亮色化 2026-10-31] 决策人拍板弃纯黑——Web 控制台采用亮色调色板；
  * Dark.xaml 映射仅保留语义名对应（web 侧色值独立演化，XAML 不动）。 */
 @theme {
@@ -867,7 +867,7 @@ input,
  * skeleton）的时长是硬编码的（2.2s / 2s / 1.4s），不受令牌影响 → 减弱动效下
  * 仍在持续扫光/呼吸。这里显式关掉所有无限循环动画，并把过渡压到 1ms
  * （用 1ms 而非 0，避免某些浏览器把 0 视为"无过渡"而跳过 animationend）。
- * JS 侧（motion 组件）由 src/lib/motion.ts 的 useMotion() 统一接管。 */
+ * JS 数值动效与图表通过 src/lib/motion.ts 的减弱动效订阅处理。 */
 @media (prefers-reduced-motion: reduce) {
   :root {
     --rbc-dur-90: 0ms;

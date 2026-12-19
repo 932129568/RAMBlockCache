@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import type { RbStats, RbVersion, RbVolumeList } from '@protocol/types';
+import type { RbStats, RbVolumeList } from '@protocol/types';
 import { useDriverStore } from '@state/driver-store';
 import StateBar from '@components/StateBar';
 import StripeMatrix from '@components/StripeMatrix';
@@ -47,18 +47,7 @@ const TONE_TO_BADGE: Record<RunTone, 'ok' | 'warn' | 'danger' | 'neutral'> = {
  */
 export default function StatusPage() {
   const phase = useDriverStore((s) => s.phase);
-  const transport = useDriverStore((s) => s.transport);
-
-  const versionQuery = useQuery<RbVersion>({
-    queryKey: ['rb', 'version'],
-    queryFn: async () => {
-      const r = await transport.getVersion();
-      if (!r.ok) throw new Error(r.error.message);
-      return r.value;
-    },
-    refetchInterval: 30000,
-    retry: 1,
-  });
+  const version = useDriverStore((s) => s.version);
 
   /* 统计与卷枚举都由 App 级 StatsPoller（1s / 5s）轮询，本页只读观察。
    * enabled:false 的查询不会自己发请求，但会随缓存键拿到最新数据。 */
@@ -69,6 +58,9 @@ export default function StatusPage() {
   const totalVolumes = volumesQuery.data?.Count ?? null;
 
   if (statsQuery.isPending) {
+    if (phase === 'offline' || phase === 'degraded') {
+      return <p className="rbc-card p-5" role="status">驱动恢复连接后将显示统计。</p>;
+    }
     return (
       <div className="flex flex-col gap-4" aria-busy>
         <SkeletonCard rows={2} />
@@ -123,7 +115,7 @@ export default function StatusPage() {
                 const snap = {
                   exportedAt: new Date().toISOString(),
                   phase,
-                  version: versionQuery.data ?? null,
+                  version,
                   stats,
                   volumes: volumesQuery.data ?? null,
                   hitRateBytes: hitBytes,
@@ -273,7 +265,7 @@ export default function StatusPage() {
           环境摘要 · 构建 / 签名 / 部署通道（点开查看）
         </summary>
         <div className="mt-3">
-          <EnvSummary v={versionQuery.data} />
+          <EnvSummary v={version ?? undefined} />
         </div>
       </details>
     </div>

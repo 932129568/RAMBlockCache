@@ -1,10 +1,11 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { RbStats } from '@protocol/types';
 import { getStatsHistory, hasReadTraffic, hasWriteTraffic, type StatsSample } from '@state/stats-history';
 import { AnimatedValue, Badge, Button, Icons, PageHeader } from '@components/ui';
-import { axisOf, Chart, ChartEmpty, DualBarCompare, heatRange, tok } from './benefit-charts';
+import { Chart, ChartEmpty, DualBarCompare, ReadHeatmap } from './benefit-charts';
 import { deriveBenefitVerdict, fmtMB, fmtTime, hitRatePct } from './benefit-facts';
+import { timeOffsets } from './trend-model';
 
 /**
  * 收益页 —— "攒了多少、怎么变的"。
@@ -12,7 +13,7 @@ import { deriveBenefitVerdict, fmtMB, fmtTime, hitRatePct } from './benefit-fact
  * 版式（2026-11-21）：
  *   首屏 5 + 7 —— 左 Tier 2 叙事玻璃放**一个主数字**（命中免下盘 MB）与一句话结论；
  *                 右三块 Tier 3 背板放累计读流量 / 字节命中率 / 命中读次数。
- *   中段 1s 采样对比条（Tier 3）。
+ *   中段相邻采样对比条（Tier 3）。
  *   趋势：命中率曲线常驻；读吞吐对比与写吞吐收进 `<details>`（Progressive
  *         Disclosure）—— 命中率是结论，吞吐是解释，不该抢首屏。
  *   形状：64 分片读热力（Tier 3）。
@@ -57,38 +58,41 @@ function Kpi({
 }
 
 export default function BenefitPage() {
-  const statsQuery = useQuery<RbStats>({ queryKey: ['rb', 'stats'], enabled: false, retry: 0 });
+  const [showThroughput, setShowThroughput] = useState(false);
+  const statsQuery = useQuery<RbStats>({
+    queryKey: ['rb', 'stats'], enabled: false, retry: 0,
+    // Identical counters still add an idle interval to the rolling history.
+    notifyOnChangeProps: ['data', 'dataUpdatedAt'],
+  });
   const stats: RbStats | undefined = statsQuery.data;
   const history = getStatsHistory();
   const traffic = hasReadTraffic();
-  const writeTraffic = hasWriteTraffic();
+  const writeTraffic = showThroughput && hasWriteTraffic();
 
   const hitRate = hitRatePct(stats);
   const verdict = deriveBenefitVerdict(stats);
 
-  const hitSeries = history.map((s) => [fmtTime(s.t), s.hitRate]);
-  const rateSeries = history.map((s) => [fmtTime(s.t), s.hitMBps, s.diskMBps]);
+  const offsets = traffic || writeTraffic ? timeOffsets(history) : [];
+  const times = offsets.map((_, i) => {
+    const t = history[i]!.t;
+    return fmtTime(t) + '.' + String(t % 1000).padStart(3, '0');
+  });
 
-  // 分片热力：取最近一个有流量的采样（StripeRead 累计差值 → 8×8 网格）
-  const lastActive: StatsSample | undefined = [...history]
-    .reverse()
-    .find((s) => s.stripeRate.some((v) => v > 0) || s.stripeWriteRate.some((v) => v > 0));
-  const heatData: Array<[number, number, number]> = [];
-  if (lastActive) {
-    lastActive.stripeRate.forEach((v, i) => {
-      const safeVal = Number.isFinite(v) ? Number(v.toFixed(2)) : 0;
-      heatData.push([Math.floor(i / 8), i % 8, Number.isFinite(safeVal) ? safeVal : 0]);
-    });
+  // A write-only interval must not replace the most recent read distribution.
+  let lastActive: StatsSample | undefined;
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i]?.stripeRate.some((v) => v > 0)) {
+      lastActive = history[i];
+      break;
+    }
   }
-  const heatMax = heatData.length ? Math.max(...heatData.map((d) => d[2])) : 1;
-
   const lastSample = history[history.length - 1];
 
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
         title="缓存收益"
-        desc="命中率 / 吞吐 / 分片热力——一切曲线来自 1s 真实采样差值，空态不画假图"
+        desc="查看命中率、吞吐和分片热度。速率按相邻采样的实际间隔计算。"
         actions={
           <div className="flex items-center gap-2">
             <Badge tone={verdict.tone}>{verdict.badge}</Badge>
@@ -98,9 +102,9 @@ export default function BenefitPage() {
               icon={<Icons.download size={14} />}
               disabled={history.length === 0}
               onClick={() => {
-                const header = '时间,缓存命中_MBps,磁盘直读_MBps,写入_MBps\n';
+                const header = '时间,缓存命中_MBps,磁盘直读_MBps,写入_MBps,间隔_ms\n';
                 const rows = history.map((s) =>
-                  `${new Date(s.t).toISOString()},${s.hitMBps.toFixed(2)},${s.diskMBps.toFixed(2)},${s.writeMBps.toFixed(2)}`
+                  `${new Date(s.t).toISOString()},${s.hitMBps.toFixed(2)},${s.diskMBps.toFixed(2)},${s.writeMBps.toFixed(2)},${s.intervalMs ?? ''}`
                 ).join('\n');
                 const blob = new Blob(['\uFEFF' + header + rows], { type: 'text/csv;charset=utf-8' });
                 const url = URL.createObjectURL(blob);
@@ -162,22 +166,22 @@ export default function BenefitPage() {
         </div>
       </section>
 
-      {/* 最新 1s 采样对比：三条水平条 */}
+      {/* 最新采样对比 */}
       <section className="rbc-tier-3 p-4" data-testid="benefit-sample">
         <div
           className="mb-2 flex items-baseline justify-between text-xs"
           style={{ color: 'var(--rbc-text-secondary)' }}
         >
-          <span>最新 1s 采样对比</span>
+          <span>{lastSample?.intervalMs ? `最近 ${Math.round(lastSample.intervalMs)} ms` : '等待下一次采样'}</span>
           <span style={{ color: 'var(--rbc-text-tertiary)' }}>
             {lastSample ? fmtTime(lastSample.t) : '尚未采样'}
           </span>
         </div>
-        <DualBarCompare
+        {lastSample?.intervalMs && <DualBarCompare
           hitMBps={lastSample?.hitMBps ?? 0}
           diskMBps={lastSample?.diskMBps ?? 0}
           writeMBps={lastSample?.writeMBps ?? 0}
-        />
+        />}
         {stats && stats.CacheReadLatP50Us > 0 && stats.DiskReadLatP50Us > 0 && (
           <div className="mt-3 flex flex-wrap items-center gap-4 pt-2 text-xs font-mono" style={{ borderTop: '1px solid var(--rbc-border)', color: 'var(--rbc-text-secondary)' }}>
             <span>P50 延迟: 缓存 {stats.CacheReadLatP50Us}µs vs 磁盘 {stats.DiskReadLatP50Us}µs ({(stats.DiskReadLatP50Us / stats.CacheReadLatP50Us).toFixed(1)}x 加速)</span>
@@ -201,45 +205,25 @@ export default function BenefitPage() {
                 字节命中率趋势
               </span>
               <span className="font-mono text-xs" style={{ color: 'var(--rbc-text-tertiary)' }}>
-                {hitRate === null ? '—' : `当前 ${hitRate.toFixed(1)}%`}
+                {lastSample?.hitRate == null ? '—' : `当前 ${lastSample.hitRate.toFixed(1)}%`}
               </span>
             </div>
             {traffic ? (
               <Chart
                 label="字节命中率趋势折线图"
                 height={200}
-                option={{
-                  grid: { left: 48, right: 16, top: 16, bottom: 52 },
-                  dataZoom: [
-                    { type: 'inside' },
-                    { type: 'slider', height: 16, bottom: 8 },
-                  ],
-                  xAxis: { type: 'category', data: hitSeries.map((d) => d[0]), ...axisOf() },
-                  yAxis: { type: 'value', max: 100, ...axisOf() },
-                  series: [
-                    {
-                      type: 'line',
-                      data: hitSeries.map((d) => d[1]),
-                      connectNulls: false, // 无流量区间断线，不画 0 冒充
-                      showSymbol: false,
-                      lineStyle: { color: tok('--rbc-chart-1') },
-                      /* [2026-11-21] 原来这里带十六进制兜底，而且把 alpha 写在了
-                         首位（8 位色值顺序写反），兜底一旦生效就是一块不透明深蓝。
-                         现已统一改为只读令牌、读不到就不指定，不再有兜底色字面量。 */
-                      areaStyle: { color: tok('--rbc-chart-area-fill') },
-                    },
-                  ],
-                }}
+                percent times={times} offsets={offsets}
+                series={[{ label: '命中率', data: history.map(s => s.hitRate), color: 'var(--rbc-chart-1)' }]}
               />
             ) : (
               <ChartEmpty>
-                尚无读流量：命中率曲线会在挂载卷并产生读 I/O 后出现。
-                空窗口不画 0 曲线冒充收益。
+                近两分钟暂无可计算命中率的读采样。
               </ChartEmpty>
             )}
           </div>
 
-          <details className="rbc-tier-3 p-4" data-testid="benefit-more">
+          <details className="rbc-tier-3 p-4" data-testid="benefit-more"
+            onToggle={(event) => setShowThroughput(event.currentTarget.open)}>
             <summary
               className="flex cursor-pointer items-baseline justify-between text-sm"
               style={{ color: 'var(--rbc-text-primary)' }}
@@ -249,7 +233,7 @@ export default function BenefitPage() {
                 命中率是结论，吞吐是解释
               </span>
             </summary>
-            <div className="mt-3 flex flex-col gap-4">
+            {showThroughput && <div className="mt-3 flex flex-col gap-4">
               <div>
                 <div className="mb-1 text-xs" style={{ color: 'var(--rbc-text-secondary)' }}>
                   读吞吐对比：命中 vs 下盘（MB/s）
@@ -258,31 +242,11 @@ export default function BenefitPage() {
                   <Chart
                     label="命中读与下盘读吞吐对比折线图"
                     height={220}
-                    option={{
-                      grid: { left: 48, right: 16, top: 32, bottom: 28 },
-                      legend: {
-                        top: 0,
-                        textStyle: { color: tok('--rbc-chart-axis-text') },
-                      },
-                      xAxis: { type: 'category', data: rateSeries.map((d) => d[0]), ...axisOf() },
-                      yAxis: { type: 'value', ...axisOf() },
-                      series: [
-                        {
-                          name: '命中读',
-                          type: 'line',
-                          data: rateSeries.map((d) => d[1]),
-                          showSymbol: false,
-                          lineStyle: { color: tok('--rbc-chart-1') },
-                        },
-                        {
-                          name: '下盘读',
-                          type: 'line',
-                          data: rateSeries.map((d) => d[2]),
-                          showSymbol: false,
-                          lineStyle: { color: tok('--rbc-chart-2') },
-                        },
-                      ],
-                    }}
+                    times={times} offsets={offsets}
+                    series={[
+                      { label: '命中读', data: history.map(s => s.hitRate === null ? null : s.hitMBps), color: 'var(--rbc-chart-1)' },
+                      { label: '下盘读', data: history.map(s => s.hitRate === null ? null : s.diskMBps), color: 'var(--rbc-chart-2)' },
+                    ]}
                   />
                 ) : (
                   <ChartEmpty>
@@ -300,35 +264,11 @@ export default function BenefitPage() {
                   <Chart
                     label="写吞吐折线图：总写与进缓存"
                     height={180}
-                    option={{
-                      grid: { left: 48, right: 16, top: 32, bottom: 28 },
-                      legend: {
-                        top: 0,
-                        textStyle: { color: tok('--rbc-chart-axis-text') },
-                      },
-                      xAxis: {
-                        type: 'category',
-                        data: history.map((s) => fmtTime(s.t)),
-                        ...axisOf(),
-                      },
-                      yAxis: { type: 'value', ...axisOf() },
-                      series: [
-                        {
-                          name: '总写',
-                          type: 'line',
-                          data: history.map((s) => (Number.isFinite(s.writeMBps) ? Math.round(s.writeMBps * 100) / 100 : 0)),
-                          showSymbol: false,
-                          lineStyle: { color: tok('--rbc-chart-2') },
-                        },
-                        {
-                          name: '进缓存',
-                          type: 'line',
-                          data: history.map((s) => (Number.isFinite(s.cachedWriteMBps) ? Math.round(s.cachedWriteMBps * 100) / 100 : 0)),
-                          showSymbol: false,
-                          lineStyle: { color: tok('--rbc-chart-1') },
-                        },
-                      ],
-                    }}
+                    times={times} offsets={offsets}
+                    series={[
+                      { label: '总写', data: history.map(s => s.intervalMs && s.writeMBps > 0 ? s.writeMBps : null), color: 'var(--rbc-chart-2)' },
+                      { label: '进缓存', data: history.map(s => s.intervalMs && s.writeMBps > 0 ? s.cachedWriteMBps : null), color: 'var(--rbc-chart-1)' },
+                    ]}
                   />
                 ) : (
                   <ChartEmpty>
@@ -337,7 +277,7 @@ export default function BenefitPage() {
                   </ChartEmpty>
                 )}
               </div>
-            </div>
+            </div>}
           </details>
         </div>
       </section>
@@ -353,38 +293,10 @@ export default function BenefitPage() {
             读速率分布（MB/s）
           </div>
           {lastActive ? (
-            <Chart
-              label="64 分片读速率热力图，8×8 网格"
-              height={200}
-              option={{
-                grid: { left: 16, right: 64, top: 8, bottom: 24 },
-                tooltip: { show: true },
-                visualMap: {
-                  min: 0,
-                  max: heatMax,
-                  calculable: false,
-                  orient: 'vertical',
-                  right: 0,
-                  top: 'center',
-                  // 三项令牌都取到才指定色阶；缺项整体不指定，交给 echarts 默认
-                  ...(heatRange() ? { inRange: { color: heatRange()! } } : {}),
-                  textStyle: { color: tok('--rbc-chart-axis-text') },
-                },
-                xAxis: { type: 'category', show: false },
-                yAxis: { type: 'category', show: false },
-                series: [
-                  {
-                    type: 'heatmap',
-                    data: heatData,
-                    label: { show: false },
-                  },
-                ],
-              }}
-            />
+            <ReadHeatmap rates={lastActive.stripeRate} time={fmtTime(lastActive.t)} />
           ) : (
             <ChartEmpty>
-              还没有分片活跃采样。热力取「最近一次有流量的 1s 采样」——
-              全零时不画一张全冷的假矩阵，以免被读成"缓存分配严重偏斜"。
+              近两分钟暂无分片读流量。
             </ChartEmpty>
           )}
           <p className="mt-2 text-xs" style={{ color: 'var(--rbc-text-tertiary)' }}>
@@ -395,9 +307,8 @@ export default function BenefitPage() {
       </section>
 
       <p className="rbc-section-note" data-testid="benefit-caveat">
-        口径：字节命中率以字节为准（与驱动统计一致）；吞吐/热力为 1s 采样差值，
-        计数器回退（驱动重启）记 0 不记负；延迟明细见状态页。缓存占用率与生效上限同样在状态页，
-        本页只谈收益与趋势，避免两页重复。
+        命中率按字节计算。直接打开收益页时，首段采样间隔约为 250 ms，之后通常按 1s 采样差值计算速率。
+        计数器回退时记 0 不记负，并重新采样。延迟、缓存占用和上限可在状态页查看。
       </p>
     </div>
   );

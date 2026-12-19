@@ -361,6 +361,7 @@ struct rb_chunk {
     struct rb_chunk *hash_next;
     struct rb_chunk *lru_prev, *lru_next;
     struct rb_chunk *d_prev, *d_next;
+    uint32_t restore_seq[RB_SUBS_FIXED]; /* generation owning each active restoring bit */
 };
 struct rb_stream {
     rb_engine *eng;
@@ -558,6 +559,34 @@ struct rb_engine {
     volatile uint16_t lfu_sketch[4][1024];
     struct rb_slab slab;          /* [OPT-SLAB] chunk data block pool */
 };
+/* Time hints never establish data validity. Keep ordinary hot reads shared,
+ * and prevent delayed samples from replacing a newer timestamp. */
+static __inline rb_u64 rb_time_read(volatile rb_u64 *p)
+{
+#if defined(_WIN64) && (defined(_MSC_VER) || defined(RB_KERNEL_BUILD))
+    return (rb_u64)ReadAcquire64((volatile LONG64 *)p);
+#else
+    return RB_ALOAD64(p);
+#endif
+}
+
+static __inline rb_u64 rb_time_advance(volatile rb_u64 *p, rb_u64 now, rb_u64 interval)
+{
+    rb_u64 old = rb_time_read(p);
+    while (now > old && now - old >= interval) {
+#if defined(_MSC_VER) || defined(RB_KERNEL_BUILD)
+        rb_u64 seen = (rb_u64)InterlockedCompareExchange64(
+            (volatile LONG64 *)p, (LONG64)now, (LONG64)old);
+        if (seen == old) return now;
+        old = seen;
+#else
+        if (__atomic_compare_exchange_n(p, &old, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return now;
+#endif
+    }
+    return old;
+}
+
 /* ---- flush workspace ---- */
 typedef struct rb_fent  { rb_u64 start; uint16_t dm; } rb_fent;
 typedef struct rb_frun  { rb_u64 off;  rb_u32 sub; rb_u32 nsubs; } rb_frun;
@@ -595,13 +624,13 @@ static __inline rb_u32 stripe_of(rb_u64 start) { return bucket_of(start) % RB_NS
  * ——无锁序倒置。d_head/d_tail 脏链表自 W1.5-R2 起无任何消费者（flush 快照
  * 改走哈希桶扫描，见 flush_pass 快照段注释），随 LRU 一并分片，零行为影响。 */
 static __inline rb_u32 chain_of(rb_u64 start) { return stripe_of(start) & (RB_CHAIN_SHARDS-1); }
-/* [OPT-EXCL] does [off, off+len) touch an excluded extent?
+/* [OPT-EXCL] does an excluded extent touch [first, last]?
  * Lock-free: excl_n is published after the array is filled (see rb_stream),
  * so a racing reader can at worst see a stale count -> decides on an older
  * (or slightly empty) set. Both directions are benign: this is a cache
  * placement hint, never a correctness gate. Binary search over <=1024
  * sorted, merged extents = ~10 loads, and only when excl_n != 0. */
-static __inline int excl_hit(const rb_stream *s, rb_u64 off)
+static __inline int excl_overlaps(const rb_stream *s, rb_u64 first, rb_u64 last)
 {
     rb_u32 n, lo=0, hi;
     if(!s) return 0;
@@ -609,9 +638,13 @@ static __inline int excl_hit(const rb_stream *s, rb_u64 off)
     if(!n) return 0;
     if(n>RB_EXCL_MAX) n=RB_EXCL_MAX;          /* defensive: torn publish */
     hi=n;
-    while(lo<hi){ rb_u32 mid=(lo+hi)>>1; if(s->excl[mid].start<=off) lo=mid+1; else hi=mid; }
+    while(lo<hi){ rb_u32 mid=(lo+hi)>>1; if(s->excl[mid].start<=last) lo=mid+1; else hi=mid; }
     if(!lo) return 0;
-    return off < s->excl[lo-1].start + s->excl[lo-1].len;
+    return first < s->excl[lo-1].start + s->excl[lo-1].len;
+}
+static __inline int excl_hit(const rb_stream *s, rb_u64 off)
+{
+    return excl_overlaps(s,off,off);
 }
 static __inline struct rb_chunk *chunk_lookup(rb_stream *s, rb_u64 start)
 {
@@ -637,7 +670,7 @@ static __inline int lock_stripes(rb_stream *s, rb_u64 off, rb_u64 end, rb_u32 *h
     for(;cs<=ce;cs+=csz){ rb_u32 k=stripe_of(cs);
         for(i=0;i<n;i++)if(set[i]==k)break;
         if(i==n&&n<RB_NSTRIPES)set[n++]=k;
-        if(n>=RB_NSTRIPES) break; }   /* [FIX D2] 64 条纹收满即止：条纹集已完备（全库仅 64 把锁），主扫描照常 */
+        if(cs==ce||n>=RB_NSTRIPES) break; }   /* [FIX D2] 64 条纹收满即止：条纹集已完备（全库仅 64 把锁），主扫描照常 */
     for(i=1;i<n;i++){ rb_u32 key=set[i]; for(j=i;j>0&&set[j-1]>key;j--)set[j]=set[j-1]; set[j]=key; }
     for(i=0;i<n;i++){ if(shared) RB_RW_RLOCK(&s->stripes[set[i]]); else RB_RW_WLOCK(&s->stripes[set[i]]); held[i]=set[i]; }
     return n;

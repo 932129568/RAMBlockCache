@@ -7,8 +7,9 @@
  */
 
 import ky, { HTTPError, TimeoutError } from 'ky';
-import { z } from 'zod';
-import { RB_MSG } from '@protocol/constants';
+import { unknown as unknownSchema, type ZodMiniType } from 'zod/mini';
+import { appliedConfigSchema, configSchema, eventListSchema, logListSchema, statsSchema, versionSchema, volumeListSchema } from '@protocol/v11-rpc';
+import { RB_MSG, RB_PROTOCOL_VERSION } from '@protocol/constants';
 import type {
   RbConfig,
   RbEventQuery,
@@ -20,120 +21,6 @@ import type {
 } from '@protocol/types';
 import type { BridgeError, RbTransport, Result, TraceEvent } from './transport';
 import { err, ok } from './transport';
-
-/* ---------------- 应答结构校验 ---------------- */
-
-const versionSchema = z.object({
-  ProtocolVersion: z.number(),
-  Major: z.number(),
-  Minor: z.number(),
-  Build: z.number(),
-  IsBlockFilter: z.number(),
-  Reserved: z.number(),
-  DriverFlags: z.number(),
-  Name: z.string(),
-  TestSigned: z.number(),
-  Reserved2: z.number(),
-  Signer: z.string(),
-});
-
-const volumeInfoSchema = z.object({
-  Letter: z.string(),
-  Attached: z.number(),
-  ReadEnabled: z.number(),
-  WriteEnabled: z.number(),
-  IsSystem: z.number(),
-  CapacityMB: z.number(),
-  FreeMB: z.number(),
-  Bound: z.number(),
-  WriteMode: z.number(),
-  LogicalSectorBytes: z.number(),
-  PhysicalSectorBytes: z.number(),
-});
-
-const volumeListSchema = z.object({
-  Count: z.number(),
-  Items: z.array(volumeInfoSchema),
-});
-
-/**
- * 统计结构较大且持续追加字段，这里只强约束消费字段，
- * 其余字段用 looseObject 放行，避免"协议新增字段即前端白屏"。
- * 需要新增消费字段时，必须同时在此处补充声明。
- */
-const statsSchema = z.looseObject({
-  ReadReq: z.number(),
-  ReadHit: z.number(),
-  ReadBytes: z.number(),
-  ReadHitBytes: z.number(),
-  CurBytes: z.number(),
-  DirtyBytes: z.number(),
-  Enabled: z.number(),
-  SafeMode: z.number(),
-  PanicActive: z.number(),
-  EffectiveCacheMB: z.number(),
-  CacheReadLatencyUs: z.number(),
-  DiskReadLatencyUs: z.number(),
-  // [U1 2026-11-06] 读延迟分位数（消费字段落地即入强约束）
-  CacheReadLatP50Us: z.number(),
-  CacheReadLatP95Us: z.number(),
-  CacheReadLatP99Us: z.number(),
-  DiskReadLatP50Us: z.number(),
-  DiskReadLatP95Us: z.number(),
-  DiskReadLatP99Us: z.number(),
-  // [F2 2026-11-06] TRIM 计数（状态页消费）
-  TrimCount: z.number(),
-  // [83 2026-11-07] 几何重建统计：旧驱动短回包无这些字段，default(0) 防白屏
-  EngineBlockSize: z.number().default(0),
-  GeometryRebuildCount: z.number().default(0),
-  GeometryRebuildLastStatus: z.number().default(0),
-  GeometryRebuildInProgress: z.number().default(0),
-  LastGeometryRebuildUtc: z.number().default(0),
-});
-
-const eventListSchema = z.object({
-  Cursor: z.number(),
-  Count: z.number(),
-  Reserved: z.number(),
-  Items: z.array(
-    z.object({
-      Seq: z.number(),
-      OpType: z.number(),
-      Percent: z.number(),
-      Cancelable: z.number(),
-      Phase: z.number(),
-      RecoveredBytes: z.number(),
-      StageText: z.string(),
-    }),
-  ),
-});
-
-const logListSchema = z.object({
-  Count: z.number(),
-  Cursor: z.number(),
-  Items: z.array(
-    z.object({
-      Ticks: z.number(),
-      Level: z.number(),
-      Src: z.number(),
-      Status: z.number(),
-      Text: z.string(),
-    }),
-  ),
-});
-
-const configSchema = z.looseObject({
-  Enabled: z.number(),
-  WriteBack: z.number(),
-  CacheSizeMB: z.number(),
-  BlockSize: z.number(),
-  // [F1 2026-11-06 / 旧桥接兼容] TinyLFU 是 RB_CONFIG 末尾纯追加字段：新桥接的
-  // decodeConfig 恒定回传（旧驱动回包按 0=OFF 兜底），但「新前端 + 旧桥接进程」混跑时
-  // 旧 decodeConfig 不含该字段，必填 z.number() 会让整页报 DECODE 失败（本次 Bug 现象）。
-  // 取 0=OFF 缺省，与驱动 RB_DEFAULT_TINYLFU=0 一致。取舍：字段真缺失时不再报错而是
-  // 按 OFF 处理，故仅放宽这一个末尾纯追加字段，其余 4 个必填字段保持强校验。
-  TinyLFU: z.number().default(0),
-});
 
 /* ---------------- 传输实现 ---------------- */
 
@@ -181,7 +68,7 @@ export class HttpTransport implements RbTransport {
 
   private async call<T>(
     method: number,
-    schema: z.ZodType<T>,
+    schema: ZodMiniType<T>,
     params?: unknown,
   ): Promise<Result<T>> {
     const body: RpcBody = params === undefined ? { method } : { method, params };
@@ -240,7 +127,7 @@ export class HttpTransport implements RbTransport {
       this.onTrace?.({ method, ok: false, ms });
       return err<T>({
         code: 'DECODE',
-        message: `应答结构不符合协议：${parsed.error.issues[0]?.message ?? '未知字段错误'}`,
+        message: `应答结构不符合协议（${parsed.error.issues[0]?.path.join('.') || '根节点'}）`,
       });
     }
 
@@ -269,20 +156,28 @@ export class HttpTransport implements RbTransport {
     return { code: 'UNREACHABLE', message: '桥接进程不可达，请先启动 bridge 服务' };
   }
 
-  getVersion() {
-    return this.call(RB_MSG.GET_VERSION, versionSchema);
+  async getVersion() {
+    const result = await this.call(RB_MSG.GET_VERSION, versionSchema);
+    // [FIX 2026-12-13] A decoded version is usable only if it matches the control protocol.
+    if (result.ok && result.value.ProtocolVersion !== RB_PROTOCOL_VERSION) {
+      return err<typeof result.value>({
+        code: 'PROTO_MISMATCH',
+        message: `驱动协议 v${result.value.ProtocolVersion}，控制台需要 v${RB_PROTOCOL_VERSION}。`,
+      });
+    }
+    return result;
   }
   getStats() {
     // 部分字段强校验、其余按协议透传；返回类型按完整 RB_STATS 断言，
     // 未声明字段的可靠性由 bridge/server 的结构化解码保证。
-    return this.call(RB_MSG.GET_STATS, statsSchema as unknown as z.ZodType<RbStats>);
+    return this.call(RB_MSG.GET_STATS, statsSchema as unknown as ZodMiniType<RbStats>);
   }
   getConfig() {
-    return this.call(RB_MSG.GET_CONFIG, configSchema as unknown as z.ZodType<RbConfig>);
+    return this.call(RB_MSG.GET_CONFIG, configSchema as unknown as ZodMiniType<RbConfig>);
   }
   getVolumes() {
     // 与 stats/config 同一模式：schema 只校验 number 层，WriteMode 的字面量收窄由协议类型断言承接
-    return this.call(RB_MSG.GET_VOLUMES, volumeListSchema as unknown as z.ZodType<RbVolumeList>);
+    return this.call(RB_MSG.GET_VOLUMES, volumeListSchema as unknown as ZodMiniType<RbVolumeList>);
   }
   getLog() {
     return this.call(RB_MSG.GET_LOG, logListSchema);
@@ -292,12 +187,15 @@ export class HttpTransport implements RbTransport {
   }
 
   private async command(method: number, params?: unknown): Promise<Result<void>> {
-    const res = await this.call(method, z.unknown(), params);
+    const res = await this.call(method, unknownSchema(), params);
     return res.ok ? ok(undefined) : err(res.error);
   }
 
-  setConfig(input: RbConfig) {
-    return this.command(RB_MSG.SET_CONFIG, input);
+  async setConfig(input: RbConfig): Promise<Result<RbConfig | undefined>> {
+    const reply = await this.call(RB_MSG.SET_CONFIG, unknownSchema(), input);
+    if (!reply.ok) return reply;
+    const config = appliedConfigSchema.safeParse(reply.value);
+    return ok(config.success ? config.data : undefined);
   }
   setVolume(input: RbVolumeSet) {
     return this.command(RB_MSG.SET_VOLUME, input);

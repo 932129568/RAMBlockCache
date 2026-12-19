@@ -26,16 +26,13 @@ import {
 
 /* ============================ 01 常用开关与场景预设 ============================ */
 
-export function CommonSection({ form }: { form: UseFormReturn<RbConfig> }) {
-  /* 场景预设只改表单值（shouldDirty），绝不静默写驱动 —— 必须点底部「应用」。
-   * 这是本页唯一新增的交互，目的是把"三个开关 + 写模式"这四个组合固化成
-   * 用户能理解的三句话。 */
-  const applyPreset = (patch: Partial<RbConfig>): void => {
-    for (const [k, v] of Object.entries(patch)) {
-      form.setValue(k as keyof RbConfig, v as never, { shouldDirty: true });
-    }
-  };
+export function applySettingsPreset(form: UseFormReturn<RbConfig>, patch: Partial<RbConfig>): void {
+  for (const [field, value] of Object.entries(patch)) {
+    form.setValue(field as keyof RbConfig, value, { shouldDirty: true });
+  }
+}
 
+export function CommonSection({ form }: { form: UseFormReturn<RbConfig> }) {
   return (
     <SectionCard id="sec-common" index={1} kicker="常用开关与场景预设" note="日常只动这一组">
       <div className="rbc-tier-3 flex flex-col gap-2 px-3 py-2.5">
@@ -45,19 +42,19 @@ export function CommonSection({ form }: { form: UseFormReturn<RbConfig> }) {
         <div className="flex flex-wrap gap-2">
           <Button
             tone="ghost"
-            onClick={() => applyPreset({ Enabled: 1, ReadCacheEnabled: 1, WriteCacheEnabled: 0, WriteBack: 0 })}
+            onClick={() => applySettingsPreset(form, { Enabled: 1, ReadCacheEnabled: 1, WriteCacheEnabled: 0, WriteBack: 0 })}
           >
             只读加速
           </Button>
           <Button
             tone="ghost"
-            onClick={() => applyPreset({ Enabled: 1, ReadCacheEnabled: 1, WriteCacheEnabled: 1, WriteBack: 0 })}
+            onClick={() => applySettingsPreset(form, { Enabled: 1, ReadCacheEnabled: 1, WriteCacheEnabled: 1, WriteBack: 0 })}
           >
             读写 · 直写（断电安全）
           </Button>
           <Button
             tone="ghost"
-            onClick={() => applyPreset({ Enabled: 1, ReadCacheEnabled: 1, WriteCacheEnabled: 1, WriteBack: 1 })}
+            onClick={() => applySettingsPreset(form, { Enabled: 1, ReadCacheEnabled: 1, WriteCacheEnabled: 1, WriteBack: 1 })}
           >
             读写 · 回写（低写延迟）
           </Button>
@@ -328,40 +325,52 @@ export function FeaturesSection({
 export function BootSection({
   bootCfg,
   busy,
+  failed,
+  onRetry,
   onBoot,
 }: {
   bootCfg: { AutoAttach: number; ResumeOnBoot: number; ResumeLetters: string } | undefined;
   busy: boolean;
+  failed: boolean;
+  onRetry: () => void;
   onBoot: (next: { AutoAttach?: number; ResumeOnBoot?: number }) => void;
 }) {
   return (
     <SectionCard id="sec-boot" index={5} kicker="开机策略与外观" note="开机策略走独立 IOCTL 0x80A">
-      <Row
-        label="开机自动加速所有数据卷 AutoAttach"
-        hint="开机自动加速所有数据卷（Windows 系统盘除外）。关闭时每次开机手动打开需要的卷。"
-      >
-        <Toggle
-          checked={bootCfg?.AutoAttach === 1}
-          onChange={(b) => onBoot({ AutoAttach: b ? 1 : 0 })}
-          ariaLabel="开机自动加速所有数据卷"
-          disabled={busy}
-        />
-      </Row>
-      <Row
-        label="开机恢复上次加速的卷 ResumeOnBoot"
-        hint="开机自动恢复上次加速过的卷（下方显示当前记录）。比「开机自动加速所有数据卷」更可控：只恢复你明确开启过的。"
-      >
-        <Toggle
-          checked={bootCfg?.ResumeOnBoot === 1}
-          onChange={(b) => onBoot({ ResumeOnBoot: b ? 1 : 0 })}
-          ariaLabel="开机恢复上次加速的卷"
-          disabled={busy}
-        />
-      </Row>
-      <p className="text-xs" style={{ color: 'var(--rbc-text-tertiary)' }}>
-        上次加速记录：
-        {bootCfg?.ResumeLetters ? bootCfg.ResumeLetters.split('').join('、') + ' 盘' : '（暂无——手动开启任一卷后自动记录）'}
-      </p>
+      {!bootCfg && (failed ? (
+        <div className="flex flex-wrap items-center gap-2 text-sm" role="alert">
+          开机策略暂时无法读取，当前设置未知。
+          <Button tone="secondary" onClick={onRetry} disabled={busy}>重新读取开机策略</Button>
+        </div>
+      ) : <p role="status" className="text-sm">正在读取开机策略…</p>)}
+      {bootCfg && <>
+        <Row
+          label="开机自动加速所有数据卷 AutoAttach"
+          hint="开机自动加速所有数据卷（Windows 系统盘除外）。关闭时每次开机手动打开需要的卷。"
+        >
+          <Toggle
+            checked={bootCfg.AutoAttach === 1}
+            onChange={(b) => onBoot({ AutoAttach: b ? 1 : 0 })}
+            ariaLabel="开机自动加速所有数据卷"
+            disabled={busy}
+          />
+        </Row>
+        <Row
+          label="开机恢复上次加速的卷 ResumeOnBoot"
+          hint="开机自动恢复上次加速过的卷（下方显示当前记录）。比「开机自动加速所有数据卷」更可控：只恢复你明确开启过的。"
+        >
+          <Toggle
+            checked={bootCfg.ResumeOnBoot === 1}
+            onChange={(b) => onBoot({ ResumeOnBoot: b ? 1 : 0 })}
+            ariaLabel="开机恢复上次加速的卷"
+            disabled={busy}
+          />
+        </Row>
+        <p className="text-xs" style={{ color: 'var(--rbc-text-tertiary)' }}>
+          上次加速记录：
+          {bootCfg.ResumeLetters ? bootCfg.ResumeLetters.split('').join('、') + ' 盘' : '（暂无——手动开启任一卷后自动记录）'}
+        </p>
+      </>}
 
       <div className="mt-1 border-t pt-3">
         <GlassAppearance />

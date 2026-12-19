@@ -267,6 +267,111 @@ static void test_dirty_not_captured(void)
     rb_stream_destroy(s); rb_engine_destroy(eng);
 }
 
+static void test_sparse_not_captured(void)
+{
+    rb_config cfg = {0};
+    rb_direct_range miss[16];
+    unsigned char buf[CHUNK / 16];
+    int mc = 0;
+    rb_u64 k;
+    rb_engine *eng;
+    rb_stream *s;
+
+    cfg.max_bytes = 2ull * 1024 * 1024;
+    cfg.writeback = wb_fn;
+    cfg.readback = rb_fn;
+    eng = rb_engine_create(&cfg);
+    s = rb_stream_create(eng, 0x5A21u);
+    g_cap_n = 0;
+
+    fill_pattern(g_disk, CHUNK, 0);
+    rb_engine_tick(eng, 1000);
+    rb_read(s, 0, buf, sizeof(buf), miss, &mc, 16);
+    CHECK(mc > 0, "sparse read starts cold");
+    do_miss_read(s, 0, buf, sizeof(buf), miss, mc);
+    rb_read(s, 0, buf, sizeof(buf), miss, &mc, 16);
+    CHECK(mc == 0, "sparse chunk is cached before reclaim");
+
+    for (k = 1; k <= 40; k++) read_chunk(eng, s, k, 0);
+    rb_read(s, 0, buf, sizeof(buf), miss, &mc, 16);
+    CHECK(mc > 0, "sparse chunk was reclaimed");
+    CHECK(g_cap_n > 0, "reclaim still forwards complete clean chunks");
+    CHECK(ew_find(0) == NULL, "reclaim does not publish a partial chunk as complete");
+
+    rb_stream_destroy(s);
+    rb_engine_destroy(eng);
+}
+
+#ifdef RB_EVICT_HOOK_EXTERNAL
+extern rb_u64 (*rb_pressure_test_sample)(rb_u64);
+static int sample_count;
+
+/* One chunk at entry, empty at the end, two chunks if the subtractor
+ * incorrectly fetches a new value after checking that memory fell. */
+static rb_u64 refill_after_shrink(rb_u64 actual)
+{
+    (void)actual;
+    ++sample_count;
+    return sample_count == 1 ? CHUNK : sample_count == 2 ? 0 : 2 * CHUNK;
+}
+
+/* The first batch sees a one-chunk excess. A fourth load before eviction
+ * simulates another thread already reclaiming more than the excess. */
+static rb_u64 shrink_during_selection(rb_u64 actual)
+{
+    ++sample_count;
+    return sample_count >= 4 && !g_cap_n ? 0 : actual;
+}
+
+static void test_pressure_samples(void)
+{
+    rb_config cfg;
+    rb_engine *eng;
+    rb_stream *s;
+    rb_stats stats;
+    rb_u64 freed;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.max_bytes = DISK_SIZE;
+    cfg.writeback = wb_fn;
+    cfg.readback = rb_fn;
+    cfg.tinylfu = 1;
+    eng = rb_engine_create(&cfg);
+    s = eng ? rb_stream_create(eng, 0xE11u) : NULL;
+    if (!s) {
+        CHECK(0, "pressure fixture allocation");
+        if (eng) rb_engine_destroy(eng);
+        return;
+    }
+
+    sample_count = 0;
+    rb_pressure_test_sample = refill_after_shrink;
+    freed = rb_engine_apply_pressure(eng, RB_PRESSURE_MOD);
+    rb_pressure_test_sample = NULL;
+    rb_engine_get_stats(eng, &stats);
+    CHECK(sample_count == 2 && freed == CHUNK && stats.pressure_shrink_bytes == CHUNK,
+          "pressure delta uses the same end sample for comparison and subtraction");
+
+    rb_engine_apply_pressure(eng, RB_PRESSURE_NONE);
+    g_cap_n = 0;
+    read_chunk(eng, s, 0, 0);
+    read_chunk(eng, s, 1, 0);
+    read_chunk(eng, s, 2, 0);
+    rb_engine_get_stats(eng, &stats);
+    CHECK(stats.cur_bytes == 3 * CHUNK && !g_cap_n, "three clean chunks before pressure");
+    rb_engine_set_dynamic_limit(eng, 2 * CHUNK);
+    sample_count = 0;
+    rb_pressure_test_sample = shrink_during_selection;
+    freed = rb_engine_apply_pressure(eng, RB_PRESSURE_HIGH);
+    rb_pressure_test_sample = NULL;
+    rb_engine_get_stats(eng, &stats);
+    CHECK(g_cap_n == 1 && freed == CHUNK && stats.cur_bytes == 2 * CHUNK,
+          "TinyLFU pressure does not over-evict when another shrink races selection");
+    CHECK(stats.pressure_shrink_bytes == 2 * CHUNK, "pressure total contains both deltas");
+    rb_stream_destroy(s);
+    rb_engine_destroy(eng);
+}
+#endif
+
 int main(void)
 {
     g_disk = (unsigned char *)malloc(DISK_SIZE);
@@ -275,6 +380,10 @@ int main(void)
 
     test_evict_contract();
     test_dirty_not_captured();
+    test_sparse_not_captured();
+#ifdef RB_EVICT_HOOK_EXTERNAL
+    test_pressure_samples();
+#endif
 
     printf("\n%s  (失败 %d)\n", g_fail ? "存在失败用例" : "全部用例通过", g_fail);
     free(g_disk);

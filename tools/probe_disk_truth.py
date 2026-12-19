@@ -107,10 +107,12 @@ def main():
     ap.add_argument("--base", default=BASE)
     ap.add_argument("--keep", action="store_true", help="保留测试文件（默认删除）")
     a = ap.parse_args()
+    if a.loops <= 0 or a.size_mb <= 0:
+        ap.error("--loops and --size-mb must be positive")
     letter = a.drive.upper()
     size = a.size_mb << 20
     root = "%s:\\rbc-truth-%d" % (letter, os.getpid())
-    os.makedirs(root, exist_ok=True)
+    os.makedirs(root, exist_ok=False)
     rows = []
     try:
         for i in range(a.loops):
@@ -124,12 +126,12 @@ def main():
             del data
             row = {"loop": i, "sha_write": sha_w}
             n1, s1, ms1 = unbuf_sha(path)
-            row.update({"sha_cached": s1, "cache_identical": s1 == sha_w, "cache_ms": round(ms1, 1)})
+            row.update({"sha_cached": s1, "cache_identical": n1 == size and s1 == sha_w, "cache_ms": round(ms1, 1)})
             try:
                 set_read(a.base, letter, False)
                 time.sleep(0.3)
                 n2, s2, ms2 = unbuf_sha(path)
-                row.update({"sha_bypass": s2, "bypass_identical": s2 == sha_w,
+                row.update({"sha_bypass": s2, "bypass_identical": n2 == size and s2 == sha_w,
                             "bypass_ms": round(ms2, 1)})
             except Exception as e:
                 # [152/153 A17] 开关下发失败 ⇒ 下一次读**仍走缓存**，此时拿到的
@@ -145,32 +147,41 @@ def main():
                     row["restore_error"] = "%s: %s" % (type(e).__name__, e)
                     print("WARN loop %d: restore ReadEnabled=1 failed: %s" % (i, e),
                           file=sys.stderr)
-            try:
-                invalidate(a.base, letter, 0, size)
-                time.sleep(0.2)
-                n3, s3, ms3 = unbuf_sha(path)
-                row.update({"sha_after_invalidate": s3, "invalidate_identical": s3 == sha_w})
-            except Exception as e:
-                row["invalidate_error"] = "%s: %s" % (type(e).__name__, e)
+            if "restore_error" not in row and "bypass_error" not in row:
+                try:
+                    invalidate(a.base, letter, 0, size)
+                    time.sleep(0.2)
+                    n3, s3, ms3 = unbuf_sha(path)
+                    row.update({"sha_after_invalidate": s3, "invalidate_identical": n3 == size and s3 == sha_w})
+                except Exception as e:
+                    row["invalidate_error"] = "%s: %s" % (type(e).__name__, e)
 
             if "bypass_error" in row:
                 # 最高优先级：拿不到真正的旁路读数，后面任何 A/B 判断都无意义
                 row["verdict"] = ("ERR - read-bypass switch did not take effect; "
                                   "attribution INVALID (was silently reported as result before 152)")
+            elif "restore_error" in row:
+                row["verdict"] = "ERR - failed to restore read caching"
             elif row.get("bypass_identical") is True and row["cache_identical"] is False:
                 row["verdict"] = ("A - stale cache view: disk already holds the new bytes, "
                                   "the cached read returned an older generation")
             elif row.get("bypass_identical") is False:
                 row["verdict"] = "B - write lost: disk still holds older bytes"
-            elif row["cache_identical"]:
+            elif "invalidate_error" in row:
+                row["verdict"] = "ERR - invalidate or subsequent read failed"
+            elif row.get("invalidate_identical") is False:
+                row["verdict"] = "FAIL - read after invalidate did not match"
+            elif row["cache_identical"] and row.get("invalidate_identical") is True:
                 row["verdict"] = "PASS"
             else:
                 row["verdict"] = "INCONCLUSIVE"
             rows.append(row)
             print(json.dumps(row, ensure_ascii=False), flush=True)
+            if "restore_error" in row:
+                break
     finally:
         if not a.keep:
-            shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(root)
     bad = [r for r in rows if r["verdict"] != "PASS"]
     out = {"drive": letter, "size_mb": a.size_mb, "rows": rows, "bad": len(bad),
            "VERDICT": "PASS" if not bad else bad[0]["verdict"]}

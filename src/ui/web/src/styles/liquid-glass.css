@@ -781,6 +781,13 @@ html.rbc-host-dcomp .rbc-desktop-bleed-canvas::after {
   animation: none !important;
 }
 
+/* Keep native top bars and cards on the compositor's own blur pass after
+ * the first polarity message replaces the transparent startup class. */
+html.rbc-host-dcomp :is(.rbc-glass, .rbc-liquid-pill, .rbc-tier-1, .rbc-tier-2) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
 html.rbc-host-dcomp .rbc-section,
 html.rbc-host-dcomp .rbc-card {
   /* 自绘玻璃退场：折射、色散、焦散、边缘描边全部由 HLSL 在 Visual 0 上做。 */
@@ -816,6 +823,17 @@ html.rbc-host-dcomp[data-rbc-apca-polarity='light-text'] {
 html.rbc-host-dcomp[data-rbc-apca-polarity='dark-text'] {
   --rbc-text-primary: #10192b;
   --rbc-text-secondary: rgba(23, 35, 60, 0.8);
+}
+
+/* These fixed light surfaces don't show the wallpaper sampled by DComp. */
+@media (forced-colors: none) {
+  html.rbc-host-dcomp :is(.rbc-tier-3, .rbc-console-nav) {
+    --rbc-text-primary: #0f172a;
+    --rbc-text-secondary: #334155;
+    --rbc-text-tertiary: #475569;
+    color: var(--rbc-text-primary);
+    text-shadow: none;
+  }
 }
 
 /* 高对比度模式下 DComp 也不得吃字：把页面底退回系统画布。 */

@@ -38,6 +38,7 @@ import sys
 import types
 import unittest
 import urllib.request
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -587,6 +588,53 @@ STATUS_TARGETS = [
 
 HELPER_NAME = {"probe_aligned_write": "stats",
                "probe_write_readback_integrity": "stats_sample"}
+
+
+class WriteReadbackFlushContract(unittest.TestCase):
+    def test_flush_failure_stops_probe_and_reports_io_error(self):
+        probe = importlib.import_module("probe_write_readback_integrity")
+        handle = 0x1234500000064
+        kernel = mock.Mock()
+        kernel.CreateFileW.return_value = handle
+
+        def write(_handle, _data, size, written, _overlapped):
+            written._obj.value = size
+            return 1
+
+        kernel.WriteFile.side_effect = write
+        kernel.FlushFileBuffers.return_value = 0
+        kernel.CloseHandle.return_value = 1
+        fake_os = types.SimpleNamespace(
+            path=os.path, environ={}, makedirs=mock.Mock(), getpid=lambda: 1,
+            urandom=lambda size: b"x" * size, fsync=mock.Mock(),
+        )
+        report = mock.mock_open()
+        readback = mock.Mock(side_effect=AssertionError("failed write must not be read back"))
+        with (
+            mock.patch.multiple(
+                probe, create=True, k32=kernel, os=fake_os, open=report,
+                shutil=mock.Mock(), stats_sample=mock.Mock(return_value=None),
+                unbuffered_sha256=readback,
+            ),
+            mock.patch.object(probe.ctypes, "get_last_error", return_value=5),
+            mock.patch.object(sys, "argv", ["probe", "--write-through", "--json", "report.json",
+                                            "--loops", "1", "--size-mb", "1"]),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = probe.main()
+
+        self.assertEqual(code, 1)
+        report.assert_called_once_with("report.json", "w", encoding="utf-8")
+        result = json.loads("".join(call.args[0] for call in report.return_value.write.call_args_list))
+        self.assertEqual(result["VERDICT"], "ERROR")
+        self.assertIn("FlushFileBuffers failed", result["error"])
+        self.assertEqual(result["rows"], [])
+        self.assertTrue(result["write_through"])
+        readback.assert_not_called()
+        kernel.FlushFileBuffers.assert_called_once_with(handle)
+        kernel.CloseHandle.assert_called_once_with(handle)
+        fake_os.fsync.assert_not_called()
 
 
 class StatusEnforcement(unittest.TestCase):

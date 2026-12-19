@@ -80,10 +80,10 @@ static NTSTATUS FLTAPI RbFltPortMessage(
             reply.u.Stats.FastIoHits     += (ULONG64)g_RbFlt.CpuSlots[i].FastIoHits;
             reply.u.Stats.L2Hits         += (ULONG64)g_RbFlt.CpuSlots[i].L2Hits;
             reply.u.Stats.PrefetchIssued += (ULONG64)g_RbFlt.CpuSlots[i].PrefetchIssued;
+            reply.u.Stats.ReadHit += (ULONG64)InterlockedCompareExchange64(&g_RbFlt.CpuSlots[i].L1Hits, 0, 0);
+            reply.u.Stats.ReadReq += (ULONG64)InterlockedCompareExchange64(&g_RbFlt.CpuSlots[i].ReadRequests, 0, 0);
+            reply.u.Stats.ReadHitBytes += (ULONG64)InterlockedCompareExchange64(&g_RbFlt.CpuSlots[i].L1HitBytes, 0, 0);
         }
-        reply.u.Stats.ReadReq = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.ReadRequests, 0, 0);
-        reply.u.Stats.ReadHit = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.L1Hits, 0, 0);
-        reply.u.Stats.ReadHitBytes = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.L1HitBytes, 0, 0);
         reply.u.Stats.L2Promotes      = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.L2Promotes, 0, 0);
         reply.u.Stats.VdlPassthroughs = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.VdlPassthroughs, 0, 0);
         reply.u.Stats.LowMemTrims     = (ULONG64)InterlockedCompareExchange64(&g_RbFlt.LowMemTrims, 0, 0);
@@ -91,12 +91,7 @@ static NTSTATUS FLTAPI RbFltPortMessage(
         break;
 
     case RB_FLT_CMD_GET_CONFIG:
-        /* [FIX 2026-12-06 338-compile] RB_VERSION_PACKED 不存在
-         * （version.h 只有 MAJOR/MINOR/PATCH/BUILD）。这里按 8-8-8 位打包；
-         * BUILD=300 超出 8 位，故不参与打包（与 GET_VERSION 语义一致即可）。 */
-        reply.u.Config.Version          = ((ULONG)RB_VERSION_MAJOR << 24) |
-                                            ((ULONG)RB_VERSION_MINOR << 16) |
-                                            ((ULONG)RB_VERSION_PATCH << 8);
+        reply.u.Config.Version = RB_FLT_PACKAGE_VERSION;
         reply.u.Config.CacheSizeMB      = g_RbFlt.CacheSizeMB;
         reply.u.Config.BlockSize        = g_RbFlt.BlockSize;
         reply.u.Config.WriteBackDefault = g_RbFlt.WriteBackDefault ? 1u : 0u;
@@ -106,6 +101,14 @@ static NTSTATUS FLTAPI RbFltPortMessage(
         reply.u.Config.PrefetchEnabled  = g_RbFlt.PrefetchEnabled ? 1u : 0u;
         reply.u.Config.FlushIntervalMs  = g_RbFlt.FlushIntervalMs;
         reply.Status = (ULONG)STATUS_SUCCESS;
+        break;
+
+    case RB_FLT_CMD_GET_ADMISSION:
+        for (i = 0; i < RbFltDiagCount; i++) {
+            reply.u.Admission[i] = (ULONG64)InterlockedCompareExchange64(
+                &g_RbFlt.Admission[i], 0, 0);
+        }
+        reply.Status = STATUS_SUCCESS;
         break;
 
     case RB_FLT_CMD_SET_CONFIG:

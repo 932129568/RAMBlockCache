@@ -3,7 +3,7 @@ rem ===========================================================================
 rem  RB-install-wdk.cmd   [one double-click, one UAC]
 rem
 rem  Installs the FULL Windows Driver Kit 10.0.26100 (matching SDK 10.0.26100.0)
-rem  via winget. This is what provides Include\<ver>\km\fltUserStructures.h,
+rem  via winget. This is what provides Include\<ver>\shared\fltUserStructures.h,
 rem  without which the V12 minifilter cannot compile.
 rem
 rem  Why winget: the NuGet package microsoft.windows.wdk.x64 is trimmed and
@@ -38,10 +38,10 @@ echo.
 echo winget exit code = %RC%
 echo.
 
-echo === verification: does km\fltUserStructures.h exist now? ===
+echo === verification: does shared\fltUserStructures.h exist now? ===
 set "FOUND="
-for %%D in ("C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\km\fltUserStructures.h" ^
-            "C:\Program Files\Windows Kits\10\Include\10.0.26100.0\km\fltUserStructures.h") do (
+for %%D in ("C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\shared\fltUserStructures.h" ^
+            "C:\Program Files\Windows Kits\10\Include\10.0.26100.0\shared\fltUserStructures.h") do (
     if exist %%D (
         echo   FOUND: %%D
         set "FOUND=1"
@@ -64,7 +64,7 @@ if not defined FOUND (
 )
 
 echo.
-echo   km\fltUserStructures.h is present.
+echo   shared\fltUserStructures.h is present.
 echo.
 echo   Next: point build\sources.manifest.json wdkRoot at the real WDK,
 echo   or verify whether the NuGet package was refreshed. Current value:

@@ -334,6 +334,9 @@ typedef struct RB_LOG_LIST_T {
     RB_LOG_REC Items[RB_LOG_MAX];
 } RB_LOG_LIST;
 
+/* SET_CONFIG response Reserved value for a synchronous, applied configuration. */
+#define RB_CONFIG_APPLIED_REPLY 0x52424341u
+
 /* ---- 通用请求 / 应答消息 ---- */
 typedef struct RB_MSG_T {
     uint32_t Type;

@@ -96,7 +96,7 @@ export function FeatureFlags({
             </span>
             <Toggle
               checked={on(k)}
-              disabled={busy === k || rbfeat?.exe !== 'found'}
+              disabled={!!busy || rbfeat?.exe !== 'found'}
               onChange={(b) => onToggle(k, b)}
               ariaLabel={`RB2 ${k}`}
             />
@@ -105,7 +105,7 @@ export function FeatureFlags({
       ))}
       {rbfeat?.exe !== 'found' && (
         <p className="text-xs" style={{ color: 'var(--rbc-warning-fg)' }}>
-          rbfeatctl.exe 不可达（payload 布局异常？）——本区开关停用，缓存功能本体不受影响。
+          尚未取得驱动特性状态，暂时无法调整开关。
         </p>
       )}
     </>
@@ -137,13 +137,10 @@ export function L2Manager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: () 
       })
       .then((d) => {
         if (d.code !== 0) toast('danger', `L2 ${op} 失败`, String(d.out ?? '').slice(0, 160));
-        reload();
       })
       .catch((e) => toast('danger', 'L2 请求失败', String(e)))
-      .finally(() => {
-        setBusy(false);
-        reload();
-      });
+      .finally(reload)
+      .finally(() => setBusy(false));
   };
   const disabled = busy || rbfeat?.exe !== 'found';
   return (
@@ -192,7 +189,7 @@ export function L2Manager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: () 
         <span className="text-[11px]" style={{ color: 'var(--rbc-text-tertiary)' }}>
           1–{L2_MAX_GB}
         </span>
-        <Button tone="secondary" disabled={disabled || !letter} onClick={() => call('enable')}>
+        <Button tone="secondary" disabled={disabled || !letter || !Number.isInteger(gb)} onClick={() => call('enable')}>
           启用
         </Button>
         <Button tone="ghost" disabled={disabled} onClick={() => call('disable')}>
@@ -215,7 +212,7 @@ export function ExclManager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: (
       signal: AbortSignal.timeout(8000),
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ op, name: targetName ?? name, ...extra }),
+      body: JSON.stringify({ op, name: targetName ?? name.trim(), ...extra }),
     })
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -223,9 +220,10 @@ export function ExclManager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: (
       })
       .then((d) => {
         if (d.code !== 0) toast('danger', `排除集 ${op} 失败`, String(d.out ?? '').slice(0, 160));
-        reload();
+        else if (op === 'add' && !targetName) setName('');
       })
       .catch((e) => toast('danger', '排除集请求失败', String(e)))
+      .finally(reload)
       .finally(() => setBusy(false));
   };
   const useDef = /UseDefaultExcl=(1)/.test(rbfeat?.excl ?? '');
@@ -233,7 +231,8 @@ export function ExclManager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: (
     .split(String.fromCharCode(13, 10))
     .filter((l) => /^  \S/.test(l))
     .map((l) => l.trim());
-  const disabled = busy || rbfeat?.exe !== 'found';
+  const disabled = busy || rbfeat?.exe !== 'found' || !/^UseDefaultExcl=[01]/.test(rbfeat.excl);
+  const validName = /^[ -~]{1,15}$/.test(name.trim()) && !/[<>:"/\\|]/.test(name);
   return (
     <>
       <div className="flex items-baseline justify-between gap-3 text-xs">
@@ -250,21 +249,19 @@ export function ExclManager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: (
           className="rbc-input"
           style={{ width: 180 }}
           value={name}
-          maxLength={60}
+          disabled={busy}
           onChange={(e) => setName(e.target.value)}
           placeholder="如 Weixin.exe"
           aria-label="排除进程名"
         />
         <Button
           tone="secondary"
-          disabled={disabled || !name.trim()}
-          onClick={() => {
-            call('add');
-            setName('');
-          }}
+          disabled={disabled || !validName}
+          onClick={() => call('add')}
         >
           加入
         </Button>
+        {!!name && !validName && <span role="alert">请输入 1 至 15 个 ASCII 字符的进程名，可使用 * 和 ?。</span>}
       </div>
       <div className="flex flex-wrap items-center gap-1.5 text-[11px]" style={{ color: 'var(--rbc-text-tertiary)' }}>
         <span>快捷添加：</span>
@@ -280,8 +277,13 @@ export function ExclManager({ rbfeat, reload }: { rbfeat: RbfeatState; reload: (
         ))}
       </div>
       <p className="text-[11px]" style={{ color: 'var(--rbc-text-tertiary)' }}>
-        当前自定义排除：{entries.length ? entries.join('、') : '（空）'}——命中进程的读写不进缓存。
+        当前自定义排除：{!rbfeat?.excl ? '未提供' : entries.length ? entries.join('、') : '（空）'}
       </p>
+      {entries.map((proc) => (
+        <Button key={proc} tone="ghost" disabled={disabled} onClick={() => call('del', undefined, proc)}>
+          移除 {proc}
+        </Button>
+      ))}
     </>
   );
 }

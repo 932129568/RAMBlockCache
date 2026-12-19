@@ -25,6 +25,12 @@
 #include <stdatomic.h>
 #include <unistd.h>
 
+static void allocation_failed(const char *resource)
+{
+    fprintf(stderr, "FAIL: %s: %s allocation failed\n", __FILE__, resource);
+    exit(EXIT_FAILURE);
+}
+
 #define FILESZ   (24ull * 1024 * 1024)   /* 64KB 整除 */
 #define NF       8                        /* 前台线程数 */
 #define FOPS     900                      /* 前台每线程操作数 */
@@ -68,6 +74,7 @@ static void serve_miss(void*out,rb_u64 reqoff,size_t reqlen,
     int k; rb_u64 reqend=reqoff+reqlen;
     for(k=0;k<mc;k++){
         unsigned char*tmp=malloc(ms[k].len);
+        if (!tmp) allocation_failed("miss buffer");
         rb_u64 mend=ms[k].offset+ms[k].len,lo,hi;
         pthread_mutex_lock(&disk_mx);
         memcpy(tmp,g_disk+ms[k].offset,ms[k].len);
@@ -84,6 +91,7 @@ static void serve_miss(void*out,rb_u64 reqoff,size_t reqlen,
 /* 一次确定性写：数据=fbyte；direct 区间也写盘（同样 fbyte） */
 static void det_write(rb_u64 off,size_t len){
     unsigned char*data=malloc(len); rb_u64 q; int k,dc=0;
+    if (!data) allocation_failed("write buffer");
     rb_direct_range dr[160];
     for(q=0;q<len;q++)data[q]=fbyte(off+q);
     rb_write(g_st,off,data,len,dr,&dc,160);
@@ -106,6 +114,7 @@ static void* fg(void*p){
             det_write(off,len);
         } else {
             unsigned char*out=malloc(len); size_t d;
+            if (!out) allocation_failed("read buffer");
             rb_direct_range ms[160]; int mc=0;
             int r=rb_read(g_st,off,out,len,ms,&mc,160);
             if(r==-2){ pthread_mutex_lock(&disk_mx);
@@ -160,14 +169,19 @@ static void case_combined(void){
     cfg.max_bytes=BASEMB*1024*1024; cfg.max_merge_len=4*1024*1024;
     cfg.idle_reclaim_ms=3000; cfg.readback=rb_fn; cfg.writeback=wb_fn;
     g_eng=rb_engine_create(&cfg);
-    g_disk=malloc(FILESZ); { rb_u64 q; for(q=0;q<FILESZ;q++)g_disk[q]=fbyte(q); }
+    if (!g_eng) allocation_failed("cache engine");
+    g_disk=malloc(FILESZ);
+    if (!g_disk) allocation_failed("simulated disk");
+    { rb_u64 q; for(q=0;q<FILESZ;q++)g_disk[q]=fbyte(q); }
     atomic_store(&g_cap,(long long)FILESZ);
     g_st=rb_stream_create(g_eng,777);
+    if (!g_st) allocation_failed("cache stream");
 
-    pthread_create(&t1,NULL,d_flush,(void*)1);
-    pthread_create(&t2,NULL,d_trimidle,(void*)2);
-    pthread_create(&t3,NULL,d_config,(void*)3);
-    for(i=0;i<NF;i++) pthread_create(&ft[i],NULL,fg,(void*)(unsigned long)(i+11));
+    if (pthread_create(&t1,NULL,d_flush,(void*)1) != 0) allocation_failed("worker thread");
+    if (pthread_create(&t2,NULL,d_trimidle,(void*)2) != 0) allocation_failed("worker thread");
+    if (pthread_create(&t3,NULL,d_config,(void*)3) != 0) allocation_failed("worker thread");
+    for(i=0;i<NF;i++)
+        if (pthread_create(&ft[i],NULL,fg,(void*)(unsigned long)(i+11)) != 0) allocation_failed("worker thread");
     for(i=0;i<NF;i++) pthread_join(ft[i],NULL);
     atomic_store(&g_stop,1);
     pthread_join(t1,NULL); pthread_join(t2,NULL); pthread_join(t3,NULL);
@@ -192,12 +206,17 @@ static void case_combined(void){
 static void case_recover(void){
     rb_engine*e; rb_stream*s; rb_stats st; rb_direct_range dr[64];
     unsigned char*buf=malloc(64*1024); rb_u64 q; int dc=0,i;
+    if (!buf) allocation_failed("buffer");
     printf("C6. 磁盘满 -> 脏保留 -> 磁盘恢复 -> 回写成功\n");
     { rb_config cfg; memset(&cfg,0,sizeof(cfg));
       cfg.max_bytes=8ull*1024*1024; cfg.max_merge_len=4*1024*1024;
       cfg.readback=rb_fn; cfg.writeback=wb_fn; e=rb_engine_create(&cfg); }
-    g_disk=malloc(FILESZ); for(q=0;q<FILESZ;q++)g_disk[q]=fbyte(q);
+      if (!e) allocation_failed("cache engine");
+    g_disk=malloc(FILESZ);
+    if (!g_disk) allocation_failed("simulated disk");
+    for(q=0;q<FILESZ;q++)g_disk[q]=fbyte(q);
     s=rb_stream_create(e,888);
+    if (!s) allocation_failed("cache stream");
     /* 容量只到 256KB：写 1MB（多块），多数回写失败 */
     atomic_store(&g_cap,256*1024);
     for(i=0;i<16;i++){ for(q=0;q<64*1024;q++)buf[q]=fbyte((rb_u64)i*64*1024+q);
@@ -227,13 +246,18 @@ static void case_recover(void){
 static void case_permanent_full(void){
     rb_engine*e; rb_stream*s; rb_stats st; rb_direct_range dr[64];
     unsigned char*buf=malloc(64*1024); rb_u64 q; int dc=0,i;
+    if (!buf) allocation_failed("buffer");
     const rb_u64 CAP=128*1024, WROTE=512*1024;
     printf("C7. 磁盘永久满 -> destroy 精确核对 lost 计数\n");
     { rb_config cfg; memset(&cfg,0,sizeof(cfg));
       cfg.max_bytes=8ull*1024*1024; cfg.max_merge_len=4*1024*1024;
       cfg.readback=rb_fn; cfg.writeback=wb_fn; e=rb_engine_create(&cfg); }
-    g_disk=malloc(FILESZ); for(q=0;q<FILESZ;q++)g_disk[q]=fbyte(q);
+      if (!e) allocation_failed("cache engine");
+    g_disk=malloc(FILESZ);
+    if (!g_disk) allocation_failed("simulated disk");
+    for(q=0;q<FILESZ;q++)g_disk[q]=fbyte(q);
     s=rb_stream_create(e,999);
+    if (!s) allocation_failed("cache stream");
     atomic_store(&g_cap,(long long)CAP);
     for(i=0;i<(int)(WROTE/64/1024);i++){ for(q=0;q<64*1024;q++)buf[q]=fbyte((rb_u64)i*64*1024+q);
         dc=0; rb_write(s,(rb_u64)i*64*1024,buf,64*1024,dr,&dc,64);

@@ -9,12 +9,34 @@ param(
     # script is started with `-File` from another script (the V11 delegate path in
     # build_setup.ps1), so the default evaluated to null and Split-Path threw.
     # $PSScriptRoot is always populated for a script file at param-default time.
-    [string]$RepoRoot = (Resolve-Path (Join-Path (Split-Path -Parent $PSScriptRoot) "..")).Path,
+    [string]$RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path,
     [switch]$IncludeRedistributables
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+$sysCand = Join-Path $RepoRoot "dist\RAMBlockCache.sys"
+$infPath = Join-Path $RepoRoot "src\driver\RAMBlockCache.inf"
+foreach ($required in @($sysCand, $infPath)) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+        throw "Offline package requires the signed release payload: $required"
+    }
+}
+
+$signature = Get-AuthenticodeSignature -LiteralPath $sysCand
+if ($signature.Status -ne 'Valid' -or -not $signature.SignerCertificate) {
+    throw "Offline package requires a valid driver signature: $($signature.Status) ($sysCand)"
+}
+
+$isPnpInf = (Get-Content -LiteralPath $infPath -Raw) -match '(?im)^\s*\[(Manufacturer|DefaultInstall)'
+$setupExeCand = @(
+    (Join-Path $RepoRoot "dist\ramboostsetup.exe"),
+    (Join-Path $RepoRoot "src\setup\ramboostsetup.exe")
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $isPnpInf -and -not $setupExeCand) {
+    throw 'The non-PnP driver package requires the native setup engine.'
+}
 
 $OutBundle = Join-Path $RepoRoot "dist\RAMBlockCache_V11_0_Offline_Setup"
 if (Test-Path -LiteralPath $OutBundle) {
@@ -78,31 +100,19 @@ foreach ($cli in @("src\ctl\ramboostctl.exe", "src\ctl\rbfeatctl.exe")) {
 }
 
 $webDist = Join-Path $RepoRoot "src\ui\web\dist"
-if (-not (Test-Path -LiteralPath $webDist)) {
-    & $psExe -NoProfile -ExecutionPolicy Bypass -File $buildPs1 -Target web
-    if ($LASTEXITCODE -ne 0) { throw "web build failed." }
+& $psExe -NoProfile -ExecutionPolicy Bypass -File $buildPs1 -Target web
+if ($LASTEXITCODE -ne 0) { throw "web build failed." }
+if (-not (Test-Path -LiteralPath (Join-Path $webDist "index.html") -PathType Leaf)) {
+    throw "Web build did not produce index.html."
 }
-if (Test-Path -LiteralPath $webDist) {
-    Copy-Item -LiteralPath $webDist -Destination (Join-Path $OutBundle "web") -Recurse -Force
-}
+Copy-Item -LiteralPath $webDist -Destination (Join-Path $OutBundle "web") -Recurse -Force
 
 Write-Host "[4/5] Staging kernel driver, root certificate & rollback scripts..."
-$sysCand = @(
-    (Join-Path $RepoRoot "dist\RAMBlockCache.sys"),
-    (Join-Path $RepoRoot "src\driver\x64\Release\RAMBlockCache.sys")
-) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-$infPath = Join-Path $RepoRoot "src\driver\RAMBlockCache.inf"
-if ($sysCand -and (Test-Path -LiteralPath $infPath)) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $OutBundle "driver") | Out-Null
-    Copy-Item -LiteralPath $sysCand -Destination (Join-Path $OutBundle "driver\RAMBlockCache.sys") -Force
-    Copy-Item -LiteralPath $infPath -Destination (Join-Path $OutBundle "driver\RAMBlockCache.inf") -Force
-    $setupExeCand = @(
-        (Join-Path $RepoRoot "dist\ramboostsetup.exe"),
-        (Join-Path $RepoRoot "src\setup\ramboostsetup.exe")
-    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    if ($setupExeCand) {
-        Copy-Item -LiteralPath $setupExeCand -Destination (Join-Path $OutBundle "driver\ramboostsetup.exe") -Force
-    }
+New-Item -ItemType Directory -Force -Path (Join-Path $OutBundle "driver") | Out-Null
+Copy-Item -LiteralPath $sysCand -Destination (Join-Path $OutBundle "driver\RAMBlockCache.sys") -Force
+Copy-Item -LiteralPath $infPath -Destination (Join-Path $OutBundle "driver\RAMBlockCache.inf") -Force
+if ($setupExeCand) {
+    Copy-Item -LiteralPath $setupExeCand -Destination (Join-Path $OutBundle "driver\ramboostsetup.exe") -Force
 }
 $cerPath = Join-Path $RepoRoot "certs\RAMBoostFS-Root.cer"
 if (Test-Path -LiteralPath $cerPath) {

@@ -16,6 +16,12 @@
 #include <string.h>
 #include <windows.h>
 
+static void allocation_failed(const char *resource)
+{
+    fprintf(stderr, "FAIL: %s: %s allocation failed\n", __FILE__, resource);
+    exit(EXIT_FAILURE);
+}
+
 #define DISK_SIZE (64u * 1024u * 1024u)
 static unsigned char *g_disk;
 static int g_fail = 0;
@@ -66,7 +72,9 @@ static rb_engine *mk_engine(void)
     cfg.max_bytes = 8ull * 1024 * 1024;
     cfg.writeback = wb_fn;
     cfg.readback  = rb_fn;
-    return rb_engine_create(&cfg);
+    rb_engine *engine = rb_engine_create(&cfg);
+    if (!engine) allocation_failed("cache engine");
+    return engine;
 }
 
 /* ---------- 用例 ---------- */
@@ -76,9 +84,11 @@ static void test_write_bypass(void)
     printf("== 用例1: 排除区间的写不进缓存（不占内存/不产生脏数据） ==\n");
     rb_engine *eng = mk_engine();
     rb_stream *s = rb_stream_create(eng, 1);
+    if (!s) allocation_failed("cache stream");
     rb_extent ex[1];
     rb_stats st;
     unsigned char *w = (unsigned char *)malloc(128 * 1024);
+    if (!w) allocation_failed("write buffer");
     rb_direct_range d[64]; int dc = 0;
 
     fill_pattern(w, 128 * 1024, 0x1000);
@@ -106,6 +116,7 @@ static void test_normal_still_cached(void)
     printf("== 用例2: 未命中排除集的区间照常缓存 ==\n");
     rb_engine *eng = mk_engine();
     rb_stream *s = rb_stream_create(eng, 2);
+    if (!s) allocation_failed("cache stream");
     rb_extent ex[1];
     rb_stats st;
     unsigned char w[64 * 1024];
@@ -127,12 +138,14 @@ static void test_set_purges_clean(void)
     printf("== 用例3: 设置排除集后，区间内已缓存的干净块被释放 ==\n");
     rb_engine *eng = mk_engine();
     rb_stream *s = rb_stream_create(eng, 3);
+    if (!s) allocation_failed("cache stream");
     rb_extent ex[1];
     rb_stats st;
     unsigned char w[64 * 1024];
     rb_direct_range d[16]; int dc = 0;
     rb_direct_range miss[16]; int mc = 0;
     unsigned char *out = (unsigned char *)malloc(64 * 1024);
+    if (!out) allocation_failed("read buffer");
 
     fill_pattern(w, sizeof(w), 0x3000);
     rb_write(s, 0, w, sizeof(w), d, &dc, 16);
@@ -160,6 +173,7 @@ static void test_set_flushes_dirty(void)
     printf("== 用例4: 设置排除集前先把脏数据落盘（已 ack 数据不丢） ==\n");
     rb_engine *eng = mk_engine();
     rb_stream *s = rb_stream_create(eng, 4);
+    if (!s) allocation_failed("cache stream");
     rb_extent ex[1];
     rb_stats st;
     unsigned char w[64 * 1024];
@@ -187,6 +201,7 @@ static void test_merge_and_clear(void)
     printf("== 用例5: 区间乱序/重叠自动排序合并；清空恢复 ==\n");
     rb_engine *eng = mk_engine();
     rb_stream *s = rb_stream_create(eng, 5);
+    if (!s) allocation_failed("cache stream");
     rb_extent in[4], out[8];
     int n;
 
@@ -221,21 +236,22 @@ static void test_partial_overlap(void)
     printf("== 用例6: 跨边界写——只有排除部分走直写，其余仍缓存 ==\n");
     rb_engine *eng = mk_engine();
     rb_stream *s = rb_stream_create(eng, 6);
+    if (!s) allocation_failed("cache stream");
     rb_extent ex[1];
     rb_stats st;
     unsigned char w[64 * 1024];
     rb_direct_range d[16]; int dc = 0;
 
-    ex[0].start = 0; ex[0].len = 32 * 1024;      /* 前 8 个子块排除 */
+    ex[0].start = 16 * 1024; ex[0].len = 32 * 1024; /* 中间 8 个子块排除 */
     rb_stream_set_exclude(s, ex, 1);
     fill_pattern(w, sizeof(w), 0x6600);
     CHECK(rb_write(s, 0, w, sizeof(w), d, &dc, 16) == 0, "跨边界写成功");
-    CHECK(dc >= 1 && d[0].offset == 0 && d[0].len == 32 * 1024, "direct 区间 = 排除段");
+    CHECK(dc == 1 && d[0].offset == ex[0].start && d[0].len == ex[0].len, "direct 区间 = 排除段");
     apply_direct(0, w, sizeof(w), d, dc);
     rb_engine_get_stats(eng, &st);
     CHECK(st.dirty_bytes == 32 * 1024, "仅未排除的一半进缓存（脏量 32KiB）");
     CHECK(st.chunk_count == 1, "一个块承载未排除部分");
-    CHECK(memcmp(g_disk, w, 32 * 1024) == 0, "排除段已直写落盘");
+    CHECK(memcmp(g_disk + ex[0].start, w + ex[0].start, (size_t)ex[0].len) == 0, "排除段已直写落盘");
 
     /* 缓存里的另一半回写后盘面应完整正确 */
     rb_stream_flush(s, 1);
@@ -249,7 +265,7 @@ static void test_partial_overlap(void)
 int main(void)
 {
     g_disk = (unsigned char *)calloc(1, DISK_SIZE);
-    if (!g_disk) { printf("alloc fail\n"); return 2; }
+    if (!g_disk) allocation_failed("simulated disk");
 
     test_write_bypass();
     test_normal_still_cached();

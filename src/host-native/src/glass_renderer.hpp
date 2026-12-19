@@ -41,7 +41,6 @@ public:
                      uint32_t winW, uint32_t winH,
                      float sdrWhiteScale,
                      float dtSeconds,
-                     bool isFullyOccluded,
                      bool desktopDirtyIntersected);
 
 private:

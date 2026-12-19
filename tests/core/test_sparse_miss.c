@@ -7,6 +7,12 @@
 #include <string.h>
 #include <pthread.h>
 
+static void allocation_failed(const char *resource)
+{
+    fprintf(stderr, "FAIL: %s: %s allocation failed\n", __FILE__, resource);
+    exit(EXIT_FAILURE);
+}
+
 #define BLOCK_SIZE 4096u
 #define SUB_BLOCK_COUNT 67u
 #define MAX_MISS 32
@@ -35,7 +41,9 @@ static rb_engine *make_engine(rb_u64 max_bytes)
     config.max_bytes = max_bytes;
     config.block_size = BLOCK_SIZE;
     config.writeback = writeback_noop;
-    return rb_engine_create(&config);
+    rb_engine *engine = rb_engine_create(&config);
+    if (!engine) allocation_failed("cache engine");
+    return engine;
 }
 
 /* Successful lower read -> commit -> request overlap. fail_range is zero-based;
@@ -96,6 +104,8 @@ static void test_plan_bounds(void)
            "plan unaligned first slice shortened");
     expect(rb_read_plan_chunk(100, 32 * BLOCK_SIZE - 100) == 32 * BLOCK_SIZE - 100,
            "plan unaligned exact window");
+    expect(rb_read_plan_chunk(UINT64_MAX - (RB_READ_PLAN_MAX_BYTES - 1), 32) == 32,
+           "plan survives the first offset in the last aligned window");
     cur = UINT64_MAX - 16;
     expect(rb_read_plan_chunk(cur, 32) == 16, "plan near UINT64_MAX saturates");
     cur += 16;
@@ -106,8 +116,10 @@ static void test_sparse_green_and_legacy_red(void)
 {
     const size_t length = SUB_BLOCK_COUNT * BLOCK_SIZE;
     unsigned char *buffer = (unsigned char *)malloc(length);
+    if (!buffer) allocation_failed("read buffer");
     rb_engine *engine = make_engine(8ull * 1024 * 1024);
     rb_stream *stream = rb_stream_create(engine, 1);
+    if (!stream) allocation_failed("cache stream");
     rb_direct_range miss[MAX_MISS];
     rb_stats before, after;
     int first_count = 0, second_count = 0;
@@ -131,6 +143,7 @@ static void test_sparse_green_and_legacy_red(void)
     rb_engine_destroy(engine);
     engine = make_engine(8ull * 1024 * 1024);
     stream = rb_stream_create(engine, 2);
+    if (!stream) allocation_failed("cache stream");
     preload_even(stream, g_disk, length);
     first_result = rb_read(stream, 0, buffer, length, miss, &first_count, MAX_MISS);
     second_result = rb_read(stream, 0, buffer, length, miss, &second_count, MAX_MISS);
@@ -148,8 +161,10 @@ static void test_lower_failure_and_capacity(void)
 {
     const size_t length = SUB_BLOCK_COUNT * BLOCK_SIZE;
     unsigned char *buffer = (unsigned char *)malloc(length);
+    if (!buffer) allocation_failed("read buffer");
     rb_engine *engine = make_engine(8ull * 1024 * 1024);
     rb_stream *stream = rb_stream_create(engine, 3);
+    if (!stream) allocation_failed("cache stream");
     rb_direct_range miss[MAX_MISS];
     int count = 0, rc;
 
@@ -163,6 +178,7 @@ static void test_lower_failure_and_capacity(void)
     rb_engine_destroy(engine);
     engine = make_engine(64ull * 1024);
     stream = rb_stream_create(engine, 4);
+    if (!stream) allocation_failed("cache stream");
     memset(buffer, 0, length);
     expect(planned_read(stream, 0, buffer, length, -1) == 0, "capacity-limited read completes from lower data");
     expect(memcmp(buffer, g_disk, length) == 0, "capacity-limited read data remains correct");
@@ -185,8 +201,10 @@ static void test_invalidate_and_remove_simulation(void)
 {
     const size_t length = SUB_BLOCK_COUNT * BLOCK_SIZE;
     unsigned char *buffer = (unsigned char *)malloc(length);
+    if (!buffer) allocation_failed("read buffer");
     rb_engine *engine = make_engine(8ull * 1024 * 1024);
     rb_stream *stream = rb_stream_create(engine, 5);
+    if (!stream) allocation_failed("cache stream");
     pthread_t thread;
     int created, i;
     preload_even(stream, g_disk, length);
@@ -198,12 +216,76 @@ static void test_invalidate_and_remove_simulation(void)
             expect(planned_read(stream, 0, buffer, length, -1) == 0 && memcmp(buffer, g_disk, length) == 0,
                    "concurrent invalidate read remains data-safe");
         }
-        pthread_join(thread, NULL);
+        if (pthread_join(thread, NULL) != 0) {
+            fputs("FAIL: could not join invalidate worker\n", stderr);
+            exit(EXIT_FAILURE);
+        }
     }
     free(buffer);
     rb_stream_destroy(stream);
     rb_engine_destroy(engine);
-    expect(1, "joined invalidate/removal simulation completes");
+    if (created == 0) expect(1, "joined invalidate/removal simulation completes");
+}
+
+static void test_read_fill_geometry(void)
+{
+    size_t prefix = 0;
+    expect(rb_read_full_blocks(512, 8192, 4096, &prefix) == 4096 && prefix == 3584,
+           "refill copies only the aligned interior");
+    expect(rb_read_full_blocks(4096, 8192, 4096, &prefix) == 8192 && prefix == 0,
+           "aligned refill retains the full range");
+    expect(rb_read_full_blocks(512, 4096, 4096, &prefix) == 0 && prefix == 0,
+           "partial-only refill has no interior");
+    expect(!rb_read_has_full_block(0, 4095, 4096), "short aligned read cannot refill");
+    expect(rb_read_has_full_block(0, 4096, 4096), "one aligned block can refill");
+    expect(!rb_read_has_full_block(512, 4096, 4096), "adjacent partial blocks cannot refill");
+    expect(rb_read_has_full_block(512, 7680, 4096), "whole interior block can refill");
+    expect(rb_read_has_full_block(16384, 16384, 16384), "engine geometry controls refill");
+    expect(!rb_read_has_full_block(0, 4096, 0), "zero block geometry is rejected");
+    expect(!rb_read_has_full_block(UINT64_MAX - 4095, 4096, 4096), "overflowing range is rejected");
+
+    rb_engine *engine = make_engine(1024u * 1024u);
+    rb_stream *stream = rb_stream_create(engine, 6);
+    if (!stream) allocation_failed("cache stream");
+    unsigned char output[512];
+    rb_read_commit(stream, 0, g_disk, BLOCK_SIZE);
+    expect(rb_read_try_cache(stream, 512, output, sizeof(output)) &&
+           memcmp(output, g_disk + 512, sizeof(output)) == 0,
+           "a partial read can still hit a previously filled block");
+    rb_stream_destroy(stream);
+    rb_engine_destroy(engine);
+}
+
+static void test_last_address_window(void)
+{
+    const rb_u64 offset = UINT64_MAX - ((1ull << 16) + BLOCK_SIZE - 1);
+    const rb_u64 final_partial = UINT64_MAX - (BLOCK_SIZE - 1);
+    const size_t len = 2 * BLOCK_SIZE;
+    unsigned char output[2 * BLOCK_SIZE + 1];
+    rb_direct_range miss[2];
+    int miss_count = 0;
+    rb_engine *engine = make_engine(1024u * 1024u);
+    rb_stream *stream = rb_stream_create(engine, 7);
+    if (!stream) allocation_failed("cache stream");
+
+    memset(output, 0xA5, sizeof(output));
+    expect(rb_read(stream, offset, output, len, miss, &miss_count, 2) == 0 &&
+           miss_count == 1 && miss[0].offset == offset && miss[0].len == len,
+           "a cold cross-chunk miss remains representable in the final window");
+    rb_read_commit(stream, offset, g_disk, len);
+    expect(rb_read_try_cache(stream, offset, output, len) &&
+           memcmp(output, g_disk, len) == 0 && output[len] == 0xA5,
+           "fast hit crosses into the final chunk and preserves the output boundary");
+    rb_read_commit(stream, final_partial, g_disk, 512);
+    memset(output, 0xA5, sizeof(output));
+    expect(rb_read(stream, final_partial, output, 512, miss, &miss_count, 2) == -2 &&
+           miss_count == 0 && output[0] == 0xA5 && output[512] == 0xA5,
+           "the incomplete final block never returns a wrapped miss range");
+    rb_read_copy_dirty(stream, final_partial, output, 512);
+    expect(output[0] == 0xA5 && output[512] == 0xA5, "dirty copy preserves the unfilled range");
+
+    rb_stream_destroy(stream);
+    rb_engine_destroy(engine);
 }
 
 int main(void)
@@ -215,6 +297,8 @@ int main(void)
     test_sparse_green_and_legacy_red();
     test_lower_failure_and_capacity();
     test_invalidate_and_remove_simulation();
+    test_read_fill_geometry();
+    test_last_address_window();
     printf("SPARSE_W2_FAILURES=%d\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

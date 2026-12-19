@@ -17,6 +17,7 @@ import ctypes.wintypes as wt
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -97,6 +98,8 @@ def main():
     ap.add_argument('--passes', type=int, default=2)
     ap.add_argument('--json', default=None)
     a = ap.parse_args()
+    if a.mb <= 0 or a.passes <= 0:
+        ap.error('--mb and --passes must be positive')
 
     d = a.dir
     if not d:
@@ -108,11 +111,10 @@ def main():
     if not d:
         print('no data drive found')
         return 2
-    path = os.path.join(d, 'rbc-unbuf-probe.bin')
     size = a.mb << 20
-    out = {'dir': d, 'path': path, 'mb': a.mb, 'passes': []}
-
-    try:
+    with tempfile.TemporaryDirectory(prefix='rbc-unbuf-', dir=d) as root:
+        path = os.path.join(root, 'probe.bin')
+        out = {'dir': d, 'path': path, 'mb': a.mb, 'passes': []}
         with open(path, 'wb') as f:
             f.write(os.urandom(size))
             f.flush()
@@ -133,16 +135,14 @@ def main():
         d_hit = out['passes'][-1]['ReadHit'] - before['ReadHit']
         out['delta'] = {'ReadReq': d_req, 'ReadHit': d_hit}
         print('delta over all passes: ReadReq=%+d ReadHit=%+d' % (d_req, d_hit))
-        print('VERDICT: %s' % ('PASS' if d_req > 0 else 'FAIL'))
-        if a.json:
-            with open(a.json, 'w') as f:
-                json.dump(out, f, indent=2)
-        return 0 if d_req > 0 else 1
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    # Global ReadReq can increase even when this probe only read a prefix.
+    complete = all(row['bytes'] == size for row in out['passes'])
+    out['verdict'] = 'PASS' if complete and d_req > 0 else 'FAIL'
+    if a.json:
+        with open(a.json, 'w') as f:
+            json.dump(out, f, indent=2)
+    print('VERDICT: %s' % out['verdict'])
+    return 0 if out['verdict'] == 'PASS' else 1
 
 
 if __name__ == '__main__':

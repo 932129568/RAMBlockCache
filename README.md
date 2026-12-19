@@ -1,18 +1,19 @@
 # RAMBlockCache
 
-**Windows 卷块级 RAM 缓存过滤驱动**（WDM 卷块上层过滤驱动）+ WPF 控制台 + Web 控制台 + CLI + 单文件安装器。
-用内存给磁盘加速：热数据驻留 RAM，读命中免下盘；**默认直写**保数据安全，回写须逐卷显式开启。
+Windows RAM 缓存项目包含 V11 卷过滤器、V12 文件系统过滤器和 V13 Rust 读缓存实验分支。控制台使用 WebView2 和 Rust 桥接。
 
-> 当前状态：**2026-11-06「F1 TinyLFU 准入」批**已签名发布、分发解锁。
-> 已知问题与遗留项见 [KNOWN_ISSUES.md](KNOWN_ISSUES.md)；当前交接见
-> [HANDOVER-CURRENT.md](deliverables/HANDOVER-CURRENT.md)。
-> （历史 64/65 号交接文档不再随仓库分发，见下方说明。）
+## 当前开发进度
 
-> **本仓库自 2026-12-01 起只作源码镜像**：`dist/`、`src/setup/*.exe`、`deliverables/`
-> 下的历史交付物与证据、`docs/` 均不随仓库分发，只保留交接册 / 冻结基线 / 308 号问题清单。
+2026-12-20 的 V13 13.0.0.2 已完成只读缓存引擎接入、用户态并发测试和文件内容回放。驱动尚未签名或加载。普通应用启动收益仍需单独测量。
+
+- [V13 构建、验证记录与 Clash Verge Rev 复现步骤](deliverables/design/v13-rust-core.md)
+- [当前交接](deliverables/HANDOVER-CURRENT.md) 与 [已知问题](KNOWN_ISSUES.md)
+- [语言选型](deliverables/design/language-strategy.md) 与 [真实应用加速路线](deliverables/design/v12-application-acceleration-roadmap.md)
+
+> 本仓库只作源码镜像。历史安装包、签名产物和测试机原始日志保留在本机。
 > 下文「发布基线」的哈希与体积是登记值，对应二进制在本机，不在仓库里。
 
-## 当前发布基线
+## 历史发布基线
 
 | 项 | 值 |
 |---|---|

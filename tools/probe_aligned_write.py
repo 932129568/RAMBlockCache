@@ -86,7 +86,7 @@ def main():
     ap.add_argument("--only", choices=["aligned", "unaligned"], default=None)
     a = ap.parse_args()
     root = "%s:\\rbc-al-%d" % (a.drive.upper(), os.getpid())
-    os.makedirs(root, exist_ok=True)
+    os.makedirs(root, exist_ok=False)
     cases = [("aligned", 8 << 20), ("unaligned", (8 << 20) + 512)]
     if a.only:
         cases = [c for c in cases if c[0] == a.only]
@@ -113,7 +113,7 @@ def main():
             print(json.dumps(row, ensure_ascii=False), flush=True)
             os.unlink(p)
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(root)
     by = {r["case"]: r for r in rows}
     out = {"rows": rows, "VERDICT": "PASS"}
     if "aligned" in by and "unaligned" in by:
@@ -122,6 +122,8 @@ def main():
                               "stale cache view; unaligned length (which invalidates) is correct")
         elif not by["aligned"]["identical"]:
             out["VERDICT"] = "REPRO-partial - aligned write stale, unaligned also stale"
+        elif not by["unaligned"]["identical"]:
+            out["VERDICT"] = "FAIL - unaligned write readback mismatch"
     elif rows and not rows[0]["identical"]:
         out["VERDICT"] = "REPRO - %s case is stale" % rows[0]["case"]
     pj = os.path.join(os.environ.get("TEMP", "."), "rbc_aligned_write.json")

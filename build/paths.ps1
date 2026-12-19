@@ -47,7 +47,7 @@ function Get-Stem([string]$Path) {
 #   Mode=user   : SDK ucrt/um/shared (cl.exe for user-mode exes)
 #   Mode=kernel : WDK km + SDK shared/ucrt (WDM driver)
 function Set-ToolchainEnv([ValidateSet('user', 'kernel', 'minifilter')][string]$Mode) {
-    if ($Mode -eq 'minifilter' -and -not (Test-Path -LiteralPath $Msvc) -and $env:VCToolsInstallDir) {
+    if (-not (Test-Path -LiteralPath $Msvc) -and $env:VCToolsInstallDir) {
         $script:Msvc = $env:VCToolsInstallDir.TrimEnd('\')
     }
     Assert-Path $Msvc 'MSVC root'
@@ -62,9 +62,11 @@ function Set-ToolchainEnv([ValidateSet('user', 'kernel', 'minifilter')][string]$
         $filterKit = $null
         foreach ($candidate in $WinSdk, $Wdk) {
             $km = Join-Path $candidate "Include\$SdkVer\km"
+            $shared = Join-Path $candidate "Include\$SdkVer\shared"
             $lib = Join-Path $candidate "Lib\$SdkVer\km\x64"
             if ((Test-Path -LiteralPath (Join-Path $km 'fltKernel.h')) -and
-                (Test-Path -LiteralPath (Join-Path $km 'fltUserStructures.h')) -and
+                ((Test-Path -LiteralPath (Join-Path $shared 'fltUserStructures.h')) -or
+                 (Test-Path -LiteralPath (Join-Path $km 'fltUserStructures.h'))) -and
                 (Test-Path -LiteralPath (Join-Path $lib 'fltmgr.lib'))) {
                 $filterKit = $candidate
                 break

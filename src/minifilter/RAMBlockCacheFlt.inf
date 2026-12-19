@@ -8,7 +8,7 @@ Signature   = "$Windows NT$"
 Class       = "ActivityMonitor"
 ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
 Provider    = %ProviderString%
-DriverVer   = 12/06/2026,12.0.0.1
+DriverVer   = 12/14/2026,12.0.0.12
 CatalogFile = RAMBlockCacheFlt.cat
 PnpLockdown = 1
 
@@ -43,7 +43,8 @@ AddReg         = MiniFilter.AddRegistry
 
 [MiniFilter.AddRegistry]
 HKR,,"DebugFlags",0x00010001,0x0
-HKR,,"SupportedFeatures",0x00010001,0x3
+; Retain offload-read/write support and opt in to BypassIO (0x8).
+HKR,,"SupportedFeatures",0x00010001,0xB
 HKR,"Instances","DefaultInstance",0x00000000,%DefaultInstance%
 HKR,"Instances\"%Instance1.Name%,"Altitude",0x00000000,%Instance1.Altitude%
 HKR,"Instances\"%Instance1.Name%,"Flags",0x00010001,%Instance1.Flags%

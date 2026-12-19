@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""probe_write_readback_integrity.py — 写后非缓冲读回一致性探测（只读取证工具）
+"""probe_write_readback_integrity.py — 使用自建文件探测写后非缓冲读回一致性
 
 背景（150/N-150-2）：d4 在 2026-11-11 23:01 的一次运行中，8 MiB 随机写 + fsync 后
 两遍 `FILE_FLAG_NO_BUFFERING` 读回**一致地**得到与写入不同的 sha256：
@@ -27,6 +27,7 @@
   reuse 模式下若出现 "CONTENT == PREVIOUS"  → H1（陈旧视图）确认。
   fresh 模式下若出现不一致                  → H2（写坏/写丢）嫌疑，必须人工复核。
   任何不一致 → 工具退出码 2（fail-closed，不给"看起来没问题"的空间）。
+  读写或刷新操作失败 → 工具退出码 1。
 """
 import argparse
 import ctypes
@@ -41,17 +42,27 @@ from ctypes import wintypes
 FILE_FLAG_NO_BUFFERING = 0x20000000
 FILE_FLAG_WRITE_THROUGH = 0x80000000
 GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+CREATE_ALWAYS = 2
 OPEN_EXISTING = 3
 FILE_SHARE_READ = 0x00000001
 FILE_SHARE_WRITE = 0x00000002
+INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 k32.CreateFileW.restype = wintypes.HANDLE
 k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
                             wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
                             wintypes.HANDLE]
+k32.ReadFile.restype = wintypes.BOOL
 k32.ReadFile.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
                          ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+k32.WriteFile.restype = wintypes.BOOL
+k32.WriteFile.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+                          ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+k32.FlushFileBuffers.restype = wintypes.BOOL
+k32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+k32.CloseHandle.restype = wintypes.BOOL
 k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 
@@ -62,7 +73,7 @@ def unbuffered_sha256(path, chunk=1 << 20):
     """
     h = k32.CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         None, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, None)
-    if h == wintypes.HANDLE(-1).value:
+    if h == INVALID_HANDLE_VALUE:
         raise OSError(ctypes.get_last_error(), "CreateFileW failed")
     digest = hashlib.sha256()
     total = 0
@@ -87,28 +98,33 @@ def unbuffered_sha256(path, chunk=1 << 20):
 
 
 def write_pattern(path, data, write_through=False):
-    """写入 + flush + fsync。write_through 用于对照组（绕过可能的缓冲语义）。"""
+    """写入并刷新。write_through 对照组要求使用指定的 Windows 写入模式。"""
     t0 = time.perf_counter()
     if write_through:
-        h = k32.CreateFileW(path, 0x40000000, 0, None, 2,
-                            FILE_FLAG_WRITE_THROUGH, None)   # GENERIC_WRITE, CREATE_ALWAYS
-        if h != wintypes.HANDLE(-1).value:
-            try:
-                written = wintypes.DWORD(0)
-                ok = k32.WriteFile(h, data, len(data), ctypes.byref(written), None)
-                k32.FlushFileBuffers(h)
-                k32.CloseHandle(h)
-                if ok and written.value == len(data):
-                    return (time.perf_counter() - t0) * 1000.0
-            except Exception:
-                try:
-                    k32.CloseHandle(h)
-                except Exception:
-                    pass
-    with open(path, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
+        h = k32.CreateFileW(path, GENERIC_WRITE, 0, None, CREATE_ALWAYS,
+                            FILE_FLAG_WRITE_THROUGH, None)
+        if h == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error(), "CreateFileW failed")
+        try:
+            written = wintypes.DWORD()
+            if not k32.WriteFile(h, data, len(data), ctypes.byref(written), None):
+                raise ctypes.WinError(ctypes.get_last_error(), "WriteFile failed")
+            if written.value != len(data):
+                raise OSError(f"WriteFile short write: {written.value} of {len(data)} bytes")
+            if not k32.FlushFileBuffers(h):
+                raise ctypes.WinError(ctypes.get_last_error(), "FlushFileBuffers failed")
+        except BaseException:
+            k32.CloseHandle(h)
+            raise
+        if not k32.CloseHandle(h):
+            raise ctypes.WinError(ctypes.get_last_error(), "CloseHandle failed")
+    else:
+        with open(path, "wb") as f:
+            written = f.write(data)
+            if written != len(data):
+                raise OSError(f"Buffered short write: {written} of {len(data)} bytes")
+            f.flush()
+            os.fsync(f.fileno())
     return (time.perf_counter() - t0) * 1000.0
 
 
@@ -148,14 +164,18 @@ def main():
     ap.add_argument("--json", default=os.path.join(os.environ.get("TEMP", "."),
                                                    "rbc_int_probe.json"))
     args = ap.parse_args()
+    if args.loops <= 0 or args.size_mb <= 0:
+        ap.error("--loops and --size-mb must be positive")
 
     root = "%s:\\rbc-int-%d" % (args.drive.upper(), os.getpid())
-    os.makedirs(root, exist_ok=True)
+    os.makedirs(root, exist_ok=False)
     size = args.size_mb << 20
     fixed_name = os.path.join(root, "reuse.bin")
     rows = []
     verdict = "PASS"
     prev_sha = None
+    error = None
+    cleanup_error = None
     try:
         for i in range(args.loops):
             data = os.urandom(size)
@@ -174,33 +194,42 @@ def main():
                 "identical": (n == size and sha_r == sha_w),
                 "content_equals_previous": (prev_sha is not None and sha_r == prev_sha),
             }
-            if before and after:
-                row["dReadReq"] = (after.get("ReadReq") or 0) - (before.get("ReadReq") or 0)
-                row["dReadHit"] = (after.get("ReadHit") or 0) - (before.get("ReadHit") or 0)
-                row["dWriteReq"] = (after.get("WriteReq") or 0) - (before.get("WriteReq") or 0)
+            counters = ("ReadReq", "ReadHit", "WriteReq")
+            if before and after and all(
+                type(sample.get(key)) is int and sample[key] >= 0
+                for sample in (before, after) for key in counters
+            ) and all(after[key] >= before[key] for key in counters):
+                for key in counters:
+                    row["d" + key] = after[key] - before[key]
                 row["stats_ok"] = True
             else:
                 # [152/FO5] 计数器不可用**不得静默跳过**：原实现 `if before and after:`
                 # 在 stats_sample() 返回 {} / None 时把整段计数增量悄悄略过，读起来像
                 # "计数正常"，实际是"没测"。现在显式标记 + stderr 告警，汇总里也能看出来。
                 row["stats_ok"] = False
-                print("WARN loop %d: driver counters unavailable (RPC failed or empty data); "
+                print("WARN loop %d: driver counters unavailable, incomplete or reset; "
                       "counter deltas NOT verified for this loop" % i, file=sys.stderr)
             rows.append(row)
             prev_sha = sha_w
             print(json.dumps(row, ensure_ascii=False), flush=True)
+    except OSError as exc:
+        error = str(exc)
+        print(f"ERROR loop {i}: {error}", file=sys.stderr)
     finally:
         try:
-            shutil.rmtree(root, ignore_errors=True)
-        except Exception:
-            pass
+            shutil.rmtree(root)
+        except OSError as exc:
+            cleanup_error = str(exc)
+            print(f"ERROR removing {root}: {exc}", file=sys.stderr)
 
     bad = [r for r in rows if not r["identical"]]
     stale = [r for r in rows if r.get("content_equals_previous")]
-    if bad:
-        verdict = "FAIL"
-    if args.mode == "reuse" and stale and len(stale) == len(bad):
+    if error is not None or cleanup_error is not None:
+        verdict = "ERROR"
+    elif args.mode == "reuse" and stale and len(stale) == len(bad):
         verdict = "FAIL - stale cache view (read returned previous generation content)"
+    elif bad:
+        verdict = "FAIL"
     out = {"drive": args.drive, "mode": args.mode, "loops": args.loops,
            "size_mb": args.size_mb, "write_through": args.write_through,
            "rows": rows, "mismatches": len(bad),
@@ -208,11 +237,17 @@ def main():
            # [152/FO5] 计数增量是否真的被验证过（False = 本轮计数器结论不可用）
            "counters_verified": bool(rows) and all(r.get("stats_ok") for r in rows),
            "VERDICT": verdict}
+    if error is not None:
+        out["error"] = error
+    if cleanup_error is not None:
+        out["cleanup_error"] = cleanup_error
     with open(args.json, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=1)
     print("VERDICT: %s  (mismatch=%d/%d, stale=%d, counters_verified=%s)  json=%s"
           % (verdict, len(bad), len(rows), len(stale),
              out["counters_verified"], args.json))
+    if error is not None or cleanup_error is not None:
+        return 1
     return 0 if verdict == "PASS" else 2
 
 

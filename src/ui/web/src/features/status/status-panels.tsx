@@ -69,7 +69,9 @@ export function BudgetGauge({ stats }: { stats: RbStats }) {
   const budgetMB = stats.EffectiveCacheMB;
   const usedMB = stats.CurBytes / MB;
   const pct = budgetMB > 0 ? Math.min(100, (usedMB / budgetMB) * 100) : null;
-  const pressure = PRESSURE_TEXT[stats.PressureLevel] ?? `未知档位 ${stats.PressureLevel}`;
+  const pressure = stats.PressureLevel === undefined
+    ? '未提供'
+    : PRESSURE_TEXT[stats.PressureLevel] ?? `未知档位 ${stats.PressureLevel}`;
 
   if (pct === null) {
     return (
@@ -119,7 +121,7 @@ export function BudgetGauge({ stats }: { stats: RbStats }) {
 
       <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
         <Fact label="生效上限" value={`${budgetMB} MB`} />
-        <Fact label="动态预算" value={`${stats.DynamicLimitMB} MB`} />
+        <Fact label="动态预算" value={stats.DynamicLimitMB === undefined ? '未提供' : `${stats.DynamicLimitMB} MB`} />
         {/* AvailablePhysMB 只在驱动侧 RbMemAvailableMB() 成功时非 0；
             0 是"未采样"，不是"没有可用内存"，不能显示成 0 MB。 */}
         <Fact

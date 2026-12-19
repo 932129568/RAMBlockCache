@@ -1,11 +1,9 @@
 import { useEffect, useState } from 'react';
-import { motion } from 'motion/react';
 import {
   useChannels,
   type ChannelState,
   type ChannelView,
 } from '@state/trace-store';
-import { DUR, EASE, useMotion } from '@lib/motion';
 
 /**
  * IOCTL 通道健康点阵 —— WPF Controls/IoctlMatrix.cs 的 web 移植。
@@ -80,7 +78,6 @@ const STATE_STYLE: Record<ChannelState, { dot: string; label: string }> = {
  * 不传时组件自己订阅，单独使用时行为不变。
  */
 export default function IoctlMatrix({ items: controlled }: { items?: ChannelView[] } = {}) {
-  const { reduce } = useMotion();
   const subscribed = useChannels(500, controlled === undefined);
   const items = controlled ?? subscribed;
   const [width, setWidth] = useState(0);
@@ -108,27 +105,15 @@ export default function IoctlMatrix({ items: controlled }: { items?: ChannelView
           const st = STATE_STYLE[it.state];
           const limit = it.slo ? SLO_LIMIT[it.slo] : null;
           return (
-            <motion.div
-              key={it.name}
-              /* [A7 2026-11-11] 三处动效：
-                 1. 入场 stagger（点阵按网格顺序浮现，比整块闪现更有"仪表点亮"感）；
-                 2. 状态点颜色变化补过渡 —— 通道从"正常"掉到"偏慢/失败"时，
-                    颜色硬跳会让用户错过这次劣化；现在有 180ms 渐变可被感知；
-                 3. 延迟迷你条宽度用 transition（原本是硬跳，每秒轮询都闪一下）。 */
-              initial={reduce ? false : { opacity: 0, scale: 0.96 }}
-              animate={{ opacity: 1, scale: 1 }}
-              transition={{
-                duration: reduce ? 0 : DUR.base,
-                ease: EASE.decel,
-                delay: reduce ? 0 : Math.min(i * 0.012, 0.2),
-              }}
-              className={['rbc-iom-cell', it.sloBreached ? 'rbc-breach' : ''].filter(Boolean).join(' ')}
+            <div key={it.name}
+              className={['rbc-iom-cell rbc-matrix-enter', it.sloBreached ? 'rbc-breach' : ''].filter(Boolean).join(' ')}
               title={`${st.label}${it.lastMs !== null ? ` · ${it.lastMs}ms` : ''}${
                 it.p95 !== null ? ` · P95 ${it.p95}ms` : ''
               }${limit !== null ? ` · SLO ${limit}ms` : ''}${
                 it.failures > 0 ? ` · 失败 ${it.failures} 次` : ''
               }`}
               style={{
+                animationDelay: `${Math.min(i * 12, 200)}ms`,
                 height: 42,
                 overflow: 'hidden',
                 padding: '3px 0 0 8px',
@@ -204,7 +189,7 @@ export default function IoctlMatrix({ items: controlled }: { items?: ChannelView
                   />
                 )}
               </div>
-            </motion.div>
+            </div>
           );
         })}
       </div>

@@ -7,7 +7,7 @@ namespace rbc {
 
 class DriverBridgeClient {
 public:
-    bool PingHealth(uint32_t timeoutMs = 250);
+    bool PingReady(uint32_t timeoutMs = 250);
     std::string GetStatusJson(uint32_t timeoutMs = 300);
 };
 

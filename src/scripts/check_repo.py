@@ -2,7 +2,8 @@
 """repo 门禁：版本单一源 / 接线表一致性 / 清理项不回流。
 用法: python scripts/check_repo.py   (在仓库根执行亦可，自动定位)
 退出码: 0=PASS, 1=FAIL"""
-import re, sys
+import os, re, sys
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]      # = <repo>/src（定点规则用）
@@ -27,6 +28,7 @@ def rel(p: Path) -> str:
     except ValueError:
         return p.as_posix()
 
+@lru_cache(maxsize=None)
 def read(p: Path) -> str:
     return p.read_text(encoding="utf-8", errors="replace")
 
@@ -40,17 +42,21 @@ def read(p: Path) -> str:
 #   定点规则仍用 ROOT（如 §1 common/version.h、§4 core/cache*.c、§6 common/rb_wiring.h）。
 CODE_TREES = ("src", "build", "tests", "tools")
 
+@lru_cache(maxsize=1)
 def repo_files():
+    # All rules in one gate invocation inspect the same source snapshot.
+    excluded = {".git", "obj", "bin", "node_modules"}
+    extensions = tuple(pattern[1:] for pattern in SRC_EXT)
+    def unavailable(error):
+        fails.append(f"cannot enumerate source tree: {error}")
     out = []
     for tree in CODE_TREES:
         base = REPO / tree
-        if not base.is_dir():
-            continue
-        for ext in SRC_EXT:
-            out += [p for p in base.rglob(ext)
-                    if ".git" not in p.parts and "obj" not in p.parts
-                    and "bin" not in p.parts and "node_modules" not in p.parts]
-    return out
+        for directory, children, files in os.walk(base, onerror=unavailable):
+            children[:] = sorted(d for d in children if d.lower() not in excluded)
+            out.extend(Path(directory) / name for name in sorted(files)
+                       if name.lower().endswith(extensions))
+    return tuple(out)
 
 # ── 1. version.h 单一事实源 ──
 vh = ROOT / "common" / "version.h"
@@ -178,7 +184,6 @@ else:
 #     另外 9 个（test_sparse_miss/test_exclude/test_flushpar/test_tinylfu/
 #     test_a2flush/test_p0evict/test_p0v2/test_discard_clean/test_spinfast）
 #     仍然漏检。改为从 tests/core 动态枚举，新增宿主自动纳入。
-import os
 REPO = ROOT.parent                      # 仓库根（ROOT 指向 src/）
 CORE = REPO / "tests" / "core"
 
@@ -221,8 +226,6 @@ PRE_MODE = "--pre" in sys.argv      # run_all 入口预检：跳过 out 对
 def _pairs():
     for t in TESTS:
         src = CORE / f"{t}.c"
-        if not src.exists():
-            continue
         for art in (f"{t}.obj", f"{t}.exe",
                     f"asan_{t}.exe", f"rel_{t}.exe"):
             yield src, _CORE_OUT / art
@@ -231,9 +234,7 @@ def _pairs():
         if not PRE_MODE:
             for exe, log in ((f"{t}.exe", f"rel_{t}.out"),
                              (f"asan_{t}.exe", f"asan_{t}.out")):
-                e, l = _CORE_OUT / exe, _CORE_OUT / log
-                if e.exists() and l.exists():
-                    yield e, l
+                yield _CORE_OUT / exe, _CORE_OUT / log
     # [162 G-E] 文本包含的测试实现 -> 宿主 TU 的 .obj
     for src, objs in _TEXTUAL:
         for art in objs:
@@ -252,15 +253,25 @@ if not _pairs_materialized and CORE.is_dir() and _CORE_OUT.is_dir():
         f"(CORE={CORE}) — host enumeration drift, rule silently dead"
     )
 
-for src, art in _pairs_materialized:
+@lru_cache(maxsize=None)
+def _mtime(path):
+    # One stat per path. Separate existence checks can hide access errors.
     try:
-        if not art.exists():
-            continue
-        if os.path.getmtime(art) < os.path.getmtime(src) - TOL:
-            fails.append(f"stale artifact: {rel(art)} "
-                         f"早于 {rel(src)}")
-    except OSError:
+        return os.path.getmtime(path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        fails.append(f"freshness: cannot stat {rel(path)}: {error}")
+        return None
+
+for src, art in _pairs_materialized:
+    artifact_time = _mtime(art)
+    if artifact_time is None:
         continue
+    source_time = _mtime(src)
+    if source_time is not None and artifact_time < source_time - TOL:
+        fails.append(f"stale artifact: {rel(art)} "
+                     f"早于 {rel(src)}")
 
 # ── 输出 ──
 print(f"== check_repo ==  root={ROOT}")

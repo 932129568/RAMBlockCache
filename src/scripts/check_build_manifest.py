@@ -36,9 +36,15 @@ except Exception as e:
     sys.exit(1)
 
 tg = m.get("targets", {})
-for req in ("driver", "core", "ctl", "setup", "ui", "web"):
+for req in ("driver", "core", "ctl", "setup", "ui", "web", "app-prewarm"):
     if req not in tg:
         fails.append(f"manifest: missing target '{req}'")
+
+prewarm = tg.get("app-prewarm", {})
+prewarm_sources = sorted(p.name for p in (ROOT / "src/tools/rbprewarm").glob("*.cpp"))
+if (prewarm.get("workDir") != "src/tools/rbprewarm" or not prewarm_sources or
+        sorted(prewarm.get("sources", [])) != prewarm_sources):
+    fails.append("app-prewarm sources do not match the Native Windows launcher directory")
 
 # --- 2. driver sources <-> disk ---------------------------------------------
 drv = tg.get("driver", {})
@@ -303,7 +309,8 @@ for prod_dir in LAYER_ROOTS:
             continue
         try:
             lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
+        except OSError as error:
+            fails.append(f"layering: cannot read {p.relative_to(ROOT).as_posix()}: {error}")
             continue
         layering_scanned += 1
         for lineno, line in enumerate(lines, 1):

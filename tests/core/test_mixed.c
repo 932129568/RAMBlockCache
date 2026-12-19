@@ -9,6 +9,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
+#include <stdlib.h>
+
+static void allocation_failed(const char *resource)
+{
+    fprintf(stderr, "FAIL: %s: %s allocation failed\n", __FILE__, resource);
+    exit(EXIT_FAILURE);
+}
 
 static int wb_no(void *u, rb_u64 fid, rb_u64 off, const void *d, size_t n) {
     (void)u;(void)fid;(void)off;(void)d;(void)n; return 0;
@@ -20,13 +27,16 @@ static rb_engine *mk(void) {
     rb_config c; memset(&c,0,sizeof(c));
     c.max_bytes = 256ull*1024*1024;
     c.writeback = wb_no; c.readback = rb_no; c.block_size = 4096;
-    return rb_engine_create(&c);
+    rb_engine *engine = rb_engine_create(&c);
+    if (!engine) allocation_failed("cache engine");
+    return engine;
 }
 
 int main(void) {
     /* ---- 用例1：非对齐读（512B / 1.5K 跨子块边界）commit 不误标整块 ---- */
     {
         rb_engine *e = mk(); rb_stream *s = rb_stream_create(e, 1);
+        if (!s) allocation_failed("cache stream");
         unsigned char wr[8192], rd[8192]; rb_direct_range miss[8]; int mc=0;
         int r;
         memset(wr, 0xAB, sizeof(wr));
@@ -46,10 +56,11 @@ int main(void) {
     /* ---- 用例2：>128K 大块读写（P1-1：大读也预热） ---- */
     {
         rb_engine *e = mk(); rb_stream *s = rb_stream_create(e, 1);
+        if (!s) allocation_failed("cache stream");
         const size_t BIG = 256*1024;   /* 256K > 128K */
         unsigned char *wr = malloc(BIG), *rd = malloc(BIG);
         rb_direct_range miss[64]; int mc=0; int r;
-        if(!wr||!rd){printf("OOM\n");return 1;}
+        if (!wr || !rd) allocation_failed("test buffers");
         for(size_t i=0;i<BIG;i++) wr[i]=(unsigned char)(i&0xFF);
         r = rb_write(s, 0, wr, BIG, miss, &mc, 64);
         if (r != 0) { printf("FAIL: big write r=%d\n", r); return 1; }
@@ -68,8 +79,10 @@ int main(void) {
     /* ---- 用例3：混合句柄（写后读回校验内容一致） ---- */
     {
         rb_engine *e = mk(); rb_stream *s = rb_stream_create(e, 1);
+        if (!s) allocation_failed("cache stream");
         const size_t SZ = 64*1024;
         unsigned char *wr = malloc(SZ), *rd = malloc(SZ);
+        if (!wr || !rd) allocation_failed("test buffers");
         rb_direct_range miss[32]; int mc=0; int r;
         for(size_t i=0;i<SZ;i++) wr[i]=(unsigned char)((i*7)&0xFF);
         r = rb_write(s, 0, wr, SZ, miss, &mc, 32);

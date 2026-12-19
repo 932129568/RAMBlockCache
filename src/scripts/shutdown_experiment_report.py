@@ -58,11 +58,16 @@ def utc_naive():
 
 
 PS_EVENTS = r'''
-$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [Console]::OutputEncoding
 $start = (Get-Date).AddHours(-12)
-$e = Get-WinEvent -FilterHashtable @{LogName='System'; Id=1074,109,13; StartTime=$start} -ErrorAction SilentlyContinue
+try {
+  $e = Get-WinEvent -FilterHashtable @{LogName='System'; Id=1074,109,13; StartTime=$start}
+} catch {
+  if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound,*') { exit 0 }
+  throw
+}
 foreach ($x in $e) {
   $m = ($x.Message -replace "`r?`n", ' ') -replace '\s+', ' '
   if ($m.Length -gt 300) { $m = $m.Substring(0, 300) }
@@ -118,19 +123,30 @@ def query_events():
     try:
         r = subprocess.run([PWSH, "-NoProfile", "-Command", PS_EVENTS],
                            capture_output=True, text=True, timeout=90,
-                           encoding="utf-8", errors="replace")
+                           encoding="utf-8-sig", errors="strict")
+        tail = ((r.stderr or "").strip().splitlines() or [""])[-1][:160]
+        if r.returncode != 0:
+            return [], "event query failed (exit=%d, stderr=%s)" % (r.returncode, tail)
+        # A missing row could be the nearest matching event. Discard an
+        # incomplete batch rather than attributing a different power action.
         out = []
-        for line in (r.stdout or "").splitlines():
+        for index, line in enumerate((r.stdout or "").split("\n"), 1):
             line = line.strip()
-            if not line.startswith("{"):
+            if not line:
                 continue
             try:
-                out.append(json.loads(line))
+                event = json.loads(line)
             except ValueError:
-                continue
+                return [], "event query invalid JSON at line %d" % index
+            if (not isinstance(event, dict)
+                    or event.get("id") not in (1074, 109, 13)
+                    or parse_local(event.get("local")) is None
+                    or event.get("action") not in ("Reboot", "ShutdownOff", "Hybrid", "Unknown")
+                    or not isinstance(event.get("message"), str)):
+                return [], "event query invalid event at line %d" % index
+            out.append(event)
         if out:
             return out, "event query OK (%d events)" % len(out)
-        tail = ((r.stderr or "").strip().splitlines() or [""])[-1][:160]
         return [], ("event query returned no rows; stderr=%s" % tail)
     except Exception as exc:
         return [], "event query unavailable: %s: %s" % (type(exc).__name__, exc)

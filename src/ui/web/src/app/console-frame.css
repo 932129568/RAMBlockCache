@@ -1,0 +1,204 @@
+.rbc-console {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  color: var(--rbc-text-primary);
+}
+
+.rbc-console-header {
+  z-index: 40;
+  flex: none;
+  border-bottom: 1px solid var(--rbc-border);
+}
+
+.rbc-console-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, max-content);
+  align-items: center;
+  gap: 6px 14px;
+  min-height: 56px;
+  max-width: var(--rbc-canvas-max);
+  margin-inline: auto;
+  padding: 6px clamp(10px, 2vw, 22px);
+}
+
+.rbc-console-bar-hosted {
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, max-content) auto;
+}
+
+.rbc-console-brand, .rbc-console-actions, .rbc-console-connection, .rbc-console-caption {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+}
+
+.rbc-console-brand {
+  gap: 9px;
+}
+
+.rbc-console-brand > svg {
+  flex: none;
+}
+
+.rbc-console-product {
+  overflow-wrap: anywhere;
+  font-size: .925rem;
+  font-weight: 670;
+  letter-spacing: -.025em;
+}
+
+.rbc-console-actions {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.rbc-console-connection {
+  justify-self: end;
+  gap: 8px;
+  max-width: 240px;
+  padding: 5px 10px;
+  border-radius: var(--rbc-radius-pill);
+  font-size: .75rem;
+  overflow-wrap: anywhere;
+}
+
+.rbc-console-connection > :first-child {
+  flex: none;
+}
+
+.rbc-console-caption {
+  justify-self: end;
+}
+
+.rbc-console-workspace {
+  display: grid;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.rbc-console-workspace-nav {
+  grid-template-columns: clamp(148px, 15vw, 200px) minmax(0, 1fr);
+}
+
+.rbc-console-nav {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  min-width: 0;
+  overflow: auto;
+  padding: 18px 10px;
+  border-inline-end: 1px solid var(--rbc-border);
+  background: color-mix(in srgb, var(--rbc-bg-app) 76%, transparent);
+}
+
+.rbc-console-nav > a {
+  flex-shrink: 0;
+}
+
+.rbc-console-main {
+  min-width: 0;
+  overflow: auto;
+}
+
+.rbc-console-content {
+  width: 100%;
+  max-width: var(--rbc-canvas-max);
+  margin-inline: auto;
+  padding: clamp(12px, 2.6vw, 34px);
+}
+
+.rbc-console-skip {
+  position: absolute;
+  inset: 8px auto auto 8px;
+  z-index: 55;
+  padding: 8px 14px;
+  border-radius: var(--rbc-radius-sm);
+  background: var(--rbc-bg-app);
+  color: var(--rbc-text-primary);
+  transform: translateY(calc(-100% - 12px));
+}
+
+.rbc-console-skip:focus {
+  transform: none;
+}
+
+@media (max-width: 850px) {
+  .rbc-console-workspace-nav {
+    grid-template: minmax(0, auto) minmax(0, 1fr) / minmax(0, 1fr);
+  }
+
+  .rbc-console-nav {
+    flex-direction: row;
+    padding: 6px 10px;
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--rbc-border);
+  }
+}
+
+@media (max-width: 620px) {
+  .rbc-console-bar, .rbc-console-bar-hosted {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .rbc-console-bar-hosted .rbc-console-caption {
+    grid-row: 1;
+    grid-column: 2;
+  }
+
+  .rbc-console-connection {
+    justify-self: start;
+  }
+
+  .rbc-console-version {
+    display: none;
+  }
+}
+
+@media (max-height: 430px) {
+  .rbc-console-bar {
+    min-height: 40px;
+  }
+
+  .rbc-console-content {
+    padding-block: 10px;
+  }
+}
+
+@media (forced-colors: active) {
+  .rbc-console-skip {
+    border: 1px solid LinkText;
+  }
+}
+
+.rbc-console-nav .rbc-nav-item[aria-current='page'] {
+  background: var(--rbc-accent-subtle);
+  border-color: var(--rbc-accent-border);
+  color: color-mix(in srgb, var(--rbc-accent) 65%, #07192d);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .rbc-legacy-enter {
+    animation: rbc-console-enter var(--rbc-dur-240) cubic-bezier(0, 0, .2, 1) both;
+  }
+
+  .rbc-alert-enter, .rbc-matrix-enter {
+    animation: rbc-console-enter var(--rbc-dur-180) ease-out both;
+  }
+
+  .rbc-state-indicator {
+    animation: rbc-state-highlight 1.2s ease-in-out 2;
+  }
+}
+
+@keyframes rbc-console-enter {
+  from { opacity: 0; transform: translateY(4px); }
+}
+
+@keyframes rbc-state-highlight {
+  50% { opacity: .55; }
+}

@@ -170,6 +170,20 @@
         ]
       }
     },
+    "app-prewarm": {
+      "kind": "user-exe",
+      "description": "Optional Windows file-range prefetch and application launcher",
+      "workDir": "src/tools/rbprewarm",
+      "outDir": "src/tools/rbprewarm/build",
+      "output": "rbprewarm.exe",
+      "sources": ["main.cpp", "prefetch.cpp"],
+      "compile": {
+        "flags": ["/nologo", "/std:c++20", "/EHsc", "/utf-8", "/O2", "/W4", "/DNOMINMAX", "/DUNICODE", "/D_UNICODE"]
+      },
+      "link": {
+        "libs": ["windowsapp.lib", "kernel32.lib"]
+      }
+    },
     "ctl": {
       "kind": "user-exes",
       "description": "ramboostctl.exe / rbfeatctl.exe - control-plane CLI",
@@ -508,6 +522,21 @@
         "src/driver_bridge_client.cpp"
       ]
     },
+    "v13": {
+      "kind": "rust-coff",
+      "crate": "src/core-rs/src/planner.rs",
+      "filterCrate": "src/core-rs/src/filter.rs",
+      "platform": "src/core-rs/platform.c",
+      "cacheHost": "test_v13_cache",
+      "service": "RAMBlockCacheV13Flt",
+      "testAltitude": "370030.13",
+      "target": "x86_64-pc-windows-msvc",
+      "reference": "src/core/read_plan.c",
+      "abi": ["rb_read_plan_chunk", "rb_read_full_blocks", "rb_read_has_full_block"],
+      "host": "test_v13_plan_diff",
+      "driverVersion": "13.0.0.2",
+      "driverDate": "12/20/2026"
+    },
     "minifilter": {
       "kind": "wdm-driver",
       "description": "RAMBlockCacheFlt.sys - V12 FltMgr Minifilter (FSFilter Activity Monitor)",
@@ -654,7 +683,10 @@
       {
         "name": "test_bigread",
         "file": "tests/core/test_bigread.c",
-        "suite": "regression"
+        "suite": "regression",
+        "defines": [
+          "RB_REFILL_TEST_HOOK"
+        ]
       },
       {
         "name": "test_flush_many",
@@ -707,12 +739,29 @@
         "suite": "regression"
       },
       {
+        "name": "test_v13_cache",
+        "file": "tests/core/test_v13_cache.c",
+        "suite": "qa",
+        "standalone": true
+      },
+      {
+        "name": "test_v13_plan_diff",
+        "file": "tests/core/test_v13_plan_diff.c",
+        "suite": "qa",
+        "standalone": true
+      },
+      {
         "name": "test_sparse_miss",
         "file": "tests/core/test_sparse_miss.c",
         "suite": "regression",
         "extraSources": [
           "src/core/read_plan.c"
         ]
+      },
+      {
+        "name": "test_v12_hot_retention",
+        "file": "tests/core/test_v12_hot_retention.c",
+        "suite": "regression"
       },
       {
         "name": "test_exclude",

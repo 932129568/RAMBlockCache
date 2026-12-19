@@ -119,9 +119,11 @@ def main():
               "  当前可用的盘面真值手段：tools/probe_aligned_write.py（写→读回一致性）。",
               file=sys.stderr)
         return 3
+    if a.loops <= 0 or a.size_mb <= 0:
+        ap.error("--loops and --size-mb must be positive")
 
     root = "%s:\\rbc-attr-%d" % (a.drive.upper(), os.getpid())
-    os.makedirs(root, exist_ok=True)
+    os.makedirs(root, exist_ok=False)
     size = a.size_mb << 20
     rows = []
     try:
@@ -136,13 +138,13 @@ def main():
             del data
             n1, sha_cached, ms1 = unbuffered_sha256(path)
             row = {"loop": i, "sha_write": sha_w, "sha_cached": sha_cached,
-                   "cached_identical": sha_cached == sha_w, "cached_ms": round(ms1, 1)}
+                   "cached_identical": n1 == size and sha_cached == sha_w, "cached_ms": round(ms1, 1)}
             if not a.no_detach:
                 try:
                     set_attach(a.base, a.drive.upper(), False)
                     time.sleep(1.0)
                     n2, sha_disk, ms2 = unbuffered_sha256(path)
-                    row.update({"sha_disk": sha_disk, "disk_identical": sha_disk == sha_w,
+                    row.update({"sha_disk": sha_disk, "disk_identical": n2 == size and sha_disk == sha_w,
                                 "disk_ms": round(ms2, 1)})
                 except Exception as e:
                     # [152/153 A18] detach 失败 ⇒ 后面的"盘面读"其实仍走缓存
@@ -160,6 +162,8 @@ def main():
                 # 最高优先级：没 detach 成功，"盘面读"仍是缓存读 ⇒ 归因无意义
                 row["verdict"] = ("ERR - detach did not happen; 'disk' read still served "
                                   "from cache, attribution INVALID")
+            elif "restore_error" in row:
+                row["verdict"] = "ERR - failed to restore attachment"
             elif row.get("disk_identical") is True and row["cached_identical"] is False:
                 row["verdict"] = "A - stale cache view (disk has new data)"
             elif row.get("disk_identical") is False:
@@ -168,17 +172,13 @@ def main():
                 row["verdict"] = "PASS"
             else:
                 row["verdict"] = "INCONCLUSIVE"
+            os.unlink(path)
             rows.append(row)
             print(json.dumps(row, ensure_ascii=False), flush=True)
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            if "restore_error" in row:
+                break
     finally:
-        try:
-            shutil.rmtree(root, ignore_errors=True)
-        except Exception:
-            pass
+        shutil.rmtree(root)
 
     bad = [r for r in rows if r["verdict"] != "PASS"]
     out = {"drive": a.drive, "rows": rows, "bad": len(bad),

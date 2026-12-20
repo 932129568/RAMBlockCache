@@ -32,6 +32,8 @@ $expected = '634D606569D59F25D863AE156AFC799A218AC7335C306D9CB2C675FFAA4183D0'
 - Rust 只读引擎新增流身份注销和分批回收，预算 128 MiB。C 适配改为私有回填。已通过 Release 和 ASan 两套宿主各 16,000 次并发操作、2,048 次并发关闭、私有交付回归、读规划差分与稀疏读取测试。Rust 工具链在 `%LOCALAPPDATA%/RAMBlockCache-Toolchain/Rust/msvc-1.100.1/bin`。
 - Clash Verge Rev 热启动三路对照为 `V13-ClashVerge/learn4-r1/summary.json`。直接、固定开头 4 MiB、按样本 4 MiB 的首页中位数分别为 856.02、859.61、879.78 ms。三组来宾机读盘中位数相同，未启用默认预读。代理已逐轮恢复并复核。
 
+V12 源码目录中旧 ramblockcacheflt.cat 的 SHA-256 前缀为 f7c66f60。SignTool 确认当前 INF 不在其中，已移至本机 V13-ReadPlanning/retired-shared-name/legacy-f7c66f60.cat 存档。制作 V12 安装包时需用匹配的 SYS 与 INF 重新生成目录并签名。安装器依赖的公开根证书保留。
+
 ### 上一批 13.0.0.2 记录
 
 - 实验包在 `src/minifilter/x64/V13/lab`。独立服务 RAMBlockCacheV13Flt 使用手动挂载。未签名 SYS 25,600 字节，SHA-256 `a7087b1318f478615bcb334a73344b66f79f08c3645f34e517c76c2158f398f2`。此前与 V12 同名的实验输出已移出构建目录。虚拟机 01:53 重启后原服务 RAMBlockCacheFlt 为手动、已停止。

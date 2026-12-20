@@ -1,5 +1,7 @@
 # Inf2Cat 需要 .sys 与 .inf 同目录，但 src/ 下不得入库 .sys（GATE15）
 src/minifilter/RAMBlockCacheFlt.sys
+# Generate a fresh package catalog from the matching INF and SYS.
+/src/minifilter/*.[cC][aA][tT]
 
 # Build artifacts
 *.obj

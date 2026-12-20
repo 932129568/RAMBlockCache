@@ -31,6 +31,7 @@ static BOOLEAN RbFltReadEligible(PRB_FLT_STREAM_CTX sctx, PFILE_OBJECT fileObjec
 #endif
 }
 
+#ifndef RB_V13_LAB
 static PVOID RbFltMapReadBuffer(PFLT_CALLBACK_DATA Data, ULONG Length)
 {
     PMDL mdl = Data->Iopb->Parameters.Read.MdlAddress;
@@ -39,9 +40,15 @@ static PVOID RbFltMapReadBuffer(PFLT_CALLBACK_DATA Data, ULONG Length)
     }
     return MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
 }
+#endif
 
 static VOID RbFltReleaseFill(PRB_FLT_READ_FILL_CTX fill)
 {
+#ifdef RB_V13_LAB
+    /* Covers failures before the swap and draining callbacks. A queued
+       worker receives an empty target, never a live user mapping. */
+    RbReleaseReadTarget(&fill->Target, &g_RbFlt.OwnedPins);
+#endif
     ExFreeToNPagedLookasideList(fill->StageList, fill->TmpBuf);
     InterlockedAdd(&g_RbFlt.FillInFlightBytes, -(LONG)RB_FLT_FASTIO_MAX_LEN);
     FltReleaseContext(fill->StreamCtx);
@@ -130,6 +137,9 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
     ULONG len;
     LONGLONG off;
     PVOID originalBuffer;
+#ifdef RB_V13_LAB
+    RB_READ_TARGET target;
+#endif
     PVOID buffer;
     PVOID stage;
     PNPAGED_LOOKASIDE_LIST stageList;
@@ -181,20 +191,22 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
 
     mdl = Data->Iopb->Parameters.Read.MdlAddress;
     originalBuffer = mdl ? MmGetMdlVirtualAddress(mdl) : Data->Iopb->Parameters.Read.ReadBuffer;
+#ifdef RB_V13_LAB
+    if (((ULONG_PTR)originalBuffer & sctx->AlignmentMask) != 0 ||
+        !RbAcquireReadTarget(&target, mdl, originalBuffer, len,
+            FltGetRequestorProcess(Data) == PsGetCurrentProcess(), &g_RbFlt.OwnedPins)) {
+        RbFltCountAdmission(RbFltDiagReadBuffer);
+        FltReleaseContext(sctx);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    buffer = target.Mapping;
+#else
     if (!originalBuffer || ((ULONG_PTR)originalBuffer & sctx->AlignmentMask) != 0 ||
         (!mdl && !NT_SUCCESS(FltLockUserBuffer(Data)))) {
         RbFltCountAdmission(RbFltDiagReadBuffer);
         FltReleaseContext(sctx);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-#ifdef RB_V13_LAB
-    mdl = Data->Iopb->Parameters.Read.MdlAddress;
-    if (!mdl || mdl->Next) {
-        RbFltCountAdmission(RbFltDiagReadBuffer);
-        FltReleaseContext(sctx);
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-#endif
     buffer = RbFltMapReadBuffer(Data, len);
     if (!buffer) {
         RbFltCountAdmission(RbFltDiagReadBuffer);
@@ -202,10 +214,14 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
+#endif
     stats = &g_RbFlt.CpuSlots[RbFltCpuIdx()];
     InterlockedIncrement64(&stats->ReadRequests);
     if (InterlockedAdd(&g_RbFlt.FillInFlightBytes, (LONG)RB_FLT_FASTIO_MAX_LEN) >
             (LONG)RB_FLT_FILL_POOL_CAP) {
+#ifdef RB_V13_LAB
+        RbReleaseReadTarget(&target, &g_RbFlt.OwnedPins);
+#endif
         InterlockedAdd(&g_RbFlt.FillInFlightBytes, -(LONG)RB_FLT_FASTIO_MAX_LEN);
         FltReleaseContext(sctx);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
@@ -225,6 +241,9 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
         rb_read_try_cache(sctx->Stream, (rb_u64)off, stage, (size_t)len) &&
         RbFltReadEligible(sctx, fileObject)) {
         RtlCopyMemory(buffer, stage, len);
+#ifdef RB_V13_LAB
+        RbReleaseReadTarget(&target, &g_RbFlt.OwnedPins);
+#endif
         ExFreeToNPagedLookasideList(stageList, stage);
         InterlockedAdd(&g_RbFlt.FillInFlightBytes, -(LONG)RB_FLT_FASTIO_MAX_LEN);
         FltReleaseContext(sctx);
@@ -248,6 +267,9 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
         }
     }
     if (!fill) {
+#ifdef RB_V13_LAB
+        RbReleaseReadTarget(&target, &g_RbFlt.OwnedPins);
+#endif
         if (stage) {
             ExFreeToNPagedLookasideList(stageList, stage);
         }
@@ -265,6 +287,7 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
     fill->TmpBuf    = stage;
     fill->StageList = stageList;
 #ifdef RB_V13_LAB
+    fill->Target = target;
     /* The original MDL locks pages, not their contents. Read misses into
        private storage so caller writes can never become cache fills. The
        length is already a sector multiple. Discard partial hit scratch. */
@@ -280,7 +303,6 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
     }
     RtlZeroMemory(stage, len);
     MmBuildMdlForNonPagedPool(mdl);
-    fill->OriginalMapping = buffer;
     /* FltMgr owns the MDL after insertion. We own the stage until delivery
        and (if queued) the final commit have both completed. */
     Data->Iopb->Parameters.Read.ReadBuffer = stage;
@@ -302,9 +324,10 @@ FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostRead(
         /* Completion must deliver actual bytes even after cache revocation,
            low-memory transitions or worker allocation failure. */
         RB_DELIVERY_RESULT result = RbDeliverPrivateRead(
-            fill->OriginalMapping, fill->TmpBuf, fill->ReadLength, Data->IoStatus.Information,
+            fill->Target.Mapping, fill->TmpBuf, fill->ReadLength, Data->IoStatus.Information,
             NT_SUCCESS(Data->IoStatus.Status) && Data->IoStatus.Status != STATUS_REPARSE,
             Data->IoStatus.Status == STATUS_BUFFER_OVERFLOW);
+        RbReleaseReadTarget(&fill->Target, &g_RbFlt.OwnedPins);
         if (result == RbDeliveryInvalid) {
             Data->IoStatus.Status = STATUS_DATA_ERROR;
             Data->IoStatus.Information = 0;

@@ -7,6 +7,89 @@
 #include <process.h>
 #define BLOCK 4096u
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #expr); return 1; } } while (0)
+
+/* Run the production MDL ownership code with deterministic WDK substitutes.
+ * Raised exceptions model a failed user probe without touching user pages. */
+typedef struct MockMdl {
+    struct MockMdl *Next;
+    PVOID address;
+    ULONG length;
+    int locked;
+} *PMDL;
+static struct MockMdl allocated;
+static int fail_at, allocs, locks, unlocks, frees, bad_mdl;
+static PMDL mock_allocate(PVOID address, ULONG length) {
+    if (fail_at == 1) return NULL;
+    ++allocs;
+    allocated.address = address;
+    allocated.length = length;
+    return &allocated;
+}
+static void mock_probe(PMDL m) {
+    if (fail_at == 2) RaiseException(0xE0010001, 0, 0, NULL);
+    if (m != &allocated || m->locked) ++bad_mdl;
+    m->locked = 1;
+    ++locks;
+}
+static void mock_unlock(PMDL m) {
+    if (m != &allocated || !m->locked) ++bad_mdl;
+    m->locked = 0;
+    ++unlocks;
+}
+static void mock_free(PMDL m) {
+    if (m != &allocated || m->locked) ++bad_mdl;
+    ++frees;
+}
+#define IoAllocateMdl(p,n,s,q,i) mock_allocate(p,n)
+#define MmProbeAndLockPages(m,mode,op) mock_probe(m)
+#define MmGetMdlByteCount(m) ((m)->length)
+#define MmGetSystemAddressForMdlSafe(m,p) (fail_at == 3 ? NULL : (m)->address)
+#define MmUnlockPages(m) mock_unlock(m)
+#define IoFreeMdl(m) mock_free(m)
+#include "../../src/minifilter/rb_read_target.h"
+#undef IoAllocateMdl
+#undef MmProbeAndLockPages
+#undef MmGetMdlByteCount
+#undef MmGetSystemAddressForMdlSafe
+#undef MmUnlockPages
+#undef IoFreeMdl
+
+static int check_target(void) {
+    unsigned char user[BLOCK], stage[BLOCK];
+    struct MockMdl original = { NULL, user, BLOCK, 1 };
+    volatile LONG pins = 0;
+    RB_READ_TARGET target;
+    CHECK(!RbAcquireReadTarget(&target, NULL, user, BLOCK, FALSE, &pins));
+    CHECK(!RbAcquireReadTarget(&target, &original, user, BLOCK + 1, TRUE, &pins));
+    original.Next = &original;
+    CHECK(!RbAcquireReadTarget(&target, &original, user, BLOCK, TRUE, &pins));
+    original.Next = NULL;
+    CHECK(RbAcquireReadTarget(&target, &original, user, BLOCK, FALSE, &pins));
+    RbReleaseReadTarget(&target, &pins);
+    CHECK(!allocs && !unlocks && !frees && original.locked);
+    for (fail_at = 1; fail_at <= 3; ++fail_at) {
+        CHECK(!RbAcquireReadTarget(&target, NULL, user, BLOCK, TRUE, &pins));
+        CHECK(!target.Mapping && !target.Owned && !pins);
+        CHECK(locks == unlocks && allocs == frees && !bad_mdl);
+    }
+    CHECK(allocs == 2 && locks == 1);
+    fail_at = 0;
+    memset(stage, 0x42, BLOCK);
+    for (int i = 0; i < 1200; ++i) {
+        CHECK(RbAcquireReadTarget(&target, NULL, user, BLOCK, TRUE, &pins));
+        CHECK(pins == 1 && target.Mapping == user);
+        /* Drain, cancel, partial completion, and successful completion. */
+        if (i % 4 != 0)
+            RbDeliverPrivateRead(target.Mapping, stage, BLOCK, i % 4 == 2 ? 1 : BLOCK, i % 4 != 1, 0);
+        RbReleaseReadTarget(&target, &pins);
+        CHECK(!target.Mapping && !target.Owned && !pins);
+        RbReleaseReadTarget(&target, &pins); /* final fill cleanup */
+        CHECK(locks == unlocks && allocs == frees && !bad_mdl && !pins);
+    }
+    CHECK(locks == 1201 && allocs == 1202);
+    puts("PASS V13 read targets: borrowed, probe faults, map failure, 1200 completions");
+    return 0;
+}
 extern volatile LONG rb_v13_fail_after, rb_v13_allocations;
 extern rb_u64 rb_v13_reclaim(rb_engine *);
 static unsigned char disk[32 * BLOCK], scratch[32 * BLOCK];
@@ -74,6 +157,7 @@ static rb_u64 used(void) {
     return stats.cur_bytes;
 }
 int main(void) {
+    CHECK(check_target() == 0);
     rb_config cfg = {0};
     HANDLE threads[4];
     DWORD code;

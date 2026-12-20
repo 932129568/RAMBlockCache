@@ -8,6 +8,9 @@
 #include <fltKernel.h>
 #include <ntstrsafe.h>
 #include "../core/cache.h"
+#ifdef RB_V13_LAB
+#include "rb_read_target.h"
+#endif
 
 /* Four octets, most significant first. Must match this minifilter's INF. */
 #ifndef RB_FLT_PACKAGE_VERSION
@@ -94,6 +97,7 @@ typedef enum _RB_FLT_ADMISSION_COUNTER {
     RbFltDiagSectionRevoked,
     RbFltDiagStreamsNow,
     RbFltDiagFillBytesNow,
+    RbFltDiagOwnedPinsNow,
 #endif
     RbFltDiagCount
 } RB_FLT_ADMISSION_COUNTER;
@@ -184,7 +188,7 @@ typedef struct _RB_FLT_READ_FILL_CTX {
     ULONG                 FillLength;
     PVOID                 TmpBuf;
 #ifdef RB_V13_LAB
-    PVOID                 OriginalMapping;
+    RB_READ_TARGET        Target;
 #endif
     PNPAGED_LOOKASIDE_LIST StageList;
 } RB_FLT_READ_FILL_CTX, *PRB_FLT_READ_FILL_CTX;
@@ -200,6 +204,7 @@ typedef struct _RB_FLT_GLOB {
     volatile LONG         LowMemActive;
 #ifdef RB_V13_LAB
     BOOLEAN               ReadOnlyVolumeLab;
+    volatile LONG         OwnedPins;
 #endif
     volatile LONG64       Admission[RbFltDiagCount];
     volatile LONG64       L2Promotes;

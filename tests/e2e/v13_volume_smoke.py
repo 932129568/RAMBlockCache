@@ -17,7 +17,9 @@ ADMISSION = ("options", "sections", "filesystem", "name", "metadata", "capacity"
              "basic", "attributes", "standard", "state", "alignment", "volume", "partial",
              "missing_sections", "data_section", "image_section",
              "disk_rejected", "fs_rejected", "readonly_verified", "readonly_data",
-             "section_revoked", "streams_now", "fill_bytes_now")
+             "section_revoked", "streams_now", "fill_bytes_now", "owned_pins_now")
+
+JOURNAL = None
 
 
 def snap(command=1):
@@ -25,7 +27,14 @@ def snap(command=1):
 
 
 def report(**values):
-    print(json.dumps(values), flush=True)
+    line = json.dumps(values)
+    if JOURNAL:
+        # A crash during process teardown can lose the entire PowerShell pipe.
+        # Persist each observation outside the measured interval.
+        JOURNAL.write(line + "\n")
+        JOURNAL.flush()
+        os.fsync(JOURNAL.fileno())
+    print(line, flush=True)
 
 
 CASES = ((65536, 1), (4096, 1), (16384, 2))
@@ -75,6 +84,10 @@ def exercise(root, size, count, workers):
         # Let deferred fills run outside the timed intervals.
         time.sleep(0.12)
         samples.append(snap())
+        gauges = snap(7)
+        report(pass_index=index, block_bytes=size, stats=samples[-1], admission_snapshot=gauges)
+        if gauges["owned_pins_now"]:
+            raise RuntimeError("User MDL still pinned after completed read pass")
 
     # First open after remount must be the measured handle, not a hash pass.
     reads = read_passes(path, "direct", len(data), count, block_bytes=size, workers=workers,
@@ -114,7 +127,8 @@ def writable_control(root):
     report(writable_control=reasons, requests=after["reads"] - before["reads"])
     if (len(rows) != 2 or any(r["sha256"] != hashlib.sha256(data).hexdigest() for r in rows)
             or reasons.get("disk_rejected") != 1 or reasons.get("readonly_verified")
-            or reasons.get("admitted") or before["reads"] != after["reads"]
+            or reasons.get("admitted") or reasons.get("owned_pins_now")
+            or before["reads"] != after["reads"]
             or before["hits"] != after["hits"]):
         raise RuntimeError("Writable volume negative control failed")
     replacement = bytes([0x46]) * len(data)
@@ -126,12 +140,15 @@ def writable_control(root):
 
 
 def drained(stats, gauges):
-    return not (stats["resident"] or stats["dirty"] or gauges["streams_now"] or gauges["fill_bytes_now"])
+    return not (stats["resident"] or stats["dirty"] or gauges["streams_now"]
+                or gauges["fill_bytes_now"] or gauges["owned_pins_now"])
 
 
 def main():
+    global JOURNAL
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--journal", type=Path, help="new local evidence file outside the lab volume")
     phase = parser.add_mutually_exclusive_group()
     phase.add_argument("--prepare", action="store_true", help="write before detaching the new lab VHD")
     phase.add_argument("--writable-control", action="store_true", help="require rejection on writable mount")
@@ -150,13 +167,26 @@ def main():
             writer.fixture(path, data, verify_path=False)
         report(fixtures=len(CASES) + 1)
         return
+    if args.journal:
+        if args.journal.resolve().drive.upper() == root.drive.upper():
+            parser.error("Journal cannot be on the lab volume")
+        JOURNAL = args.journal.open("x", encoding="utf8")
+    try:
+        run_test(root, args.writable_control)
+    finally:
+        if JOURNAL:
+            JOURNAL.close()
+            JOURNAL = None
+
+
+def run_test(root, control):
     cfg = read_v12_snapshot(2, ("version_budget", "block_writeback", "l2_read",
                                 "write_prefetch"), lab_v13=True)
     report(config=cfg)
-    if cfg != dict(version_budget=(128 << 32) | 0x0D000004, block_writeback=4096,
+    if cfg != dict(version_budget=(128 << 32) | 0x0D000005, block_writeback=4096,
                    l2_read=1 << 32, write_prefetch=0):
         raise RuntimeError("Wrong driver build or configuration")
-    if args.writable_control:
+    if control:
         writable_control(root)
         return
     counts = [exercise(root, size, 6, workers) for size, workers in CASES]
@@ -169,6 +199,7 @@ def main():
         final, gauges = snap(), snap(7)
     report(resident_after_close=final["resident"], dirty_after_close=final["dirty"],
            streams_after_close=gauges["streams_now"], fill_after_close=gauges["fill_bytes_now"],
+           owned_pins_after_close=gauges["owned_pins_now"],
            waited_ms=round(1000 * (time.monotonic() - started)))
     if not drained(final, gauges):
         raise RuntimeError("Cache did not drain after all test files closed")

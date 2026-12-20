@@ -1,6 +1,6 @@
 # V13 读缓存与真实应用验证
 
-更新于 2026-12-20。13.0.0.4 是 Windows 11 24H2 及以上的 x64 测试构建，使用实验室签名。仓库只交付源码。旧版 V11 的回写和 L2 不属于这个只读过滤器。
+更新于 2026-12-20。13.0.0.5 是 Windows 11 24H2 及以上的 x64 测试构建，使用实验室签名。仓库只交付源码。旧版 V11 的回写和 L2 不属于这个只读过滤器。
 
 ## 代码与边界
 
@@ -105,7 +105,17 @@ Windows 的 [SECTION_OBJECT_POINTERS](https://learn.microsoft.com/en-us/windows-
 
 已有数据节还要通过 [MmDoesFileHaveUserWritableReferences](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmdoesfilehaveuserwritablereferences) 检查。该检查只能额外拒绝请求。镜像节、缺失节指针仍拒绝。发布上下文后及读取路径重复检查，观察到不允许的状态就永久撤销当前流并使旧代失效。独占、异步、无缓冲、同一文件对象等限制仍然生效。
 
-用 `tests/e2e/Invoke-V13VolumeLab.ps1` 预检，显式 -Run 才装载。首先在可写卷上验证第四个文件确实触发磁盘拒绝且零准入，并覆盖写后重读。再将同一临时 VHDX 只读重挂，验证三种读取每轮完整准入、首轮之后存在命中、逐轮哈希与字节计数正确。最后检查驻留字节、脏字节、活动流和在途填充字节全部归零。每轮耗时为一遍工作负载的用时，排除等待回填的时间。尚未完成实机装载、低内存、竞争失效和 Driver Verifier 验证。勿将实验包覆盖到 V12。
+用 `tests/e2e/Invoke-V13VolumeLab.ps1` 预检，显式 -Run 才装载。首先在可写卷上验证第四个文件确实触发磁盘拒绝且零准入，并覆盖写后重读。再将同一临时 VHDX 只读重挂，验证三种读取每轮完整准入、首轮之后存在命中、逐轮哈希与字节计数正确。最后检查驻留字节、脏字节、活动流和在途填充字节全部归零。每轮耗时为一遍工作负载的用时，排除等待回填的时间。尚未完成全部实机测试、低内存、竞争失效和 Driver Verifier 验证。勿将实验包覆盖到 V12。
+
+### .4 蓝屏与 .5 修正
+
+停止使用 .4。可写卷负对照记录一次拒绝、32 次无上下文、零准入，覆盖写后两种读取正确。只读重挂和手动挂载成功，但 Windows 随后蓝屏重启。只读测量文件为空，无法报告命中或性能。KD 确认退出进程为 python.exe，栈在 nt!MmDeleteProcessAddressSpace，错误 [0x76 PROCESS_HAS_LOCKED_PAGES](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x76--process-has-locked-pages) 的第一参数为零，第三参数为 0x1e0，即 480 个未解锁页。第四参数为零，缺少锁页来源调用栈，不能从该转储直接确定责任驱动。
+
+高风险路径是 .4 在预读回调里通过 [FltLockUserBuffer](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltlockuserbuffer) 生成 MDL 后，又在未命中时替换同一个请求的 MDL。.5 取消这种组合，按以下规则管理生命周期。
+
+- 请求自带的 MDL 只借用，不解锁、不释放。无 MDL 时只在原请求进程中探测用户目标，独立分配 MDL，以写访问在异常处理内调用 [MmProbeAndLockPages](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmprobeandlockpages)。此 MDL 从不插入回调数据。
+- 命中、放弃、映射失败、取消和排空均结束自有锁页。未命中时先交付，再解锁和释放目标，最后才可排队回填。替换到请求中的非分页暂存 MDL 仍由 [FltMgr 管理](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/modifying-parameters)。
+- 由测试宿主注入分配、探测和映射失败，执行 1,200 次模拟交付和清理。宿主不执行内核分页操作。实机测试逐轮同步写入 JSONL 并检查 owned_pins_now，结束还需核对进程退出和系统事件。此计数只覆盖项目自有 MDL，不代表全系统锁页。
 
 ## Clash Verge Rev 预读时机对照
 

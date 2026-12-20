@@ -13,17 +13,18 @@
 
 ## §0 当前工作树（2026-12-20）
 
-当前批次为 V13 13.0.0.4，已构建并使用现有实验室证书签名，尚未实机加载。先读 [验证记录和测试边界](design/v13-rust-core.md)。远程开发分支为 v13-rust-cache。本地保留 main 的原有工作状态，勿覆盖。
+当前批次为 V13 13.0.0.5。已构建、测试签名并通过预检，尚未加载。**停用 .4，测试期间发生 0x76 蓝屏。** 先读 [实机记录和测试边界](design/v13-rust-core.md)。远程开发分支 v13-rust-cache，本地保留 main 原工作状态，勿覆盖。
 
-- .3 在 d0e374e 推送后已于 12:22 重启，确认服务清除。12:41 在 V 盘重挂后复测，三种读取合计 1,200 次均无上下文，三次打开均存在数据节。18 轮哈希及覆盖写后直读和缓冲重读通过，零命中。证据在工具目录 V13-ReadPlanning/live-03-02 下的 measurements.jsonl、result.json、run.log。驱动库与 VHDX 已清除。服务再次 STOPPED、Start=4、DeleteFlag=1，旧 RAMBlockCacheFlt 仍停止。不要手动删键。再次重启需另行确认。
-- 工具目录为 %LOCALAPPDATA%/RAMBlockCache-Toolchain。V13-ReadPlanning/rev04-build.log 记录 .4 未签名 SYS 27,136 字节，SHA-256 4cb8cc315a0d97e429ff54fadbe8555e1eb25f5b838c02dc1716d47e46a43402。rev04-sign.log 记录独立测试包 lab-04-signed 验签，package.json 的 SHA-256 为 0EAD54FF2CB10F9C63928D8157504F43DFE97C5AEF814056CE4513FDBE2D4D70。六项 Release/ASan 宿主、11 项 Python 回归、V12 过滤器合同、构建清单、协议同步及文档编号检查通过。
-- 下一步先执行 `sc.exe query RAMBlockCacheV13Flt`，须为 1060，检查服务键、驱动库均无残留。用 PowerShell 7 进入仓库，运行以下预检。用户在场才能通过 UAC 追加 -Run。只操作新建的临时 NTFS 镜像，禁止挂载 C 盘、替换 .8 或自动重启。若可写卷未拒绝，立即停止。只读卷命中和最终回收均需独立验证。
+- .3 在可写卷重挂后 1,200 次读全部未准入。12:59 已按授权重启，待删除服务清除。13:04 在 V 盘装载 .4，可写负对照零准入，覆盖写后直读与缓冲读通过。只读重挂成功，随后蓝屏，13:05 Windows 自动重启。只读阶段没有可用测量，不能宣称已命中。
+- %LOCALAPPDATA%/RAMBlockCache-Toolchain/V13-ReadPlanning/live-04-01 下保留 run.log、control.jsonl、kd-local.txt、cleanup.log。系统小型转储 122026-9984-01.dmp 显示 python.exe 退出时仍锁 480 页，未记录具体锁页调用栈。已按哈希核对并移除脱机临时 VHDX 与 oem16.inf，未动 .8。服务查询 1060，驱动库无 V13 残留，V 盘不存在，.8 仍停止。未修改启动项或全局跟踪配置。不要再加载 .4。
+- .5 分离用户目标与暂存 MDL，逐轮落盘并检查归零。rev05-build.log 的未签名 SYS 为 27,648 字节，SHA-256 a44da5c106bd9d9dc5c85442ecd8a4746d11e8ffb26530e4decd3520a7efa753。rev05-sign.log 记录独立包 lab-05-signed 验签。Release/ASan 六项宿主、12 项 Python 测试及五项仓库检查通过。需实机确认能否消除蓝屏。
+- 下列命令仅预检。此前蓝屏导致风险变化，重新加载前需确认用户已保存工作并接受再次异常重启的风险。仅新建临时 NTFS 镜像，禁止挂载 C 盘、替换 .8、自动请求重启。完成后须核对控制组、实测组日志、进程退出、服务、驱动库、VHDX 和系统事件。
 
 ```powershell
 $lab = Join-Path $env:LOCALAPPDATA 'RAMBlockCache-Toolchain/V13-ReadPlanning'
-$signed = Join-Path $lab 'lab-04-signed'
-$expected = '0EAD54FF2CB10F9C63928D8157504F43DFE97C5AEF814056CE4513FDBE2D4D70'
-./tests/e2e/Invoke-V13VolumeLab.ps1 -Package $signed -Python (Get-Command python.exe).Source -ExpectedManifest $expected -Audit (Join-Path $lab 'live-04-01')
+$signed = Join-Path $lab 'lab-05-signed'
+$expected = '634D606569D59F25D863AE156AFC799A218AC7335C306D9CB2C675FFAA4183D0'
+./tests/e2e/Invoke-V13VolumeLab.ps1 -Package $signed -Python (Get-Command python.exe).Source -ExpectedManifest $expected -Audit (Join-Path $lab 'live-05-01')
 ```
 
 - Clash Verge Rev 时机对照见 V13-ClashVerge/timing4-r1/summary.json。18 次正式启动，启动前和窗口后提交的首页配对中位差分别为 +47.925、−13.49 ms。后者在窗口至首页阶段为 +12.97 ms，无稳定改善。代理恢复复核通过。驱动停止期间采集，不能归为驱动加速。

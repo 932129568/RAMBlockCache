@@ -1,4 +1,9 @@
+import io
+import json
+import tempfile
 import unittest
+from unittest.mock import patch
+import v13_volume_smoke as smoke
 
 from v13_volume_smoke import check_passes, complete, drained, verify_admission, CASES, LENGTH
 
@@ -8,6 +13,27 @@ def stats(n, hits, size=65536, dirty=0):
 
 
 class Admission(unittest.TestCase):
+    def test_pin_leak_is_logged_before_aborting(self):
+        def read(*args, observe_pass, **kwargs):
+            observe_pass(1)
+            self.fail("must abort on the first nonzero pin sample")
+
+        gauges = dict(owned_pins_now=1)
+        with tempfile.TemporaryFile("w+", encoding="utf8") as journal, \
+                patch.object(smoke, "JOURNAL", journal), \
+                patch.object(smoke, "snap", side_effect=[stats(0, 0), {}, stats(8, 0), gauges]), \
+                patch.object(smoke, "read_passes", read), \
+                patch.object(smoke, "fixture", return_value=(None, b"x")), \
+                patch.object(smoke.time, "sleep"), patch("sys.stdout", io.StringIO()), \
+                patch.object(smoke.os, "fsync", wraps=smoke.os.fsync) as sync:
+            with self.assertRaisesRegex(RuntimeError, "still pinned"):
+                smoke.exercise(None, 65536, 6, 1)
+            sync.assert_called_once_with(journal.fileno())
+            journal.seek(0)
+            row = json.loads(journal.read())
+            self.assertEqual(row["pass_index"], 1)
+            self.assertEqual(row["admission_snapshot"], gauges)
+
     def test_readonly_evidence_is_mandatory(self):
         good = dict(readonly_verified=1, admitted=1, readonly_data=1)
         self.assertTrue(verify_admission(good, True))
@@ -18,7 +44,7 @@ class Admission(unittest.TestCase):
 
     def test_cache_and_contexts_must_all_drain(self):
         stats = dict(resident=0, dirty=0)
-        gauges = dict(streams_now=0, fill_bytes_now=0)
+        gauges = dict(streams_now=0, fill_bytes_now=0, owned_pins_now=0)
         self.assertTrue(drained(stats, gauges))
         for key in stats:
             self.assertFalse(drained(stats | {key: 1}, gauges))

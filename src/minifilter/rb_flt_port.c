@@ -111,6 +111,7 @@ static NTSTATUS FLTAPI RbFltPortMessage(
 #ifdef RB_V13_LAB
         reply.u.Admission[RbFltDiagStreamsNow] = (ULONG64)ReadAcquire(&g_RbFlt.ReadStreams);
         reply.u.Admission[RbFltDiagFillBytesNow] = (ULONG64)ReadAcquire(&g_RbFlt.FillInFlightBytes);
+        reply.u.Admission[RbFltDiagOwnedPinsNow] = (ULONG64)ReadAcquire(&g_RbFlt.OwnedPins);
 #endif
         reply.Status = STATUS_SUCCESS;
         break;

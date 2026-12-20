@@ -47,7 +47,7 @@ function Assert-LabReady {
     if ((Get-FileHash -LiteralPath $manifest).Hash -ne $ExpectedManifest) { throw 'Manifest changed' }
     $m = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
     if ($m.format -ne 'RAMBlockCache-V13-Lab' -or $m.service -ne $service -or
-        $m.version -ne '13.0.0.4' -or !$m.signer) { throw 'Expected the signed V13 lab package' }
+        $m.version -ne '13.0.0.5' -or !$m.signer) { throw 'Expected the signed V13 lab package' }
     foreach ($ext in 'sys','inf','cat') {
         $path = Join-Path $pkg "$service.$ext"
         if ((Get-FileHash -LiteralPath $path).Hash -ne $m.$ext) { throw "$ext changed" }
@@ -149,8 +149,8 @@ try {
     Connect-LabFilter
     $attached = $true
     Assert-LabAttachment
-    Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root,'--writable-control') |
-        Tee-Object -FilePath (Join-Path $Audit 'control.jsonl')
+    Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root,'--writable-control',
+        '--journal',(Join-Path $Audit 'control.jsonl'))
     Invoke-CheckedNative $flt @('detach',$service,$drive)
     $attached = $false
     Dismount-DiskImage -ImagePath $image | Out-Null
@@ -175,8 +175,8 @@ try {
     Connect-LabFilter
     $attached = $true
     Assert-LabAttachment
-    Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root) |
-        Tee-Object -FilePath (Join-Path $Audit 'measurements.jsonl')
+    Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root,
+        '--journal',(Join-Path $Audit 'measurements.jsonl'))
     $passed = $true
 } catch {
     Write-Host $_.Exception.Message $_.ScriptStackTrace

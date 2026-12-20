@@ -10,7 +10,7 @@ use std::path::Path;
 const PAGE: u64 = 4096;
 const BLOCK: u64 = 64 * 1024;
 const MAX_SAMPLE: u64 = 12 << 20;
-const USAGE: &str = "rbc-startup EXE BUDGET_MIB SAMPLE1 [SAMPLE2 ...]";
+const USAGE: &str = "rbc-startup EXE BUDGET_MIB [--max-ranges N] [--holdout FILE] SAMPLE1 [SAMPLE2 ...]";
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -168,8 +168,56 @@ fn merge(blocks: &mut [u64], end: u64) -> Vec<(u64, u64)> {
     ranges
 }
 
+// Best total score under both budgets. "ending" requires the current block;
+// "best" allows skipping it. A missing block always breaks a run. Keep only
+// one score row and two decisions per state for reconstructing the plan.
+fn compact(weights: &[u64], blocks: usize, runs: usize) -> Option<Vec<u64>> {
+    let active: Vec<_> = weights.iter().copied().enumerate().filter(|&(_, w)| w > 0).collect();
+    let blocks = blocks.min(active.len());
+    let runs = runs.min(blocks);
+    let width = runs + 1;
+    let row = (blocks + 1).checked_mul(width)?;
+    let states = active.len().checked_mul(row)?;
+    if runs == 0 || states > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut trace = vec![0u8; states];
+    let mut best = vec![0u64; row];
+    let mut ending = vec![0u64; row];
+    for (i, &(block, weight)) in active.iter().enumerate() {
+        let adjacent = i > 0 && active[i - 1].0 + 1 == block;
+        for k in (1..=blocks).rev() {
+            for r in 1..=runs {
+                let cell = k * width + r;
+                let start = best[cell - width - 1];
+                let extend = if adjacent { ending[cell - width] } else { 0 };
+                ending[cell] = weight + start.max(extend);
+                let take = ending[cell] > best[cell];
+                if take {
+                    best[cell] = ending[cell];
+                }
+                trace[i * row + cell] = u8::from(take) | (u8::from(extend > start) << 1);
+            }
+        }
+    }
+    let (mut k, mut r, mut required) = (blocks, runs, false);
+    let mut selected = Vec::new();
+    for i in (0..active.len()).rev() {
+        if k == 0 || r == 0 { break; }
+        let action = trace[i * row + k * width + r];
+        if required || action & 1 != 0 {
+            selected.push(active[i].0 as u64 * BLOCK);
+            required = action & 2 != 0;
+            if !required { r -= 1; }
+            k -= 1;
+        }
+    }
+    Some(selected)
+}
+
 fn plan(image: &Image, counts: &[u8], budget: u64, max_ranges: usize) -> io::Result<Vec<(u64, u64)>> {
-    let mut ranked: Vec<_> = scores(image, counts).into_iter().enumerate()
+    let weights = scores(image, counts);
+    let mut ranked: Vec<_> = weights.iter().copied().enumerate()
         .filter(|&(_, weight)| weight > 0)
         .map(|(block, weight)| (Reverse(weight), block as u64 * BLOCK))
         .collect();
@@ -179,11 +227,19 @@ fn plan(image: &Image, counts: &[u8], budget: u64, max_ranges: usize) -> io::Res
         return Err(invalid("no usable file-backed pages or insufficient request space"));
     }
     let end = image.spans.iter().map(|s| s.raw + s.len).max().unwrap_or(0);
+    let mut try_compact = true;
     loop {
         let mut chosen: Vec<_> = ranked.iter().map(|&(_, offset)| offset).collect();
         let ranges = merge(&mut chosen, end);
         if ranges.len() <= max_ranges {
             return Ok(ranges);
+        }
+        if try_compact {
+            if let Some(mut blocks) = compact(&weights, ranked.len(), max_ranges) {
+                return Ok(merge(&mut blocks, end));
+            }
+            // Large images keep the bounded ranked fallback.
+            try_compact = false;
         }
         // Removing one block can eliminate at most one range. Drop the
         // lowest-scoring candidates without bridging unsampled holes.
@@ -199,11 +255,51 @@ fn regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+fn read_sample(path: &Path, image: &Image, counts: &mut [u8]) -> io::Result<()> {
+    let mut text = String::new();
+    regular(path)?.take(MAX_SAMPLE + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_SAMPLE {
+        return Err(invalid("oversized page sample"));
+    }
+    observe(&text, image.image_size, counts)
+}
+
+// With one vote per held-out page, scores equal resident file-backed
+// bytes. Plans start on block boundaries and clip only the last block.
+fn coverage(image: &Image, held: &[u8], ranges: &[(u64, u64)]) -> (u64, u64) {
+    let bytes = scores(image, held);
+    let total = bytes.iter().sum();
+    let covered = ranges.iter().map(|&(offset, len)| {
+        let first = (offset / BLOCK) as usize;
+        let end = ((offset + len).div_ceil(BLOCK)) as usize;
+        bytes[first..end].iter().sum::<u64>()
+    }).sum();
+    (covered, total)
+}
+
 fn main() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let exe = args.next().ok_or_else(|| invalid(USAGE))?;
     let mib = args.next().and_then(|s| s.into_string().ok()).ok_or_else(|| invalid(USAGE))?;
     let mib = decimal(&mib)?;
+    let mut args = args.collect::<Vec<_>>().into_iter();
+    let range_limit = if args.as_slice().first().is_some_and(|a| a == "--max-ranges") {
+        args.next();
+        let n = args.next().and_then(|s| s.into_string().ok()).ok_or_else(|| invalid(USAGE))?;
+        let limit = decimal(&n)?;
+        if !(1..=1024).contains(&limit) {
+            return Err(invalid("expected 1..1024 ranges"));
+        }
+        limit as usize
+    } else {
+        usize::MAX
+    };
+    let holdout = if args.as_slice().first().is_some_and(|a| a == "--holdout") {
+        args.next();
+        Some(std::fs::canonicalize(args.next().ok_or_else(|| invalid(USAGE))?)?)
+    } else {
+        None
+    };
     let samples = args.len();
     if !(1..=64).contains(&mib) || !(1..=64).contains(&samples) {
         return Err(invalid("expected 1..64 MiB and 1..64 samples"));
@@ -212,23 +308,30 @@ fn main() -> io::Result<()> {
     let image = parse_image(regular(&path)?)?;
     let mut counts = vec![0; image.image_size.div_ceil(PAGE) as usize];
     for sample in args {
-        let mut text = String::new();
-        regular(Path::new(&sample))?.take(MAX_SAMPLE + 1).read_to_string(&mut text)?;
-        if text.len() as u64 > MAX_SAMPLE {
-            return Err(invalid("oversized page sample"));
+        if let Some(test) = &holdout {
+            if std::fs::canonicalize(&sample)? == *test {
+                return Err(invalid("holdout cannot also be a training sample"));
+            }
         }
-        observe(&text, image.image_size, &mut counts)?;
+        read_sample(Path::new(&sample), &image, &mut counts)?;
     }
     // Allow six bytes per UTF-16 unit for an escaped absolute path, 128
     // bytes for worker envelope and 28 per pair including separators.
     let path_len = path.to_string_lossy().encode_utf16().count();
     let max_ranges = (16384usize - 128).saturating_sub(path_len.saturating_mul(6)) / 28;
-    let ranges = plan(&image, &counts, mib << 20, max_ranges)?;
+    let ranges = plan(&image, &counts, mib << 20, max_ranges.min(range_limit))?;
     let requested: u64 = ranges.iter().map(|&(_, len)| len).sum();
     let pairs = ranges.iter().map(|(off, len)| format!("[{off},{len}]"))
         .collect::<Vec<_>>().join(",");
-    println!(r#"{{"pack_length":{},"ranges":[{}],"requested_bytes":{},"sample_count":{}}}"#,
-        image.file_size, pairs, requested, samples);
+    let mut extra = String::new();
+    if let Some(test) = holdout {
+        let mut held = vec![0; counts.len()];
+        read_sample(&test, &image, &mut held)?;
+        let (covered, total) = coverage(&image, &held, &ranges);
+        extra = format!(r#","holdout_covered_bytes":{covered},"holdout_file_bytes":{total}"#);
+    }
+    println!(r#"{{"pack_length":{},"ranges":[{}],"requested_bytes":{},"sample_count":{}{}}}"#,
+        image.file_size, pairs, requested, samples, extra);
     Ok(())
 }
 
@@ -259,6 +362,8 @@ mod tests {
         let mut counts = [0; 64];
         observe("262144\r\n16 33 34\r\n", image.image_size, &mut counts).unwrap();
         assert_eq!(scores(&image, &counts), vec![3584, 512, 0]);
+        assert_eq!(coverage(&image, &counts, &[(0, BLOCK)]), (3584, 4096));
+        assert_eq!(coverage(&image, &counts, &[(BLOCK, BLOCK + 512)]), (512, 4096));
         assert_eq!(plan(&image, &counts, BLOCK, 1).unwrap(), vec![(0, BLOCK)]);
         counts[32] = 1;
         assert_eq!(plan(&image, &counts, 3 * BLOCK, 1).unwrap(), vec![(0, 2 * BLOCK + 512)]);
@@ -276,6 +381,34 @@ mod tests {
         assert_eq!(plan(&image, &counts, 2 * BLOCK, 4).unwrap(),
             vec![(2 * BLOCK, BLOCK), (4 * BLOCK, BLOCK)]);
         assert!(plan(&image, &[0; 80], BLOCK, 1).is_err());
+    }
+
+    #[test]
+    fn contiguous_ranges_match_exhaustive_selection() {
+        // Isolated top-scoring pages compete with a dense cluster.
+        for weights in [[9, 0, 7, 7, 6, 0, 10], [1, 1, 0, 0, 1, 1, 1], [6, 4, 8, 2, 9, 6, 3]] {
+            for blocks in 1..=7 {
+                for runs in 1..=blocks {
+                    let selected = compact(&weights, blocks, runs).unwrap();
+                    let mut chosen = selected.clone();
+                    assert!(merge(&mut chosen, 7 * BLOCK).len() <= runs);
+                    assert!(chosen.len() <= blocks && chosen.windows(2).all(|p| p[0] < p[1]));
+                    let actual: u64 = chosen.iter().map(|off| weights[(off / BLOCK) as usize]).sum();
+                    let mut optimal = 0;
+                    for mask in 0..128u32 {
+                        if mask.count_ones() as usize > blocks ||
+                            (mask & !(mask << 1)).count_ones() as usize > runs {
+                            continue;
+                        }
+                        let picked = weights.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0);
+                        if picked.clone().any(|(_, &w)| w == 0) { continue; }
+                        optimal = optimal.max(picked.map(|(_, &w)| w).sum::<u64>());
+                    }
+                    assert_eq!(actual, optimal);
+                }
+            }
+        }
+        assert!(compact(&vec![1; 4096], 1024, 128).is_none());
     }
 
     #[test]

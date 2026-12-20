@@ -2,11 +2,23 @@ import itertools
 import json
 import unittest
 from collections import Counter
-from v13_startup_trials import (DIRECT, PREFIX, LEARNED, DEFERRED, METRICS, DETAIL, order,
+from v13_startup_trials import (DIRECT, PREFIX, LEARNED, DEFERRED, COMPACT, METRICS, DETAIL, order,
                                 summarize, verify_response, worker_request)
 
 
 class Trials(unittest.TestCase):
+    def test_compact_control(self):
+        orders = [order(i, True, compact=True) for i in range(6)]
+        self.assertEqual(set(orders), set(itertools.permutations([DIRECT, LEARNED, COMPACT])))
+        rows = [dict(group=i+1, mode=arm, **dict.fromkeys(METRICS, 1))
+                for i, arms in enumerate(orders) for arm in arms]
+        report = summarize(rows, 6, True, compact=True)
+        self.assertIn("compact_minus_direct", report["metrics"]["ui_ms"]["paired"])
+        with self.assertRaises(ValueError):
+            order(0, False, compact=True)
+        with self.assertRaises(ValueError):
+            summarize(rows, 6, True)
+
     def test_balanced(self):
         orders = [order(i, True) for i in range(6)]
         self.assertEqual(set(orders), set(itertools.permutations([DIRECT, PREFIX, LEARNED])))

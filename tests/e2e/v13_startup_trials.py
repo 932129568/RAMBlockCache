@@ -8,6 +8,7 @@ DIRECT = "direct"
 PREFIX = "prefetch"
 LEARNED = "learned"
 DEFERRED = "after_window"
+COMPACT = "compact"
 # Include both rotations and reversed rotations. Each mode visits each
 # position twice, with each possible within-group predecessor equally often.
 ORDERS = (
@@ -23,11 +24,15 @@ DETAIL = ("resume_ms", "resume_to_window_ms", "window_to_ui_ms", "job_cpu_ms",
           "job_processes", "job_faults", "job_read_transfer", "job_read_ops")
 
 
-def order(group, learned, deferred=False):
+def order(group, learned, deferred=False, compact=False):
+    if compact and not learned:
+        raise ValueError("Compact trials require an unrestricted learned control")
     if learned and deferred:
         raise ValueError("Choose a single third arm")
     if learned or deferred:
         arms = ORDERS[group % len(ORDERS)]
+        if compact:
+            return tuple(COMPACT if a == PREFIX else a for a in arms)
         return tuple(DEFERRED if a == LEARNED else a for a in arms) if deferred else arms
     return (DIRECT, PREFIX) if group % 2 == 0 else (PREFIX, DIRECT)
 
@@ -74,14 +79,14 @@ def verify_response(response, requested):
         raise RuntimeError(f"Worker did not submit the planned mapped ranges: {response}")
 
 
-def summarize(rows, groups, learned, deferred=False):
+def summarize(rows, groups, learned, deferred=False, compact=False):
     """Abort on missing samples. Deltas are paired within the same group."""
     measured = [r for r in rows if r["mode"] not in ("init", "train")]
-    expected = [(n + 1, arm) for n in range(groups) for arm in order(n, learned, deferred)]
+    expected = [(n + 1, arm) for n in range(groups) for arm in order(n, learned, deferred, compact)]
     if not groups or [(r["group"], r["mode"]) for r in measured] != expected:
         raise ValueError("Incomplete, reordered or duplicate trials")
     slots = {(r["group"], r["mode"]): r for r in measured}
-    arms = order(0, learned, deferred)
+    arms = order(0, learned, deferred, compact)
     metrics = {}
     detailed = any(k in r for r in measured for k in DETAIL)
     if detailed and not all(k in r for r in measured for k in DETAIL):

@@ -28,6 +28,7 @@ $expected = '634D606569D59F25D863AE156AFC799A218AC7335C306D9CB2C675FFAA4183D0'
 ./tests/e2e/Invoke-V13VolumeLab.ps1 -Package $signed -Python (Get-Command python.exe).Source -ExpectedManifest $expected -Audit (Join-Path $lab 'live-05-02') -Compare
 ```
 
+- Clash Verge Rev 分段对照见 V13-ClashVerge/compact16-r1/summary.json。4 MiB 原方案 35 段和限制 16 段相对直接启动的首页配对中位差为 +5.640、−11.725 ms，均仅 3/6 更快。来宾机读取中位数均为 752,128 字节、28 次。未加载驱动，代理复核通过。Rust 新增 --max-ranges 与 --holdout，4 项规划器测试、14 项 Python 回归、五项仓库检查通过，18 个留一结果与独立计算一致。保持默认直接启动。
 - Clash Verge Rev 时机对照见 V13-ClashVerge/timing4-r1/summary.json。18 次正式启动，启动前和窗口后提交的首页配对中位差分别为 +47.925、−13.49 ms。后者在窗口至首页阶段为 +12.97 ms，无稳定改善。代理恢复复核通过。驱动停止期间采集，不能归为驱动加速。
 - Rust 只读引擎新增流身份注销和分批回收，预算 128 MiB。C 适配改为私有回填。已通过 Release 和 ASan 两套宿主各 16,000 次并发操作、2,048 次并发关闭、私有交付回归、读规划差分与稀疏读取测试。Rust 工具链在 `%LOCALAPPDATA%/RAMBlockCache-Toolchain/Rust/msvc-1.100.1/bin`。
 - Clash Verge Rev 热启动三路对照为 `V13-ClashVerge/learn4-r1/summary.json`。直接、固定开头 4 MiB、按样本 4 MiB 的首页中位数分别为 856.02、859.61、879.78 ms。三组来宾机读盘中位数相同，未启用默认预读。代理已逐轮恢复并复核。

@@ -15,7 +15,7 @@ import winreg
 import _winapi
 
 from v13_launch_metrics import GuestDisk, capture_image_pages, job_metrics
-from v13_startup_trials import (DEFERRED, LEARNED, PREFIX, file_identity, order, summarize,
+from v13_startup_trials import (COMPACT, DEFERRED, LEARNED, PREFIX, file_identity, order, summarize,
                                 verify_response, worker_request)
 
 APP_ID = "io.github.clash-verge-rev.clash-verge-rev"
@@ -233,6 +233,7 @@ def main():
     parser.add_argument("--mib", type=int, default=16, choices=range(1, 65))
     third = parser.add_mutually_exclusive_group()
     third.add_argument("--planner", type=Path, help="rbc-startup.exe to learn image ranges")
+    parser.add_argument("--max-ranges", type=int, help="compare direct, unrestricted and capped learned plans")
     third.add_argument("--after-window", action="store_true",
                        help="Compare the same prefix submitted before launch and after first window")
     parser.add_argument("--restore-proxy", action="store_true",
@@ -240,6 +241,8 @@ def main():
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     planner = args.planner.resolve(strict=True) if args.planner else None
+    if args.max_ranges is not None and (not planner or not 1 <= args.max_ranges <= 1024):
+        parser.error("--max-ranges requires --planner and a value from 1 to 1024")
     if (planner or args.after_window) and (not args.pairs or args.pairs % 6):
         parser.error("Use 6, 12 or 18 matched groups for three-way tests (--pairs)")
     identity = file_identity(exe)
@@ -293,23 +296,31 @@ def main():
                 samples = [out / f"sample-{i}.txt" for i in range(1, 4)]
                 for sample in samples:
                     measure("train", sample=sample)
-                raw = sp.check_output([str(planner), str(exe), str(args.mib), *map(str, samples)],
-                                      timeout=20, creationflags=sp.CREATE_NO_WINDOW)
-                plan = json.loads(raw)
-                if plan.get("sample_count") != len(samples):
-                    raise RuntimeError("Planner did not use all training samples")
-                requests[LEARNED] = worker_request(exe, identity[2], budget, plan)
-                (out / "ranges.json").write_bytes(raw)
-                print(f"Learned {len(plan['ranges'])} ranges, {requests[LEARNED][1]} bytes", flush=True)
+                plans = [(LEARNED, [], "ranges.json")]
+                if args.max_ranges:
+                    plans.append((COMPACT, ["--max-ranges", str(args.max_ranges)], "compact.json"))
+                for arm, limit, name in plans:
+                    raw = sp.check_output([str(planner), str(exe), str(args.mib), *limit, *map(str, samples)],
+                                          timeout=20, creationflags=sp.CREATE_NO_WINDOW)
+                    plan = json.loads(raw)
+                    if plan.get("sample_count") != len(samples):
+                        raise RuntimeError("Planner did not use all training samples")
+                    requests[arm] = worker_request(exe, identity[2], budget, plan)
+                    if arm == COMPACT and len(plan["ranges"]) > args.max_ranges:
+                        raise RuntimeError("Planner exceeded the range limit")
+                    (out / name).write_bytes(raw)
+                    print(f"{arm}: {len(plan['ranges'])} ranges, {requests[arm][1]} bytes", flush=True)
             for i in range(args.pairs):
-                for mode in order(i, planner is not None, args.after_window):
+                for mode in order(i, planner is not None, args.after_window, bool(args.max_ranges)):
                     measure(mode, group=i+1)
     finally:
         roaming.rename(out / "roaming")
         if local.exists():
             local.rename(out / "local")
     if args.pairs:
-        report = summarize(results, args.pairs, planner is not None, args.after_window)
+        report = summarize(results, args.pairs, planner is not None, args.after_window, bool(args.max_ranges))
+        if args.max_ranges:
+            report["max_ranges"] = args.max_ranges
         report["budget_bytes"] = budget
         report["exe_identity"] = identity
         (out / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf8")

@@ -50,6 +50,49 @@ python -B tests/e2e/native_app_prewarm.py src/tools/rbprewarm/build/rbprewarm.ex
 
 本机开启三项可选夹具后 20 项测试全部通过。Windows tar 在同路径、同大小、同修改时间的 ZIP 替换前后均提取出正确内容。对照另用 Clash Verge Rev 2.6.0 已验证身份的 EXE 和 16 段计划，向同一工作进程连续提交三次。默认三次各请求 4 MiB，启用 2 秒窗口后三次依次请求 4、0、0 MiB。这一实验没有启动 Clash，也未测量来宾磁盘或宿主机实际读取。
 
+## 普通用户启动器接入
+
+`src/scripts/rbc_prewarm.py` 为现有 Python 启动器提供常驻客户端。用可信的本地程序绝对路径在启动器初始化时创建一次上下文。用户选择文件时调用 submit，随即由原应用打开。不要把等待回执放在启动之前。示例假定当前目录为仓库根目录，应用已经取得本地 ZIP 文件路径和成员名。
+
+```python
+from pathlib import Path
+import os
+import subprocess
+import sys
+from src.scripts.rbc_prewarm import ResidentPrewarm
+
+worker = Path("src/tools/rbprewarm/build/rbprewarm.exe").resolve()
+tar = Path(os.environ["SystemRoot"]) / "System32/tar.exe"
+with ResidentPrewarm(worker, budget_mib=4, coalesce_ms=2000) as client:
+    for archive, member in user_selections:
+        hint = client.submit(archive)
+        subprocess.run([tar, "-xOf", archive, member], check=True)
+        if hint.done():
+            print(hint.result(), file=sys.stderr)
+```
+
+可选 `submit(path, size=文件长度, ranges=[[偏移, 长度], ...])` 使用范围计划。路径、普通文件和范围由本机 worker 验证。仅允许一个在途提示，繁忙或子进程不可用时直接返回已跳过的 Future。客户端不启动目标应用，不注册服务，不监听网络。退出上下文只结束自己的 worker。首次建立上下文会等待握手，按需为每个文件新建进程的开销未纳入以下比较。
+
+### Windows tar 首次打开和重开
+
+2026-12-20，V12 与 V13 均停止。每种格式创建 12 个独立 ZIP，使用无缓冲直写，首次计时前不读取其内容。先在另一个文件上初始化应用与工作进程。每种格式六对，交替先测直接打开和先测并行预读。每次首次打开后立即重开同一文件。每个成员输出 4,194,182 字节，计时从提交提示前至 tar.exe 退出且完整接收标准输出。48 次正式提取均通过 SHA-256 校验。磁盘计数涵盖整台来宾机，采到提示回执后为止。未清空缓存，无法确认宿主缓存状态。
+
+| ZIP 输入 | 直接首次打开中位 ms | 并行首次打开中位 ms | 配对中位差 ms | 配对中位降幅 | 首次读盘次数中位 | 更快对数 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 MiB 存储 | 79.921 | 66.869 | −12.355 | 15.81% | 36 → 6 | 6/6 |
+| 2 MiB Deflate | 74.615 | 66.655 | −7.504 | 10.12% | 19 → 4 | 6/6 |
+
+降幅在每对内先除以直接打开用时，再取中位数。两种格式的首次读盘字节数均与输入大小一致。重开两组均无来宾磁盘读取，预读组 12 次均合并提示，耗时配对中位差 −0.063、−0.588 ms，分别 3/6 和 4/6 更快。仅支持这两个受控首次打开负载。此处为按应用请求触发的用户态效果，不能外推到系统透明加速或 Clash 的首页时间。
+
+```powershell
+$lab = Join-Path $env:LOCALAPPDATA 'RAMBlockCache-Toolchain/V13-ReadPlanning'
+$worker = 'src/tools/rbprewarm/build/rbprewarm.exe'
+python -B tests/e2e/v13_resident_tar.py $worker "$lab/new-stored"
+python -B tests/e2e/v13_resident_tar.py $worker "$lab/new-deflate" --deflate
+```
+
+每次使用不存在的输出目录。脚本保留 runs.jsonl 和 summary.json，自动移除临时归档。压缩样本使用可重复生成的随机前缀、零填充和 ZIP 注释对齐，按不同格式分别比较。启用真实低内存回退时会停止试验，避免把未提交的预读算作处理组。
+
 ## 文件内容回放
 
 输入取自 [Clash Verge Rev 2.6.0 官方发布包](https://github.com/clash-verge-rev/clash-verge-rev/releases/tag/v2.6.0)，x64 安装包 SHA-256 为 `11c0acb973993910d49c85a6f8d3039372f4c88ddb64417005afc056656e93c0`。解包后两个文件分别测试。程序把文件读入一次，按 4 KiB 完整块模拟两遍顺序读。第一遍均为零命中，表中是第二遍逐字节验证通过的块数。

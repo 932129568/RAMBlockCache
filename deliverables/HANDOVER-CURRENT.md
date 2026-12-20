@@ -22,7 +22,8 @@
 - 17:03 经授权重启，服务已清除。17:19 至 17:20 使用原签名包在全新 128 MiB 临时 NTFS 卷上运行 -Compare -IncludeTar。证据 live-05-02。可写对照 32 次旁路，只读初验 1,007/1,200 命中，3,775 ms 回收。四对同卷比较另计，挂载组 4,010/4,800 命中，未挂载组计数无变化。Windows tar 的 8 次解压内容全部正确，挂载组累计 options 6、flags 48、准入读和命中均为零。原始日志重算与 pairs.json 完全一致。
 - 17:20 核对 passed=true、cleanup=false。脚本退出 1，安装器未要求重启。V13 已卸载，临时盘、盘符及驱动库包均已移除，服务仍 STOPPED、Start=4、DeleteFlag=1。V12 .8 仍停止。期间系统事件 41、1001、6008、1074 均为零。保留现场，勿强删注册表键。重新启动需用户另行授权。下一次装载前须确认服务查询返回 1060，使用新审计目录。禁止挂载 C 盘或替换 .8。
 - 17:31 用户态 rbprewarm 增加可选 coalesce_ms 与内存不足回退，不改默认请求。app-prewarm 构建成功，EXE SHA-256 4f4d6a94545f0e315c4e690281932244f9fa7c83de40ff10f739669f451c653a。开启 RBC_TEST_SPARSE_PREFETCH、RBC_TEST_COMPRESSED_PREFETCH、RBC_TEST_LARGE_PREFETCH 后 20 项原生测试通过。V13-ClashVerge/worker-coalesce-01.json 记录 16 段计划三次连续提示从总计 12 MiB 减至 4 MiB，未测物理读盘，未启动应用，未测试真实低内存状态。
-- 下一步定位 Clash Verge Rev 实际读盘路径。启动日志新增 main_pid，旧日志缺该字段无法与进程树配对。v13_startup_trace.py 按启动区间区分文件类别及边界读。18 项 Python 回归通过，使用过往 tar 轨迹 29 条真实读记录和模拟启动区间验证格式，未据此报告 Clash 数据。新录制需 Windows UAC，仅提升记录器权限。详情见 [按文件核对启动读盘](design/v13-rust-core.md#按文件核对启动读盘)。不要把 ETL 或用户配置提交到仓库。
+- 17:43 至 17:44 新增普通用户客户端 src/scripts/rbc_prewarm.py。V13-ReadPlanning/resident-tar-01 和 resident-tar-02 分别为 4 MiB 存储及 2 MiB Deflate ZIP。12 对首次打开均缩短，配对中位降幅 15.81%、10.12%，读盘次数 36 → 6、19 → 4，字节量不变。重开无读盘，12 次提示均合并。两批 48 条正式日志已复算并比对，临时文件已移除。22 项 V13 Python 测试通过。见 [用户态接入和复现](design/v13-rust-core.md#普通用户启动器接入)。
+- 下一步定位 Clash Verge Rev 实际读盘路径。compact16-r1 中初始化主进程逻辑读取 37,853,585 字节。四个数据库共 37,751,003 字节，安装包资源与生成的配置目录逐一比对 SHA-256 相同。只能作为初次配置读盘线索，不能归因。启动日志新增 main_pid，旧日志缺该字段无法与进程树配对。v13_startup_trace.py 按启动区间区分文件类别及边界读。使用过往 tar 轨迹 29 条真实读记录和模拟启动区间验证格式，未据此报告 Clash 数据。新录制需 Windows UAC，仅提升记录器权限。详情见 [按文件核对启动读盘](design/v13-rust-core.md#按文件核对启动读盘)。不要把 ETL 或用户配置提交到仓库。
 - 下列命令离线复核临时卷证据。首个命令退出 2 表示读取通过但清理未完成，第二个命令应返回 0。
 
 ```powershell

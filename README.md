@@ -6,10 +6,11 @@ Windows RAM 缓存项目包含 V11 卷过滤器、V12 文件系统过滤器和 V
 
 **请勿加载 13.0.0.4**。隔离卷测试期间发生 0x76 蓝屏。13.0.0.5 修正锁页管理后，在只读 NTFS 临时卷上完成四对交替测试。独占异步无缓冲读取的后五轮合计命中 3,999/4,000 次。三种负载的首轮耗时中位差均为正，重复读取才观察到稳定收益。关闭后资源计数归零，卸载后服务仍待删除。
 
-Windows tar 八次解压内容正确，驱动未接纳这些读取。Clash Verge Rev 的 4 MiB 预读没有稳定改善首页耗时，保持默认直接启动。
+Windows tar 在驱动对照中零准入。另用常驻用户态预读工具测试首次打开，4 MiB 未压缩 ZIP 和 2 MiB 压缩 ZIP 的配对耗时中位降幅分别为 15.81% 和 10.12%，每种各六对。重开未见稳定收益。Clash Verge Rev 的 4 MiB 预读没有稳定改善首页耗时，保持默认直接启动。
 
 - [V13 构建、验证记录与 Clash Verge Rev 复现步骤](deliverables/design/v13-rust-core.md)
 - [用户态预读工具与可选的重复请求合并](deliverables/design/v13-rust-core.md#合并重复预读请求)
+- [普通用户启动器接入和 Windows tar 首次打开测试](deliverables/design/v13-rust-core.md#普通用户启动器接入)
 - [当前交接](deliverables/HANDOVER-CURRENT.md) 与 [已知问题](KNOWN_ISSUES.md)
 - [语言选型](deliverables/design/language-strategy.md) 与 [真实应用加速路线](deliverables/design/v12-application-acceleration-roadmap.md)
 

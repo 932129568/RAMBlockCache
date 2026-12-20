@@ -107,4 +107,23 @@ def summarize(rows, groups, learned, deferred=False, compact=False):
             }
         metrics[metric] = {"median": {k: round(median(v), 4) for k, v in series.items()},
                            "paired": comparisons}
-    return {"groups": groups, "metrics": metrics}
+    report = {"groups": groups, "metrics": metrics}
+    if any("sidecar" in r for r in measured):
+        # Do not silently select successful launches. Keep a missing list,
+        # and report paired deltas only for a fully observed cohort.
+        missing, listener = [], {}
+        for r in measured:
+            sample = r.get("sidecar", {})
+            value = sample.get("elapsed_ms", {}).get("mixed_listener")
+            if sample.get("status") != "observed" or type(value) is not int or value < 0:
+                missing.append([r["group"], r["mode"]])
+            else:
+                listener[r["group"], r["mode"]] = value
+        extra = dict(observed=len(listener), missing=missing)
+        if not missing:
+            extra["deltas_ms"] = {
+                arm: [listener[i, arm]-listener[i, DIRECT] for i in range(1, groups+1)]
+                for arm in arms if arm != DIRECT
+            }
+        report["sidecar_listener"] = extra
+    return report

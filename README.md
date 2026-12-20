@@ -10,6 +10,7 @@ Windows tar 在驱动对照中零准入。另用常驻用户态预读工具测�
 
 - [V13 构建、验证记录与 Clash Verge Rev 复现步骤](deliverables/design/v13-rust-core.md)
 - [用户态预读工具与可选的重复请求合并](deliverables/design/v13-rust-core.md#合并重复预读请求)
+- [Clash Verge Rev 首页与核心监听分阶段实测](deliverables/design/v13-rust-core.md#首页与核心监听的时间差)
 - [普通用户启动器接入和 Windows tar 首次打开测试](deliverables/design/v13-rust-core.md#普通用户启动器接入)
 - [当前交接](deliverables/HANDOVER-CURRENT.md) 与 [已知问题](KNOWN_ISSUES.md)
 - [语言选型](deliverables/design/language-strategy.md) 与 [真实应用加速路线](deliverables/design/v12-application-acceleration-roadmap.md)

@@ -78,3 +78,13 @@ class Trials(unittest.TestCase):
                         dict(mapped_views=0), dict(buffered_bytes=512)):
             with self.assertRaises(RuntimeError):
                 verify_response(good | changes, 1024)
+
+    def test_listener_deltas_need_all_arms_and_groups(self):
+        rows = [dict(group=i+1, mode=mode, window_ms=20, ui_ms=45, guest_read_bytes=0,
+                     guest_read_ops=0, sidecar=dict(status="observed", elapsed_ms=dict(
+                         mixed_listener=80 if mode == DIRECT else 70+i)))
+                for i in range(2) for mode in order(i, False)]
+        self.assertEqual(summarize(rows, 2, False)["sidecar_listener"]["deltas_ms"][PREFIX], [-10, -9])
+        rows[-1]["sidecar"] = {"status": "no_matching_lines"}
+        self.assertEqual(summarize(rows, 2, False)["sidecar_listener"],
+                         dict(observed=3, missing=[[2, DIRECT]]))

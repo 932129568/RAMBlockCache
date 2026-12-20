@@ -15,6 +15,7 @@ import winreg
 import _winapi
 
 from v13_launch_metrics import GuestDisk, capture_image_pages, job_metrics
+from v13_startup_trace import retry_phases, sidecar_phases
 from v13_startup_trials import (COMPACT, DEFERRED, LEARNED, PREFIX, file_identity, order, summarize,
                                 verify_response, worker_request)
 
@@ -145,7 +146,7 @@ def send(pipe, line):
 
 
 def run_one(exe, env, mode, worker, observer, proxy, restore, disk, *,
-            request=None, training_path=None):
+            request=None, training_path=None, observe_core=False):
     check_proxy(proxy, "before launch")
     job = K.CreateJobObjectW(None, None)
     checked(job)
@@ -156,6 +157,7 @@ def run_one(exe, env, mode, worker, observer, proxy, restore, disk, *,
         wt.DWORD.from_buffer(limits, 16).value = 0x2000
         checked(K.SetInformationJobObject(job, 9, limits, len(limits)))
         before_bytes, before_ops = disk.sample()
+        wall_start = time.time_ns()
         start = time.perf_counter()
         if request is not None and mode != DEFERRED:
             send(worker, request[0])
@@ -173,6 +175,7 @@ def run_one(exe, env, mode, worker, observer, proxy, restore, disk, *,
             if time.perf_counter() - start > 20:
                 raise TimeoutError("No responsive window")
         native = time.perf_counter()
+        wall_window = time.time_ns()
         if training_path:
             # Training only. Never query page residency during a timed trial.
             pages = capture_image_pages(proc, training_path)
@@ -181,6 +184,7 @@ def run_one(exe, env, mode, worker, observer, proxy, restore, disk, *,
             send(worker, request[0])
         reply = receive(observer, 20)
         ready = time.perf_counter()
+        wall_ui = time.time_ns()
         accounting = job_metrics(job)
         after_bytes, after_ops = disk.sample()
         if reply != b"ok":
@@ -201,6 +205,36 @@ def run_one(exe, env, mode, worker, observer, proxy, restore, disk, *,
             verify_response(response, request[1])
             report["worker"] = response
         time.sleep(1.5)
+        logs = Path(os.environ["APPDATA"]) / APP_ID / "logs"
+        def observe(path, parse):
+            wall_stop = time.time_ns()
+            stopped = time.perf_counter()
+            clocks = ((wall_window, native), (wall_ui, ready), (wall_stop, stopped))
+            if any(abs((w-wall_start)/1e9 - (t-start)) > 0.010 for w, t in clocks):
+                return {"status": "clock_change"}
+            bounds = [w // 1_000_000 for w in (wall_start, wall_window, wall_ui, wall_stop)]
+            try:
+                with path.open(encoding="utf8", errors="replace") as lines:
+                    return parse(lines, bounds)
+            except (OSError, ValueError, OverflowError):
+                return {"status": "unavailable"}
+
+        # Only read diagnostic logs after the original UI sample. Limit the
+        # observation period even if the backend never starts or logs nothing.
+        while True:
+            sidecar = observe(logs / "sidecar/sidecar_latest.log", sidecar_phases)
+            remaining = ready + 5 - time.perf_counter()
+            if (not observe_core or remaining <= 0 or sidecar["status"] == "clock_change"
+                    or "listener_minus_ui_ms" in sidecar):
+                break
+            time.sleep(min(remaining, 0.2))
+        report["sidecar"] = sidecar
+        report["connection_warnings"] = observe(logs / "latest.log", retry_phases)
+        if observe_core:
+            late_bytes, late_ops = disk.sample()
+            report["post_ui_observation"] = dict(duration_ms=round((time.perf_counter()-ready)*1000, 2),
+                                                 guest_read_bytes=late_bytes-after_bytes,
+                                                 guest_read_ops=late_ops-after_ops)
         current = proxy_state()
         report["proxy_fields_changed"] = [k for k in current if current[k] != proxy[k]]
         if not restore:
@@ -238,6 +272,8 @@ def main():
                        help="Compare the same prefix submitted before launch and after first window")
     parser.add_argument("--restore-proxy", action="store_true",
                         help="Allow temporary proxy changes and restore original settings after each run")
+    parser.add_argument("--observe-core", action="store_true",
+                        help="Observe sidecar logs up to 5 s after UI and sample post-UI guest disk totals")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     planner = args.planner.resolve(strict=True) if args.planner else None
@@ -285,7 +321,7 @@ def main():
                 if file_identity(exe) != identity:
                     raise RuntimeError("Executable changed during the batch")
                 row = run_one(exe, env, mode, worker, observer, proxy, args.restore_proxy,
-                              disk, request=requests.get(mode), training_path=sample)
+                              disk, request=requests.get(mode), training_path=sample, observe_core=args.observe_core)
                 row["group"] = group
                 print(json.dumps(row), flush=True)
                 results.append(row)

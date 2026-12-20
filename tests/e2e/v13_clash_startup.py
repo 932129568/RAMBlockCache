@@ -14,8 +14,8 @@ import time
 import winreg
 import _winapi
 
-from v13_launch_metrics import GuestDisk, capture_image_pages
-from v13_startup_trials import (LEARNED, PREFIX, file_identity, order, summarize,
+from v13_launch_metrics import GuestDisk, capture_image_pages, job_metrics
+from v13_startup_trials import (DEFERRED, LEARNED, PREFIX, file_identity, order, summarize,
                                 verify_response, worker_request)
 
 APP_ID = "io.github.clash-verge-rev.clash-verge-rev"
@@ -157,7 +157,7 @@ def run_one(exe, env, mode, worker, observer, proxy, restore, disk, *,
         checked(K.SetInformationJobObject(job, 9, limits, len(limits)))
         before_bytes, before_ops = disk.sample()
         start = time.perf_counter()
-        if request is not None:
+        if request is not None and mode != DEFERRED:
             send(worker, request[0])
         proc, thread, pid, _ = _winapi.CreateProcess(
             str(exe), sp.list2cmdline([str(exe)]), None, None, False,
@@ -166,6 +166,7 @@ def run_one(exe, env, mode, worker, observer, proxy, restore, disk, *,
             _winapi.TerminateProcess(proc, 1)
             checked(False)
         checked(K.ResumeThread(thread) != -1)
+        resumed = time.perf_counter()
         while not (hwnd := window(pid)):
             if _winapi.WaitForSingleObject(proc, 10) == 0:
                 raise RuntimeError(f"Verge exited early: {_winapi.GetExitCodeProcess(proc)}")
@@ -176,15 +177,22 @@ def run_one(exe, env, mode, worker, observer, proxy, restore, disk, *,
             # Training only. Never query page residency during a timed trial.
             pages = capture_image_pages(proc, training_path)
         send(observer, str(hwnd).encode())
+        if mode == DEFERRED:
+            send(worker, request[0])
         reply = receive(observer, 20)
         ready = time.perf_counter()
+        accounting = job_metrics(job)
         after_bytes, after_ops = disk.sample()
         if reply != b"ok":
             raise RuntimeError(f"Home/Settings unavailable: {reply!r}")
         io = (ct.c_ulonglong * 6)()
         checked(K.GetProcessIoCounters(proc, ct.byref(io)))
         report = dict(mode=mode, window_ms=round((native-start)*1000, 2),
-                      ui_ms=round((ready-start)*1000, 2), main_read_transfer=io[3])
+                      resume_ms=round((resumed-start)*1000, 2),
+                      resume_to_window_ms=round((native-resumed)*1000, 2),
+                      window_to_ui_ms=round((ready-native)*1000, 2),
+                      ui_ms=round((ready-start)*1000, 2), main_read_transfer=io[3],
+                      **accounting)
         report.update(guest_read_bytes=after_bytes-before_bytes, guest_read_ops=after_ops-before_ops)
         if training_path:
             report["resident_image_pages"] = pages
@@ -223,17 +231,22 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--pairs", type=int, default=4, choices=range(0, 21))
     parser.add_argument("--mib", type=int, default=16, choices=range(1, 65))
-    parser.add_argument("--planner", type=Path, help="rbc-startup.exe to learn image ranges")
+    third = parser.add_mutually_exclusive_group()
+    third.add_argument("--planner", type=Path, help="rbc-startup.exe to learn image ranges")
+    third.add_argument("--after-window", action="store_true",
+                       help="Compare the same prefix submitted before launch and after first window")
     parser.add_argument("--restore-proxy", action="store_true",
                         help="Allow temporary proxy changes and restore original settings after each run")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     planner = args.planner.resolve(strict=True) if args.planner else None
-    if planner and (not args.pairs or args.pairs % 6):
-        parser.error("With --planner use 6, 12 or 18 matched groups (--pairs)")
+    if (planner or args.after_window) and (not args.pairs or args.pairs % 6):
+        parser.error("Use 6, 12 or 18 matched groups for three-way tests (--pairs)")
     identity = file_identity(exe)
     budget = args.mib << 20
     requests = {PREFIX: worker_request(exe, identity[2], budget)}
+    if args.after_window:
+        requests[DEFERRED] = requests[PREFIX]
     if ct.sizeof(ct.c_void_p) != 8 or exe.name.lower() != "clash-verge.exe":
         parser.error("Requires x64 Python and extracted clash-verge.exe")
     active = sp.check_output(["tasklist.exe", "/FO", "CSV", "/NH"]).lower()
@@ -289,14 +302,16 @@ def main():
                 (out / "ranges.json").write_bytes(raw)
                 print(f"Learned {len(plan['ranges'])} ranges, {requests[LEARNED][1]} bytes", flush=True)
             for i in range(args.pairs):
-                for mode in order(i, planner is not None):
+                for mode in order(i, planner is not None, args.after_window):
                     measure(mode, group=i+1)
     finally:
         roaming.rename(out / "roaming")
         if local.exists():
             local.rename(out / "local")
     if args.pairs:
-        report = summarize(results, args.pairs, planner is not None)
+        report = summarize(results, args.pairs, planner is not None, args.after_window)
+        report["budget_bytes"] = budget
+        report["exe_identity"] = identity
         (out / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf8")
         for name, metric in report["metrics"].items():
             print(name, metric["median"])

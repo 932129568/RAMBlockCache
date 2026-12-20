@@ -109,6 +109,54 @@ VOID RbFltRevokeStreamCache(PCFLT_RELATED_OBJECTS FltObjects, RB_FLT_STREAM_STAT
     }
 }
 
+#ifdef RB_V13_LAB
+/* Only the manual, telemetry-enabled read-only experiment may accept an
+ * existing data section. Never query the disk in a read callback. Require
+ * independent disk and filesystem checks on every candidate open. */
+static BOOLEAN RbFltVerifyReadOnlyVolume(PCFLT_RELATED_OBJECTS objects)
+{
+    BOOLEAN writable = TRUE;
+    ULONG returned = 0;
+    union {
+        FILE_FS_ATTRIBUTE_INFORMATION info;
+        UCHAR buffer[512];
+    } attributes;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        FltIsVolumeWritable(objects->Volume, &writable) != STATUS_SUCCESS || writable) {
+        RbFltCountAdmission(RbFltDiagReadOnlyDiskRejected);
+        return FALSE;
+    }
+    if (FltQueryVolumeInformationFile(objects->Instance, objects->FileObject,
+            &attributes, sizeof(attributes), FileFsAttributeInformation, &returned) != STATUS_SUCCESS ||
+        returned < FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName) ||
+        !FlagOn(attributes.info.FileSystemAttributes, FILE_READ_ONLY_VOLUME)) {
+        RbFltCountAdmission(RbFltDiagReadOnlyFsRejected);
+        return FALSE;
+    }
+    RbFltCountAdmission(RbFltDiagReadOnlyVerified);
+    return TRUE;
+}
+
+static BOOLEAN RbFltLabDataAllowed(PSECTION_OBJECT_POINTERS sections)
+{
+    /* An extra veto, never a substitute for both read-only checks. */
+    return g_RbFlt.ReadOnlyVolumeLab && KeGetCurrentIrql() <= APC_LEVEL &&
+           MmDoesFileHaveUserWritableReferences(sections) == 0;
+}
+
+BOOLEAN RbFltVerifyOwnerSections(PRB_FLT_STREAM_CTX sctx, PFILE_OBJECT fileObject)
+{
+    PSECTION_OBJECT_POINTERS sections = fileObject->SectionObjectPointer;
+    if (!sections || sections->ImageSectionObject ||
+        (sections->DataSectionObject && !RbFltLabDataAllowed(sections))) {
+        RbFltSetBypass(sctx, RB_FLT_STREAM_BYPASS_MMAP);
+        RbFltCountAdmission(RbFltDiagSectionRevoked);
+        return FALSE;
+    }
+    return ReadAcquire(&sctx->State) == RB_FLT_STREAM_ACTIVE_CACHED;
+}
+#endif
+
 static VOID RbFltAdmitReadOnlyOpen(PCFLT_RELATED_OBJECTS FltObjects)
 {
     PFILE_OBJECT fileObject = FltObjects->FileObject;
@@ -183,6 +231,14 @@ static VOID RbFltAdmitReadOnlyOpen(PCFLT_RELATED_OBJECTS FltObjects)
         sctx->BackingFileObj = fileObject;
         status = FltSetStreamContext(FltObjects->Instance, fileObject,
                                      FLT_SET_CONTEXT_KEEP_IF_EXISTS, sctx, NULL);
+#ifdef RB_V13_LAB
+        /* Publish before rechecking to close the gap before section callbacks
+         * can find us. A revoked stream cannot become active on this handle. */
+        if (NT_SUCCESS(status) && !RbFltVerifyOwnerSections(sctx, fileObject)) {
+            FltReleaseContext(sctx);
+            return;
+        }
+#endif
         RbFltCountAdmission(NT_SUCCESS(status) ? RbFltDiagOpenAdmitted : RbFltDiagOpenContext);
     } else {
         RbFltCountAdmission(RbFltDiagOpenAllocation);
@@ -197,6 +253,12 @@ static BOOLEAN RbFltRejectSectionState(PSECTION_OBJECT_POINTERS sections)
     if (sections && !dataSection && !imageSection) {
         return FALSE;
     }
+#ifdef RB_V13_LAB
+    if (sections && dataSection && !imageSection && RbFltLabDataAllowed(sections)) {
+        RbFltCountAdmission(RbFltDiagReadOnlyData);
+        return FALSE;
+    }
+#endif
 
     /* [FIX 2026-12-13] Keep the aggregate counter for older readers. Data
      * and image are independent observations and can both be present. */
@@ -253,13 +315,21 @@ FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostCreate(
         RbFltCountAdmission(RbFltDiagOpenOptions);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
+#ifndef RB_V13_LAB
     if (RbFltRejectSectionState(sections)) {
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
+#endif
     if (IoIsFileOriginRemote(fileObject) ||
         !NT_SUCCESS(FltGetFileSystemType(FltObjects->Instance, &fileSystem)) ||
         fileSystem != FLT_FSTYPE_NTFS) {
         RbFltCountAdmission(RbFltDiagOpenFilesystem);
+#ifdef RB_V13_LAB
+    } else if (g_RbFlt.ReadOnlyVolumeLab && !RbFltVerifyReadOnlyVolume(FltObjects)) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    } else if (RbFltRejectSectionState(sections)) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+#endif
     } else if (RbFltCheckDataNameBypass(Data)) {
         RbFltCountAdmission(RbFltDiagOpenName);
     } else {

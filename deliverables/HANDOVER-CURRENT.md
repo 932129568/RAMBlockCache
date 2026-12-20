@@ -13,10 +13,20 @@
 
 ## §0 当前工作树（2026-12-20）
 
-当前批次为 V13 13.0.0.3。先读 [V13 构建、回放和实机记录](design/v13-rust-core.md)。用户已允许保存、推送后重启虚拟机。恢复后第一条命令为 `sc.exe query RAMBlockCacheV13Flt`，预期返回 1060。核对服务键和 Driver Store 均无残留、旧 RAMBlockCacheFlt 仍已停止、临时盘已卸载。不要手动删除服务注册表键。本地工作区保留 main 的原有工作状态，远程开发分支为 v13-rust-cache。同步前先核对文件内容，勿覆盖工作区。
+当前批次为 V13 13.0.0.4，已构建并使用现有实验室证书签名，尚未实机加载。先读 [验证记录和测试边界](design/v13-rust-core.md)。远程开发分支为 v13-rust-cache。本地保留 main 的原有工作状态，勿覆盖。
 
-- `%LOCALAPPDATA%/RAMBlockCache-Toolchain/V13-ReadPlanning` 下 `lab-03-signed` 为本轮测试签名包，`live-03-01/run.log` 为首次装载记录。未签名 SYS 25,600 字节，SHA-256 `9f3580240149b4407a5b2e20478dba85df6aef7c513dc5dfb7c74abf9ce5c5a9`。签名、目录成员验证和 V 盘手动装载成功，未挂载 C 盘。18 轮内容校验通过，三个文件均被数据映射门拦截，1,200 次读全部缺少上下文，零命中，测试未通过。过滤器已卸载，驱动库包和虚拟盘已移除，但服务项仍为停止、禁用、DeleteFlag=1。
-- 复测脚本已调整为创建样本后重挂临时 NTFS 卷，尚未实跑。先用 `tests/e2e/Invoke-V13VolumeLab.ps1 -Package $signed -Python $python -ExpectedManifest (Get-FileHash "$signed/package.json").Hash -Audit $newAudit` 做预检，使用新证据目录。实际装载需管理员权限与 -Run，不能覆盖已有服务。若仍因数据映射旁路，继续诊断来源，不能放宽一致性条件。
+- .3 在 d0e374e 推送后已于 12:22 重启，确认服务清除。12:41 在 V 盘重挂后复测，三种读取合计 1,200 次均无上下文，三次打开均存在数据节。18 轮哈希及覆盖写后直读和缓冲重读通过，零命中。证据在工具目录 V13-ReadPlanning/live-03-02 下的 measurements.jsonl、result.json、run.log。驱动库与 VHDX 已清除。服务再次 STOPPED、Start=4、DeleteFlag=1，旧 RAMBlockCacheFlt 仍停止。不要手动删键。再次重启需另行确认。
+- 工具目录为 %LOCALAPPDATA%/RAMBlockCache-Toolchain。V13-ReadPlanning/rev04-build.log 记录 .4 未签名 SYS 27,136 字节，SHA-256 4cb8cc315a0d97e429ff54fadbe8555e1eb25f5b838c02dc1716d47e46a43402。rev04-sign.log 记录独立测试包 lab-04-signed 验签，package.json 的 SHA-256 为 0EAD54FF2CB10F9C63928D8157504F43DFE97C5AEF814056CE4513FDBE2D4D70。六项 Release/ASan 宿主、11 项 Python 回归、V12 过滤器合同、构建清单、协议同步及文档编号检查通过。
+- 下一步先执行 `sc.exe query RAMBlockCacheV13Flt`，须为 1060，检查服务键、驱动库均无残留。用 PowerShell 7 进入仓库，运行以下预检。用户在场才能通过 UAC 追加 -Run。只操作新建的临时 NTFS 镜像，禁止挂载 C 盘、替换 .8 或自动重启。若可写卷未拒绝，立即停止。只读卷命中和最终回收均需独立验证。
+
+```powershell
+$lab = Join-Path $env:LOCALAPPDATA 'RAMBlockCache-Toolchain/V13-ReadPlanning'
+$signed = Join-Path $lab 'lab-04-signed'
+$expected = '0EAD54FF2CB10F9C63928D8157504F43DFE97C5AEF814056CE4513FDBE2D4D70'
+./tests/e2e/Invoke-V13VolumeLab.ps1 -Package $signed -Python (Get-Command python.exe).Source -ExpectedManifest $expected -Audit (Join-Path $lab 'live-04-01')
+```
+
+- Clash Verge Rev 时机对照见 V13-ClashVerge/timing4-r1/summary.json。18 次正式启动，启动前和窗口后提交的首页配对中位差分别为 +47.925、−13.49 ms。后者在窗口至首页阶段为 +12.97 ms，无稳定改善。代理恢复复核通过。驱动停止期间采集，不能归为驱动加速。
 - Rust 只读引擎新增流身份注销和分批回收，预算 128 MiB。C 适配改为私有回填。已通过 Release 和 ASan 两套宿主各 16,000 次并发操作、2,048 次并发关闭、私有交付回归、读规划差分与稀疏读取测试。Rust 工具链在 `%LOCALAPPDATA%/RAMBlockCache-Toolchain/Rust/msvc-1.100.1/bin`。
 - Clash Verge Rev 热启动三路对照为 `V13-ClashVerge/learn4-r1/summary.json`。直接、固定开头 4 MiB、按样本 4 MiB 的首页中位数分别为 856.02、859.61、879.78 ms。三组来宾机读盘中位数相同，未启用默认预读。代理已逐轮恢复并复核。
 

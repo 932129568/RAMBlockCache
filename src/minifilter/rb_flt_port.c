@@ -108,6 +108,10 @@ static NTSTATUS FLTAPI RbFltPortMessage(
             reply.u.Admission[i] = (ULONG64)InterlockedCompareExchange64(
                 &g_RbFlt.Admission[i], 0, 0);
         }
+#ifdef RB_V13_LAB
+        reply.u.Admission[RbFltDiagStreamsNow] = (ULONG64)ReadAcquire(&g_RbFlt.ReadStreams);
+        reply.u.Admission[RbFltDiagFillBytesNow] = (ULONG64)ReadAcquire(&g_RbFlt.FillInFlightBytes);
+#endif
         reply.Status = STATUS_SUCCESS;
         break;
 

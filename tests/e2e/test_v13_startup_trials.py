@@ -2,7 +2,7 @@ import itertools
 import json
 import unittest
 from collections import Counter
-from v13_startup_trials import (DIRECT, PREFIX, LEARNED, METRICS, order,
+from v13_startup_trials import (DIRECT, PREFIX, LEARNED, DEFERRED, METRICS, DETAIL, order,
                                 summarize, verify_response, worker_request)
 
 
@@ -14,6 +14,19 @@ class Trials(unittest.TestCase):
             self.assertEqual(set(Counter(column).values()), {2})
         self.assertEqual(order(0, False), (DIRECT, PREFIX))
         self.assertEqual(order(1, False), (PREFIX, DIRECT))
+
+    def test_timing_arm_and_optional_accounting(self):
+        orders = [order(i, False, True) for i in range(6)]
+        self.assertEqual(set(orders), set(itertools.permutations([DIRECT, PREFIX, DEFERRED])))
+        with self.assertRaises(ValueError):
+            order(0, True, True)
+        rows = [dict(group=i+1, mode=arm, **dict.fromkeys(METRICS + DETAIL, 1))
+                for i, arms in enumerate(orders) for arm in arms]
+        summary = summarize(rows, 6, False, True)
+        self.assertEqual(summary["metrics"]["job_cpu_ms"]["median"][DEFERRED], 1)
+        del rows[2]["job_read_ops"]
+        with self.assertRaises(ValueError):
+            summarize(rows, 6, False, True)
 
     def test_paired_deltas_exclude_training(self):
         rows = [dict(mode="init"), dict(mode="train")]

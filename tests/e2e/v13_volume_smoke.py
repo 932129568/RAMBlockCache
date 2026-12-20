@@ -15,7 +15,9 @@ STATS = ("reads", "hits", "fast", "writes", "dirty", "resident", "l2", "promotio
 ADMISSION = ("options", "sections", "filesystem", "name", "metadata", "capacity", "allocation",
              "context", "admitted", "flags", "range", "no_context", "stream", "buffer",
              "basic", "attributes", "standard", "state", "alignment", "volume", "partial",
-             "missing_sections", "data_section", "image_section")
+             "missing_sections", "data_section", "image_section",
+             "disk_rejected", "fs_rejected", "readonly_verified", "readonly_data",
+             "section_revoked", "streams_now", "fill_bytes_now")
 
 
 def snap(command=1):
@@ -27,10 +29,40 @@ def report(**values):
 
 
 CASES = ((65536, 1), (4096, 1), (16384, 2))
+LENGTH = 512 << 10
+
+
+def check_passes(size, workers, before, samples):
+    """Return per-pass deltas. Zero or partial admission is not a successful test."""
+    expected = LENGTH // size * workers
+    previous = before
+    deltas = []
+    for index, current in enumerate(samples):
+        requests, hits, hit_bytes = (
+            current[key] - previous[key] for key in ("reads", "hits", "hit_bytes"))
+        if (current["dirty"] or not 0 <= hits <= requests <= expected
+                or hit_bytes != size * hits):
+            raise RuntimeError(f"Invalid counters on pass {index+1}: {requests}, {hits}, {hit_bytes}")
+        if not index and workers == 1 and hits:
+            raise RuntimeError("First touch on a fresh single-reader stream reported a hit")
+        deltas.append((requests, hits))
+        previous = current
+    return deltas
+
+
+def complete(size, workers, deltas):
+    expected = LENGTH // size * workers
+    return (len(deltas) >= 2 and all(requests == expected for requests, _ in deltas)
+            and any(hits > 0 for _, hits in deltas[1:]))
 
 
 def fixture(root, size):
-    return root / f"test-{size}.dat", Random(size).randbytes(512 << 10)
+    return root / f"test-{size}.dat", Random(size).randbytes(LENGTH)
+
+
+def verify_admission(reasons, covered):
+    return (covered and reasons.get("readonly_verified") == 1
+            and reasons.get("admitted") == 1 and not reasons.get("section_revoked"))
 
 
 def exercise(root, size, count, workers):
@@ -57,25 +89,52 @@ def exercise(root, size, count, workers):
     hits = after["hits"] - before["hits"]
     requests = after["reads"] - before["reads"]
     hit_bytes = after["hit_bytes"] - before["hit_bytes"]
+    if len(reads) != count or len(samples) != count:
+        raise RuntimeError("Missing direct-read pass")
+    deltas = check_passes(size, workers, before, samples)
+    covered = verify_admission(reasons, complete(size, workers, deltas))
     report(block=size, workers=workers, requests=requests, hits=hits, hit_bytes=hit_bytes,
-           hits_by_pass=[s["hits"]-before["hits"] for s in samples], resident=after["resident"],
+           hits_by_pass=[h for _, h in deltas], resident=after["resident"],
+           reads_by_pass=[n for n, _ in deltas], expected_reads=count * workers * (len(data) // size),
+           fully_admitted_and_reused=covered,
+           read_us_by_pass=[round(row["timed_ns"] / 1000, 2) for row in reads],
            admission=reasons, sha256=digest, verified_passes=len(reads))
-    if (after["dirty"] or not 0 <= hits <= requests or hit_bytes != size * hits
-            or requests > count * workers * (len(data) // size)):
-        raise RuntimeError("impossible telemetry or unexpected activity")
-    # Write a new version only on a test volume. Test both direct and buffered reopen.
+    return hits, covered
+
+
+def writable_control(root):
+    # A separate fourth file on the writable mount. The read-only experiment
+    # must refuse admission even when the exclusive open otherwise qualifies.
+    size = 32768
+    path, data = fixture(root, size)
+    before, admission = snap(), snap(7)
+    rows = read_passes(path, "direct", len(data), 2, block_bytes=size)
+    after = snap()
+    reasons = {key: n - admission[key] for key, n in snap(7).items() if n != admission[key]}
+    report(writable_control=reasons, requests=after["reads"] - before["reads"])
+    if (len(rows) != 2 or any(r["sha256"] != hashlib.sha256(data).hexdigest() for r in rows)
+            or reasons.get("disk_rejected") != 1 or reasons.get("readonly_verified")
+            or reasons.get("admitted") or before["reads"] != after["reads"]
+            or before["hits"] != after["hits"]):
+        raise RuntimeError("Writable volume negative control failed")
     replacement = bytes([0x46]) * len(data)
     path.write_bytes(replacement)
     reopened = read_passes(path, "direct", len(data), 1, block_bytes=size)
     if reopened[0]["sha256"] != hashlib.sha256(replacement).hexdigest() or path.read_bytes() != replacement:
         raise RuntimeError("replacement data mismatch")
-    return hits
+    report(replaced_block=size, direct_reopen=True, buffered_reopen=True)
+
+
+def drained(stats, gauges):
+    return not (stats["resident"] or stats["dirty"] or gauges["streams_now"] or gauges["fill_bytes_now"])
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--prepare", action="store_true", help="write before detaching the new lab VHD")
+    phase = parser.add_mutually_exclusive_group()
+    phase.add_argument("--prepare", action="store_true", help="write before detaching the new lab VHD")
+    phase.add_argument("--writable-control", action="store_true", help="require rejection on writable mount")
     args = parser.parse_args()
     root = args.directory.resolve(strict=True)
     if (not root.is_dir() or root.drive.upper() == os.environ["SystemDrive"].upper()
@@ -86,21 +145,36 @@ def main():
         if any(root.iterdir()):
             parser.error("Fixture directory must be empty")
         writer = DirectWriter()
-        for size, _ in CASES:
+        for size, _ in (*CASES, (32768, 1)):
             path, data = fixture(root, size)
             writer.fixture(path, data, verify_path=False)
-        report(fixtures=len(CASES))
+        report(fixtures=len(CASES) + 1)
         return
     cfg = read_v12_snapshot(2, ("version_budget", "block_writeback", "l2_read",
                                 "write_prefetch"), lab_v13=True)
     report(config=cfg)
-    if cfg != dict(version_budget=(128 << 32) | 0x0D000003, block_writeback=4096,
+    if cfg != dict(version_budget=(128 << 32) | 0x0D000004, block_writeback=4096,
                    l2_read=1 << 32, write_prefetch=0):
         raise RuntimeError("Wrong driver build or configuration")
+    if args.writable_control:
+        writable_control(root)
+        return
     counts = [exercise(root, size, 6, workers) for size, workers in CASES]
-    if not all(counts):
-        raise RuntimeError(f"Some read sizes had no hits: {counts}. Check admission.")
-    report(verified=True, hits=sum(counts))
+    # One 128 MiB sweep spans eight 500 ms ticks. Observe two cycles after
+    # the last close without keeping the file handles or port connection open.
+    started = time.monotonic()
+    final, gauges = snap(), snap(7)
+    while not drained(final, gauges) and time.monotonic() - started < 9:
+        time.sleep(0.25)
+        final, gauges = snap(), snap(7)
+    report(resident_after_close=final["resident"], dirty_after_close=final["dirty"],
+           streams_after_close=gauges["streams_now"], fill_after_close=gauges["fill_bytes_now"],
+           waited_ms=round(1000 * (time.monotonic() - started)))
+    if not drained(final, gauges):
+        raise RuntimeError("Cache did not drain after all test files closed")
+    if not all(ok for _, ok in counts):
+        raise RuntimeError(f"Missing admission or reuse on later passes: {counts}")
+    report(verified=True, hits=sum(hits for hits, _ in counts))
 
 
 if __name__ == "__main__":

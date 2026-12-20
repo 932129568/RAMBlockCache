@@ -7,6 +7,7 @@ from statistics import median
 DIRECT = "direct"
 PREFIX = "prefetch"
 LEARNED = "learned"
+DEFERRED = "after_window"
 # Include both rotations and reversed rotations. Each mode visits each
 # position twice, with each possible within-group predecessor equally often.
 ORDERS = (
@@ -18,11 +19,16 @@ ORDERS = (
     (PREFIX, DIRECT, LEARNED),
 )
 METRICS = ("window_ms", "ui_ms", "guest_read_bytes", "guest_read_ops")
+DETAIL = ("resume_ms", "resume_to_window_ms", "window_to_ui_ms", "job_cpu_ms",
+          "job_processes", "job_faults", "job_read_transfer", "job_read_ops")
 
 
-def order(group, learned):
-    if learned:
-        return ORDERS[group % len(ORDERS)]
+def order(group, learned, deferred=False):
+    if learned and deferred:
+        raise ValueError("Choose a single third arm")
+    if learned or deferred:
+        arms = ORDERS[group % len(ORDERS)]
+        return tuple(DEFERRED if a == LEARNED else a for a in arms) if deferred else arms
     return (DIRECT, PREFIX) if group % 2 == 0 else (PREFIX, DIRECT)
 
 
@@ -68,16 +74,19 @@ def verify_response(response, requested):
         raise RuntimeError(f"Worker did not submit the planned mapped ranges: {response}")
 
 
-def summarize(rows, groups, learned):
+def summarize(rows, groups, learned, deferred=False):
     """Abort on missing samples. Deltas are paired within the same group."""
     measured = [r for r in rows if r["mode"] not in ("init", "train")]
-    expected = [(n + 1, arm) for n in range(groups) for arm in order(n, learned)]
+    expected = [(n + 1, arm) for n in range(groups) for arm in order(n, learned, deferred)]
     if not groups or [(r["group"], r["mode"]) for r in measured] != expected:
         raise ValueError("Incomplete, reordered or duplicate trials")
     slots = {(r["group"], r["mode"]): r for r in measured}
-    arms = order(0, learned)
+    arms = order(0, learned, deferred)
     metrics = {}
-    for metric in METRICS:
+    detailed = any(k in r for r in measured for k in DETAIL)
+    if detailed and not all(k in r for r in measured for k in DETAIL):
+        raise ValueError("Incomplete phase or job metrics")
+    for metric in METRICS + (DETAIL if detailed else ()):
         series = {arm: [slots[i, arm][metric] for i in range(1, groups + 1)] for arm in arms}
         if not all(type(v) in (int, float) and math.isfinite(v) and v >= 0
                    for values in series.values() for v in values):

@@ -86,6 +86,15 @@ typedef enum _RB_FLT_ADMISSION_COUNTER {
     RbFltDiagOpenSectionPointersMissing,
     RbFltDiagOpenDataSection,
     RbFltDiagOpenImageSection,
+#ifdef RB_V13_LAB
+    RbFltDiagReadOnlyDiskRejected,
+    RbFltDiagReadOnlyFsRejected,
+    RbFltDiagReadOnlyVerified,
+    RbFltDiagReadOnlyData,
+    RbFltDiagSectionRevoked,
+    RbFltDiagStreamsNow,
+    RbFltDiagFillBytesNow,
+#endif
     RbFltDiagCount
 } RB_FLT_ADMISSION_COUNTER;
 
@@ -189,6 +198,9 @@ typedef struct _RB_FLT_GLOB {
     volatile LONG         FillInFlightBytes;
     volatile LONG         ReadStreams;
     volatile LONG         LowMemActive;
+#ifdef RB_V13_LAB
+    BOOLEAN               ReadOnlyVolumeLab;
+#endif
     volatile LONG64       Admission[RbFltDiagCount];
     volatile LONG64       L2Promotes;
     volatile LONG64       VdlPassthroughs;
@@ -248,6 +260,9 @@ VOID RbFltMaybePrefetch(PRB_FLT_STREAM_CTX sctx, LONGLONG off, ULONG len);
 VOID NTAPI RbFltStreamCtxCleanup(PFLT_CONTEXT Context, FLT_CONTEXT_TYPE ContextType);
 VOID NTAPI RbFltInstanceCtxCleanup(PFLT_CONTEXT Context, FLT_CONTEXT_TYPE ContextType);
 VOID RbFltRevokeStreamCache(PCFLT_RELATED_OBJECTS FltObjects, RB_FLT_STREAM_STATE state);
+#ifdef RB_V13_LAB
+BOOLEAN RbFltVerifyOwnerSections(PRB_FLT_STREAM_CTX sctx, PFILE_OBJECT fileObject);
+#endif
 
 FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostCreate(
     PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects,

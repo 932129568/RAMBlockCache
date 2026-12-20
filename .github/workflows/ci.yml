@@ -288,7 +288,7 @@ jobs:
           Set-ToolchainEnv 'user'
           cargo test --manifest-path src/core-rs/Cargo.toml --offline --bin rbc-startup
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B -m unittest discover -s tests/e2e -p test_v13_startup_trials.py
+          python -B -m unittest discover -s tests/e2e -p "test_v13_*.py"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --manifest-path src/core-rs/Cargo.toml --offline --release --features replay
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

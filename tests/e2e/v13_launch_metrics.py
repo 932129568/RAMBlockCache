@@ -35,12 +35,37 @@ def _bind(dll, name, result, *args):
 
 
 _kernel = ct.WinDLL("kernel32", use_last_error=True)
+_query_job = _bind(_kernel, "QueryInformationJobObject", wt.BOOL, wt.HANDLE,
+                   wt.INT, wt.LPVOID, wt.DWORD, ct.POINTER(wt.DWORD))
 _enum = _bind(_kernel, "K32EnumProcessModules", wt.BOOL, wt.HANDLE,
               ct.POINTER(wt.HMODULE), wt.DWORD, ct.POINTER(wt.DWORD))
 _info = _bind(_kernel, "K32GetModuleInformation", wt.BOOL, wt.HANDLE,
               wt.HMODULE, ct.POINTER(_ModuleInfo), wt.DWORD)
 _working_set = _bind(_kernel, "K32QueryWorkingSetEx", wt.BOOL, wt.HANDLE,
                      ct.POINTER(_Page), wt.DWORD)
+
+
+class _JobAccounting(ct.Structure):
+    # JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION in the x64 SDK.
+    _fields_ = [("user", ct.c_longlong), ("kernel", ct.c_longlong),
+                ("period_user", ct.c_longlong), ("period_kernel", ct.c_longlong),
+                ("faults", wt.DWORD), ("processes", wt.DWORD),
+                ("active", wt.DWORD), ("terminated", wt.DWORD),
+                ("reads", ct.c_ulonglong), ("writes", ct.c_ulonglong),
+                ("other", ct.c_ulonglong), ("read_bytes", ct.c_ulonglong),
+                ("write_bytes", ct.c_ulonglong), ("other_bytes", ct.c_ulonglong)]
+
+
+def job_metrics(job):
+    """Job totals include exited child processes. Transfers are logical I/O."""
+    info, size = _JobAccounting(), wt.DWORD()
+    if not _query_job(job, 8, ct.byref(info), ct.sizeof(info), ct.byref(size)):
+        raise ct.WinError(ct.get_last_error())
+    if size.value != ct.sizeof(info) or not info.processes:
+        raise RuntimeError("Incomplete application job accounting")
+    return dict(job_cpu_ms=(info.user + info.kernel) / 10000,
+                job_processes=info.processes, job_faults=info.faults,
+                job_read_transfer=info.read_bytes, job_read_ops=info.reads)
 
 
 def capture_image_pages(proc: int, path: Path) -> int:

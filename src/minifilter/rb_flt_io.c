@@ -19,10 +19,16 @@ static BOOLEAN RbFltStreamActive(PRB_FLT_STREAM_CTX sctx)
 
 static BOOLEAN RbFltReadEligible(PRB_FLT_STREAM_CTX sctx, PFILE_OBJECT fileObject)
 {
+#ifdef RB_V13_LAB
+    return RbFltStreamActive(sctx) && sctx->BackingFileObj == fileObject &&
+           !FlagOn(fileObject->Flags, FO_CLEANUP_COMPLETE) &&
+           RbFltVerifyOwnerSections(sctx, fileObject);
+#else
     PSECTION_OBJECT_POINTERS sections = fileObject->SectionObjectPointer;
     return RbFltStreamActive(sctx) && sctx->BackingFileObj == fileObject &&
            !FlagOn(fileObject->Flags, FO_CLEANUP_COMPLETE) &&
            sections && !sections->DataSectionObject && !sections->ImageSectionObject;
+#endif
 }
 
 static PVOID RbFltMapReadBuffer(PFLT_CALLBACK_DATA Data, ULONG Length)

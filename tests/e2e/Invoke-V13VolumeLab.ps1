@@ -29,12 +29,25 @@ function Test-DriverRunning([string]$Name) {
     $driver = Get-CimInstance Win32_SystemDriver -Filter "Name='$Name'"
     return ($null -ne $driver -and $driver.State -ne 'Stopped')
 }
+function Connect-LabFilter {
+    $target = Get-Partition -DriveLetter $part.DriveLetter
+    if ($target.DiskNumber -ne (Get-DiskImage -ImagePath $image | Get-Disk).Number -or
+        (Get-Volume -DriveLetter $part.DriveLetter).FileSystemLabel -ne $label) { throw 'Mount changed' }
+    Invoke-CheckedNative $flt @('attach',$service,$drive)
+}
+function Assert-LabAttachment {
+    $instances = @(Invoke-CheckedNative $flt @('instances','-f',$service))
+    $instances | Write-Output
+    if (($instances -match 'C:') -or !($instances -match [regex]::Escape($drive))) {
+        throw 'Unexpected filter attachment'
+    }
+}
 function Assert-LabReady {
     if ([Environment]::OSVersion.Version.Build -lt 26100) { throw 'Requires Windows 11 24H2 or newer' }
     if ((Get-FileHash -LiteralPath $manifest).Hash -ne $ExpectedManifest) { throw 'Manifest changed' }
     $m = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
     if ($m.format -ne 'RAMBlockCache-V13-Lab' -or $m.service -ne $service -or
-        $m.version -ne '13.0.0.3' -or !$m.signer) { throw 'Expected the signed V13 lab package' }
+        $m.version -ne '13.0.0.4' -or !$m.signer) { throw 'Expected the signed V13 lab package' }
     foreach ($ext in 'sys','inf','cat') {
         $path = Join-Path $pkg "$service.$ext"
         if ((Get-FileHash -LiteralPath $path).Hash -ne $m.$ext) { throw "$ext changed" }
@@ -115,15 +128,37 @@ try {
     $root = "$drive\RBC-V13-$id"
     [IO.Directory]::CreateDirectory($root) | Out-Null
     Write-Host "Created isolated volume $drive"
-    # Close the fixture writer and detach the entire temporary filesystem.
-    # Do not purge global Windows cache or relax the driver's section checks.
+    # Keep the writable control on its own file. After the control, detach
+    # this image and remount it read-only without purging global caches.
     Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root,'--prepare')
+    $reboot = $false
+    if (![LabDriverPackage]::DiInstallDriverW([IntPtr]::Zero,$inf,0,[ref]$reboot)) {
+        throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    }
+    $installed = $true
+    if ($reboot) { throw 'Installation requested a reboot. No restart will be performed.' }
+    $instance = Get-ItemProperty -LiteralPath "$serviceKey\Parameters\Instances\$service Instance"
+    if ($instance.Flags -ne 1 -or $instance.Altitude -ne '370030.13' -or
+        (Get-ItemProperty -LiteralPath $serviceKey).Start -ne 3) { throw 'Not manual-only' }
+    if (Test-DriverRunning $service) { Invoke-CheckedNative $flt @('unload',$service) }
+    New-ItemProperty -LiteralPath $serviceKey -Name EnableTelemetry -PropertyType DWord -Value 1 -Force | Out-Null
+    New-ItemProperty -LiteralPath $serviceKey -Name ReadOnlyVolumeLab -PropertyType DWord -Value 1 -Force | Out-Null
+    Invoke-CheckedNative $flt @('load',$service)
+
+    if ((Get-DiskImage -ImagePath $image | Get-Disk).IsReadOnly) { throw 'Expected writable control' }
+    Connect-LabFilter
+    $attached = $true
+    Assert-LabAttachment
+    Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root,'--writable-control') |
+        Tee-Object -FilePath (Join-Path $Audit 'control.jsonl')
+    Invoke-CheckedNative $flt @('detach',$service,$drive)
+    $attached = $false
     Dismount-DiskImage -ImagePath $image | Out-Null
     $mounted = $false
-    Mount-DiskImage -ImagePath $image -StorageType VHDX -NoDriveLetter | Out-Null
+    Mount-DiskImage -ImagePath $image -StorageType VHDX -Access ReadOnly -NoDriveLetter | Out-Null
     $mounted = $true
     $fresh = Get-DiskImage -ImagePath $image | Get-Disk
-    if (@($fresh).Count -ne 1 -or $fresh.IsSystem -or $fresh.IsBoot -or $fresh.Size -ne 128MB -or
+    if (@($fresh).Count -ne 1 -or !$fresh.IsReadOnly -or $fresh.IsSystem -or $fresh.IsBoot -or $fresh.Size -ne 128MB -or
         $fresh.CimInstanceProperties['BusType'].Value -ne 15) { throw 'Wrong disk after remount' }
     $part = $fresh | Get-Partition
     if (@($part).Count -ne 1 -or ($part | Get-Volume).FileSystemLabel -ne $label) {
@@ -136,30 +171,12 @@ try {
     if ($part.DriveLetter -ne $letter -or !(Test-Path -LiteralPath $root)) {
         throw 'Lab mount changed after remount'
     }
-    Write-Host "Remounted $drive with the prepared fixture set"
-    $reboot = $false
-    if (![LabDriverPackage]::DiInstallDriverW([IntPtr]::Zero,$inf,0,[ref]$reboot)) {
-        throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
-    }
-    $installed = $true
-    if ($reboot) { throw 'Installation requested a reboot. No restart will be performed.' }
-    $instance = Get-ItemProperty -LiteralPath "$serviceKey\Parameters\Instances\$service Instance"
-    if ($instance.Flags -ne 1 -or $instance.Altitude -ne '370030.13' -or
-        (Get-ItemProperty -LiteralPath $serviceKey).Start -ne 3) { throw 'Not manual-only' }
-    if (Test-DriverRunning $service) { Invoke-CheckedNative $flt @('unload',$service) }
-    New-ItemProperty -LiteralPath $serviceKey -Name EnableTelemetry -PropertyType DWord -Value 1 -Force | Out-Null
-    Invoke-CheckedNative $flt @('load',$service)
-    $target = Get-Partition -DriveLetter $part.DriveLetter
-    if ($target.DiskNumber -ne (Get-DiskImage -ImagePath $image | Get-Disk).Number -or
-        (Get-Volume -DriveLetter $part.DriveLetter).FileSystemLabel -ne $label) { throw 'Mount changed' }
-    Invoke-CheckedNative $flt @('attach',$service,$drive)
+    Write-Host "Remounted $drive read-only with the prepared fixture set"
+    Connect-LabFilter
     $attached = $true
-    $instances = @(Invoke-CheckedNative $flt @('instances','-f',$service))
-    $instances | Write-Output
-    if (($instances -match 'C:') -or !($instances -match [regex]::Escape($drive))) {
-        throw 'Unexpected filter attachment'
-    }
-    Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root)
+    Assert-LabAttachment
+    Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root) |
+        Tee-Object -FilePath (Join-Path $Audit 'measurements.jsonl')
     $passed = $true
 } catch {
     Write-Host $_.Exception.Message $_.ScriptStackTrace

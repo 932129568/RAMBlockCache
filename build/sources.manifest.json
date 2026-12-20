@@ -535,7 +535,7 @@
       "reference": "src/core/read_plan.c",
       "abi": ["rb_read_plan_chunk", "rb_read_full_blocks", "rb_read_has_full_block"],
       "host": "test_v13_plan_diff",
-      "driverVersion": "13.0.0.3",
+      "driverVersion": "13.0.0.4",
       "driverDate": "12/20/2026"
     },
     "minifilter": {

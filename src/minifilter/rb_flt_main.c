@@ -314,6 +314,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 #endif
     g_RbFlt.WriteBackDefault    = FALSE;  /* 安全默认直写（R3 红线） */
     g_RbFlt.ReadEnabledDefault  = TRUE;
+#ifdef RB_V13_LAB
+    g_RbFlt.ReadOnlyVolumeLab = enableTelemetry &&
+        RbFltOptionEnabled(RegistryPath, L"ReadOnlyVolumeLab");
+#endif
     g_RbFlt.WriteEnabledDefault = FALSE;
     g_RbFlt.PrefetchEnabled     = FALSE;
     g_RbFlt.L2Enabled           = FALSE;

@@ -1,0 +1,196 @@
+#Requires -Version 7.2
+# Non-elevated checks by default. -Run creates exactly one new, temporary
+# file-backed disk and uses only the V13 manual attachment on that disk.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Package,
+    [Parameter(Mandatory)][string]$Python,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedManifest,
+    [Parameter(Mandatory)][string]$Audit,
+    [switch]$Run
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$service = 'RAMBlockCacheV13Flt'
+$serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$service"
+$pkg = (Resolve-Path -LiteralPath $Package).Path
+$inf = Join-Path $pkg "$service.inf"
+$catalog = Join-Path $pkg "$service.cat"
+$manifest = Join-Path $pkg 'package.json'
+$test = Join-Path $PSScriptRoot 'v13_volume_smoke.py'
+$flt = Join-Path $env:SystemRoot 'System32/fltmc.exe'
+$toolchain = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '../../build/sources.manifest.json') -Raw | ConvertFrom-Json).toolchain
+$verify = Join-Path $toolchain.winSdkRoot "bin/$($toolchain.winSdkVersion)/x64/signtool.exe"
+function Invoke-CheckedNative([string]$exe, [string[]]$arguments) {
+    & $exe @arguments
+    if ($LASTEXITCODE -ne 0) { throw "$exe failed ($LASTEXITCODE)" }
+}
+function Test-DriverRunning([string]$Name) {
+    $driver = Get-CimInstance Win32_SystemDriver -Filter "Name='$Name'"
+    return ($null -ne $driver -and $driver.State -ne 'Stopped')
+}
+function Assert-LabReady {
+    if ([Environment]::OSVersion.Version.Build -lt 26100) { throw 'Requires Windows 11 24H2 or newer' }
+    if ((Get-FileHash -LiteralPath $manifest).Hash -ne $ExpectedManifest) { throw 'Manifest changed' }
+    $m = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    if ($m.format -ne 'RAMBlockCache-V13-Lab' -or $m.service -ne $service -or
+        $m.version -ne '13.0.0.3' -or !$m.signer) { throw 'Expected the signed V13 lab package' }
+    foreach ($ext in 'sys','inf','cat') {
+        $path = Join-Path $pkg "$service.$ext"
+        if ((Get-FileHash -LiteralPath $path).Hash -ne $m.$ext) { throw "$ext changed" }
+        if ($ext -ne 'inf') {
+            $signature = Get-AuthenticodeSignature -LiteralPath $path
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $m.signer) {
+                throw "Signature rejected for $ext"
+            }
+        }
+        if ($ext -ne 'cat') { Invoke-CheckedNative $verify @('verify','/pa','/c',$catalog,$path) }
+    }
+    $folder = Join-Path $env:SystemRoot 'System32/DriverStore/FileRepository'
+    if ((Test-Path -LiteralPath $serviceKey) -or
+        (Get-ChildItem -LiteralPath $folder -Filter "$service.inf_*" -Directory)) {
+        throw 'V13 already installed or staged. Do not replace an existing installation.'
+    }
+    if ((Test-DriverRunning 'RAMBlockCacheFlt') -or (Test-DriverRunning 'RAMBlockCache')) {
+        throw 'Another RAMBlockCache driver is active'
+    }
+    Invoke-CheckedNative $Python @('-B','-E','-s',$test,'--help')
+    Write-Host 'PASS: V13 preflight'
+}
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class LabDriverPackage {
+    [DllImport("newdev.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    public static extern bool DiInstallDriverW(IntPtr window, string inf, uint flags, out bool reboot);
+    [DllImport("newdev.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    public static extern bool DiUninstallDriverW(IntPtr window, string inf, uint flags, out bool reboot);
+}
+'@
+if (!$Run) { Assert-LabReady; return }
+if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator token required' }
+if (Test-Path -LiteralPath $Audit) { throw 'Use a fresh audit directory' }
+New-Item -Path $Audit -ItemType Directory | Out-Null
+Start-Transcript -LiteralPath (Join-Path $Audit 'run.log') | Out-Null
+$id = [guid]::NewGuid().ToString('N')
+$image = Join-Path $Audit "$id.vhdx"
+$created = $mounted = $installed = $attached = $passed = $false
+$clean = $true
+try {
+    Assert-LabReady
+    if ($image -match '[^ -~]|"' -or (Test-Path -LiteralPath $image)) { throw 'Use a new ASCII lab path' }
+    $script = Join-Path $Audit 'create.txt'
+    # DiskPart only creates a NEW image. Never select a numbered disk or partition.
+    ('create vdisk file="' + $image + '" maximum=128 type=expandable') |
+        Set-Content -LiteralPath $script -Encoding ascii
+    Invoke-CheckedNative "$env:SystemRoot/System32/diskpart.exe" @('/s',$script)
+    $created = $true
+    Mount-DiskImage -ImagePath $image -NoDriveLetter -StorageType VHDX | Out-Null
+    $mounted = $true
+    $disk = Get-DiskImage -ImagePath $image | Get-Disk
+    if (@($disk).Count -ne 1 -or $disk.IsBoot -or $disk.IsSystem -or $disk.Number -eq 0 -or
+        $disk.PartitionStyle -ne 'RAW' -or $disk.Size -ne 128MB -or
+        $disk.CimInstanceProperties['BusType'].Value -ne 15) {
+        throw 'Image is not a new, file-backed lab disk'
+    }
+    $disk | Format-List Number,BusType,PartitionStyle,IsBoot,IsSystem,Size
+    Initialize-Disk -InputObject $disk -PartitionStyle MBR
+    $letter = @('V','T','R','S','X','Y','Z') | Where-Object {
+        "$($_):\" -notin [Environment]::GetLogicalDrives()
+    } | Select-Object -First 1
+    if (!$letter) { throw 'No unused lab drive letter' }
+    $part = New-Partition -InputObject $disk -UseMaximumSize -DriveLetter $letter
+    $fresh = Get-DiskImage -ImagePath $image | Get-Disk
+    if (!$part.DriveLetter -or $part.DiskNumber -ne $fresh.Number -or $fresh.Path -ne $disk.Path -or
+        $fresh.IsBoot -or $fresh.IsSystem -or $part.Size -gt 128MB) {
+        throw 'New partition identity mismatch'
+    }
+    $drive = "$($part.DriveLetter):"
+    if ($drive -eq $env:SystemDrive -or $drive -eq 'C:') { throw 'System disk forbidden' }
+    $label = 'RBC-' + $id.Substring(0,10)
+    Format-Volume -Partition $part -FileSystem NTFS -NewFileSystemLabel $label -Confirm:$false | Out-Null
+    $vol = Get-Volume -DriveLetter $part.DriveLetter
+    if ($vol.FileSystemLabel -ne $label -or $vol.FileSystem -ne 'NTFS') { throw 'Test volume mismatch' }
+    $root = "$drive\RBC-V13-$id"
+    [IO.Directory]::CreateDirectory($root) | Out-Null
+    Write-Host "Created isolated volume $drive"
+    # Close the fixture writer and detach the entire temporary filesystem.
+    # Do not purge global Windows cache or relax the driver's section checks.
+    Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root,'--prepare')
+    Dismount-DiskImage -ImagePath $image | Out-Null
+    $mounted = $false
+    Mount-DiskImage -ImagePath $image -StorageType VHDX -NoDriveLetter | Out-Null
+    $mounted = $true
+    $fresh = Get-DiskImage -ImagePath $image | Get-Disk
+    if (@($fresh).Count -ne 1 -or $fresh.IsSystem -or $fresh.IsBoot -or $fresh.Size -ne 128MB -or
+        $fresh.CimInstanceProperties['BusType'].Value -ne 15) { throw 'Wrong disk after remount' }
+    $part = $fresh | Get-Partition
+    if (@($part).Count -ne 1 -or ($part | Get-Volume).FileSystemLabel -ne $label) {
+        throw 'Wrong partition after remount'
+    }
+    if (!$part.DriveLetter -or [int][char]$part.DriveLetter -eq 0) {
+        Set-Partition -InputObject $part -NewDriveLetter $letter
+        $part = $fresh | Get-Partition
+    }
+    if ($part.DriveLetter -ne $letter -or !(Test-Path -LiteralPath $root)) {
+        throw 'Lab mount changed after remount'
+    }
+    Write-Host "Remounted $drive with the prepared fixture set"
+    $reboot = $false
+    if (![LabDriverPackage]::DiInstallDriverW([IntPtr]::Zero,$inf,0,[ref]$reboot)) {
+        throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    }
+    $installed = $true
+    if ($reboot) { throw 'Installation requested a reboot. No restart will be performed.' }
+    $instance = Get-ItemProperty -LiteralPath "$serviceKey\Parameters\Instances\$service Instance"
+    if ($instance.Flags -ne 1 -or $instance.Altitude -ne '370030.13' -or
+        (Get-ItemProperty -LiteralPath $serviceKey).Start -ne 3) { throw 'Not manual-only' }
+    if (Test-DriverRunning $service) { Invoke-CheckedNative $flt @('unload',$service) }
+    New-ItemProperty -LiteralPath $serviceKey -Name EnableTelemetry -PropertyType DWord -Value 1 -Force | Out-Null
+    Invoke-CheckedNative $flt @('load',$service)
+    $target = Get-Partition -DriveLetter $part.DriveLetter
+    if ($target.DiskNumber -ne (Get-DiskImage -ImagePath $image | Get-Disk).Number -or
+        (Get-Volume -DriveLetter $part.DriveLetter).FileSystemLabel -ne $label) { throw 'Mount changed' }
+    Invoke-CheckedNative $flt @('attach',$service,$drive)
+    $attached = $true
+    $instances = @(Invoke-CheckedNative $flt @('instances','-f',$service))
+    $instances | Write-Output
+    if (($instances -match 'C:') -or !($instances -match [regex]::Escape($drive))) {
+        throw 'Unexpected filter attachment'
+    }
+    Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root)
+    $passed = $true
+} catch {
+    Write-Host $_.Exception.Message $_.ScriptStackTrace
+} finally {
+    # Clean up only things created in this run. Unload even if detach failed.
+    if ($attached) {
+        try { Invoke-CheckedNative $flt @('detach',$service,$drive) }
+        catch { Write-Host "Detach failed: $_" }
+    }
+    if ($installed) {
+        try {
+            if (Test-DriverRunning $service) { Invoke-CheckedNative $flt @('unload',$service) }
+            if (Test-DriverRunning $service) { throw 'V13 remains loaded' }
+            $reboot = $false
+            if (![LabDriverPackage]::DiUninstallDriverW([IntPtr]::Zero,$inf,0,[ref]$reboot)) {
+                throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+            }
+            for ($i=0; $i -lt 10 -and (Test-Path -LiteralPath $serviceKey); $i++) { Start-Sleep -Milliseconds 300 }
+            if ($reboot -or (Test-Path -LiteralPath $serviceKey)) { throw 'Uninstall pending. No restart performed.' }
+            Write-Host 'PASS: V13 removed'
+        } catch { $clean = $false; Write-Host "Driver cleanup: $_" }
+    }
+    try {
+        if ($mounted) { Dismount-DiskImage -ImagePath $image | Out-Null }
+        if ($created -and (Test-Path -LiteralPath $image)) {
+            if ((Get-DiskImage -ImagePath $image).Attached) { throw 'Image still mounted' }
+            Remove-Item -LiteralPath $image -Force
+            Write-Host 'PASS: temporary disk removed'
+        }
+    } catch { $clean = $false; Write-Host "Image cleanup: $_" }
+    Stop-Transcript | Out-Null
+    @{ passed=$passed; cleanup=$clean } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Audit 'result.json')
+}
+if (!$clean -or !$passed) { exit 1 }

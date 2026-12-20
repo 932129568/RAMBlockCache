@@ -1,11 +1,12 @@
 # V13 读缓存与真实应用验证
 
-更新于 2026-12-20。13.0.0.2 是未签名的 Windows x64 实验构建。仓库只交付源码。旧版 V11 的回写和 L2 不属于这个只读过滤器。
+更新于 2026-12-20。13.0.0.3 是 Windows 11 24H2 及以上的 x64 测试构建，使用实验室签名。仓库只交付源码。旧版 V11 的回写和 L2 不属于这个只读过滤器。
 
 ## 代码与边界
 
 - `src/core-rs/src/read_plan.rs` 计算读窗口和完整回填区间。C 参考实现继续服务 V11/V12 和差分测试。
-- `src/core-rs/src/cache.rs` 管理按需分配的四路组相联读缓存、流身份、视图代次、并发访问、淘汰与低内存释放。冲突时放弃该次命中或回填。流关闭时跳过正在使用的组，未释放的块可由后续替换、内存压力或卸载回收。重新打开文件得到新身份。
+- `src/core-rs/src/cache.rs` 管理按需分配的四路组相联读缓存、流身份、视图代次、并发访问、淘汰与低内存释放。冲突时放弃该次命中或回填。64 槽活跃表按代次隔离身份，流关闭只注销身份。维护线程每 500 ms 扫描最多 4 组，每组 256 个集合，遇到争用在下一轮重试。低内存时暂停回填并回收缓存，维护线程启动失败会阻止过滤器启动。实验数据预算为 128 MiB。
+- V13 对普通无缓冲 IRP 的可回填缺失使用私有非分页缓冲区和独立 MDL，成功插入的 MDL 由 FltMgr 释放。将实际返回字节交付给原缓冲区后，只有完整成功的读能从私有缓冲回填。短读、撤销、失败、系统缓冲和链式 MDL 不回填。参见 [Windows 直接 I/O 注意事项](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/errors-in-direct-i-o) 和 [FltMgr 缓冲交换规则](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/modifying-parameters)。
 - 每组优先替换同键、空位及本流旧代数据。容量用尽时采用双峰插入策略，通常把新块放到最低优先级，每 32 次替换提升一次。命中提升优先级。这样长扫描可以复用一个位置，同时保留重复读取的数据。
 - `src/core-rs/platform.c` 负责 Windows 非分页池及 C 配置和统计结构。FltMgr 回调、MDL、文件对象引用与工作队列仍在 `src/minifilter`。V13 的链接输入排除了六个 C 缓存文件。普通缓冲读、映射和分页 I/O 仍交给 Windows，驱动只接纳符合原准入条件的读。内存预算统计覆盖块数据，元数据和暂存缓冲另计。
 - Rust 桥接按运行中的服务选择端口，两者同时运行时报告冲突。界面按实际版本显示 V12 或 V13。支持新版驱动的完整块和映射诊断，不把缺失字段当成零。
@@ -65,4 +66,35 @@ foreach ($exe in 'clash-verge.exe','verge-mihomo.exe') {
 python -B tests/e2e/v13_clash_startup.py "$bin/clash-verge.exe" src/tools/rbprewarm/build/rbprewarm.exe "$env:TEMP/verge-pairs-01" --pairs 6 --mib 16
 ```
 
-驱动实机验证另行进行。实验服务 `RAMBlockCacheV13Flt`、同名 SYS/INF、端口和实验高度与 V12 分开。实例仅手动挂载。测试高度 370030.13 不用于发布。当前尚未验证目录签名、装卸、写入与映射竞争、低内存下的内核行为、Driver Verifier 和重启恢复。需在可恢复的测试机和测试卷上验证，勿双层加载或将实验包覆盖到 V12。
+## 4 MiB 启动对照
+
+独立批次使用一次初始化、三次训练和六组三路交叉对照。每种顺序出现一次。训练只记录窗口首次响应时主程序映像的驻留页号，三个样本各为 2,050、1,883 和 1,904 页。Rust 工具按 PE 节表换算文件偏移，按重合字节和出现次数平方评分，合并 64 KiB 块，最终选定 34 段。训练时间不计入对照。驻留信号只反映 [QueryWorkingSetEx](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingsetex) 的采样时刻，不代表物理文件访问轨迹。
+
+| 方案 | 窗口中位数 ms | 首页中位数 ms | 首页相对直接启动配对差 ms | 首页更快组数 |
+|---|---:|---:|---:|---:|
+| 直接启动 | 469.99 | 856.02 | — | — |
+| 开头 4 MiB | 496.885 | 859.61 | +6.175 | 3/6 |
+| 按样本选 4 MiB | 512.92 | 879.78 | +18.535 | 1/6 |
+
+三种方案的来宾机总读取中位数均为 752,128 字节、28 次。PDH 计数包含背景读取。两种预读均无稳定收益，保持默认直接启动。V13 在此期间未加载。不同批次的 16 MiB 和 4 MiB 数据不作配对比较。以下命令适用于无代理的隔离账户。
+
+```powershell
+cargo build --offline --release --manifest-path src/core-rs/Cargo.toml --bin rbc-startup
+python -B tests/e2e/v13_clash_startup.py "$bin/clash-verge.exe" src/tools/rbprewarm/build/rbprewarm.exe "$env:TEMP/verge-4m" --planner src/core-rs/target/release/rbc-startup.exe --pairs 6 --mib 4
+```
+
+## 13.0.0.3 受控装载记录
+
+实验服务 `RAMBlockCacheV13Flt`、同名 SYS/INF、端口和实验高度与 V12 分开。仅手动挂载。测试高度 370030.13 不用于发布。独立 INF 使用 [Driver Store 原始驱动包](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/creating-a-primitive-driver) 和 [Parameters 下的实例注册](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/creating-an-inf-file-for-a-minifilter-driver)。打包工具 `src/scripts/New-V13LabPackage.ps1` 默认只生成未签名包。签名需要显式指定已审核的 SYS 哈希和现有测试证书指纹。未改动系统信任库。
+
+本次 InfVerif /w、Inf2Cat、文件验签、SYS 和 INF 目录成员检查通过。Windows build 26300 的隔离实验只挂载了新建的 128 MiB NTFS 虚拟盘。测试过程中 V12 已停止。每种读取跑六轮，校验了 SHA-256 和后续缓冲读取内容。
+
+| 读取大小 | 并发数 | 缺少上下文的请求 | 准入请求 | 命中 |
+|---|---:|---:|---:|---:|
+| 64 KiB | 1 | 48 | 0 | 0 |
+| 4 KiB | 1 | 768 | 0 | 0 |
+| 16 KiB | 2 | 384 | 0 | 0 |
+
+三次打开都观察到已有数据映射，测试按零命中判失败。未触发的内核命中、私有回填和并发关闭不可算作实机通过。已卸载过滤器，Windows 安装日志确认删除驱动库包，临时 VHDX 已移除。首次清理时服务项仍标记为待删除，需重启后复核。
+
+后续测试入口为 `tests/e2e/Invoke-V13VolumeLab.ps1`，默认只预检。新的待验证流程把样本写入和实测分到临时卷的两次挂载中，首次读取用独占句柄，验证覆盖后的直读与缓冲读。保留数据映射保护。还需验证低内存、竞争失效、Driver Verifier 和重启恢复。勿将实验包覆盖到 V12。

@@ -529,12 +529,13 @@
       "platform": "src/core-rs/platform.c",
       "cacheHost": "test_v13_cache",
       "service": "RAMBlockCacheV13Flt",
+      "infTemplate": "src/minifilter/V13Lab.inf.in",
       "testAltitude": "370030.13",
       "target": "x86_64-pc-windows-msvc",
       "reference": "src/core/read_plan.c",
       "abi": ["rb_read_plan_chunk", "rb_read_full_blocks", "rb_read_has_full_block"],
       "host": "test_v13_plan_diff",
-      "driverVersion": "13.0.0.2",
+      "driverVersion": "13.0.0.3",
       "driverDate": "12/20/2026"
     },
     "minifilter": {

@@ -14,6 +14,8 @@ unsafe extern "C" {
 const WAYS: usize = 4;
 const GROUP: usize = 256;
 const MAX_SETS: usize = 131072;
+const STREAMS: usize = 64; // RB_FLT_STREAM_LIMIT in rb_flt_common.h
+const SWEEP_GROUPS: usize = 4;
 
 #[cfg(feature = "replay")]
 pub mod lab;
@@ -57,6 +59,8 @@ struct Engine {
     sets: usize,
     groups: *mut AtomicPtr<Set>,
     next: AtomicU64,
+    live: [AtomicU64; STREAMS],
+    cursor: AtomicU64,
     bytes: AtomicU64,
     limit: AtomicU64,
     tick: AtomicU64,
@@ -67,7 +71,6 @@ struct Stream {
     engine: *const Engine,
     owner: u64,
     generation: AtomicU64,
-    touched: [AtomicU64; MAX_SETS / GROUP / 64],
 }
 
 // Invariants for these private types: a stream holds its engine alive, groups
@@ -76,6 +79,14 @@ unsafe impl Sync for Engine {}
 unsafe impl Sync for Stream {}
 
 impl Engine {
+    fn live_owner(&self, id: u64) -> &AtomicU64 {
+        &self.live[id as usize & (STREAMS - 1)]
+    }
+
+    fn retired(&self, id: u64) -> bool {
+        self.live_owner(id).load(Acquire) != id
+    }
+
     fn size(&self) -> usize {
         1 << self.shift
     }
@@ -104,7 +115,7 @@ impl Engine {
         }
     }
 
-    fn locate(&self, owner: u64, block: u64, fill: bool) -> Option<(&Set, usize)> {
+    fn locate(&self, owner: u64, block: u64, fill: bool) -> Option<&Set> {
         // Stripe sequential blocks evenly. Hash the stream independently.
         let index = (block ^ owner.wrapping_mul(0x9e3779b97f4a7c15)) as usize & (self.sets - 1);
         let n = index / GROUP;
@@ -113,17 +124,19 @@ impl Engine {
             return None;
         }
         // SAFETY: index < sets. Groups are immutable allocations after publication.
-        Some((unsafe { &*ptr.add(index % GROUP) }, n))
+        Some(unsafe { &*ptr.add(index % GROUP) })
     }
 
-    fn trim(&self, stream: Option<&Stream>, destroy: bool) -> u64 {
+    fn trim(&self, retired_only: bool, destroy: bool) -> u64 {
         let mut freed = 0;
-        for n in 0..self.sets.div_ceil(GROUP) {
-            if let Some(s) = stream {
-                if !s.touched.get(n / 64).is_some_and(|v| v.load(Acquire) & (1 << (n % 64)) != 0) {
-                    continue;
-                }
-            }
+        let count = self.sets.div_ceil(GROUP);
+        // A periodic sweep retries busy sets on its next lap. Both count
+        // and SWEEP_GROUPS are powers of two. Shutdown visits every group.
+        let start = if retired_only {
+            self.cursor.fetch_add(SWEEP_GROUPS as u64, Relaxed) as usize & (count - 1)
+        } else { 0 };
+        let end = if retired_only { count.min(start + SWEEP_GROUPS) } else { count };
+        for n in start..end {
             let page = self.group(n, false);
             if page.is_null() {
                 continue;
@@ -133,7 +146,7 @@ impl Engine {
                 let set = unsafe { &*page.add(i) };
                 set.with_set(|ways| {
                     for entry in ways {
-                        if !entry.data.is_null() && stream.is_none_or(|s| s.owner == entry.owner) {
+                        if !entry.data.is_null() && (!retired_only || self.retired(entry.owner)) {
                             // No aliases escape the set lock.
                             unsafe { rb_pool_free(entry.data) };
                             entry.data = null_mut();
@@ -168,7 +181,7 @@ impl Stream {
             let block = at >> e.shift;
             let start = at as usize & (e.size() - 1);
             let count = (len - done).min(e.size() - start);
-            let Some((set, _)) = e.locate(self.owner, block, false) else { return false };
+            let Some(set) = e.locate(self.owner, block, false) else { return false };
             if set.with_set(|ways| {
                 let stamp = Set::next_stamp(ways, e.tick.load(Relaxed));
                 for entry in ways {
@@ -202,7 +215,7 @@ impl Stream {
                 return;
             }
             let block = (offset + done as u64) >> e.shift;
-            let Some((set, group)) = e.locate(self.owner, block, true) else { return };
+            let Some(set) = e.locate(self.owner, block, true) else { return };
             set.with_set(|ways| {
                 if generation != self.generation.load(Acquire) || e.pressure.load(Acquire) {
                     return;
@@ -212,12 +225,12 @@ impl Stream {
                 let victim = ways.iter_mut().min_by_key(|w| {
                     let rank = if w.owner == self.owner && w.block == block { 0 }
                         else if w.data.is_null() { 1 }
-                        else if w.owner == self.owner && w.generation != generation { 2 }
+                        else if e.retired(w.owner) || (w.owner == self.owner && w.generation != generation) { 2 }
                         else { 3 };
                     (rank, w.last)
                 });
                 let Some(slot) = victim else { return };
-                let replacing = !slot.data.is_null()
+                let replacing = !slot.data.is_null() && !e.retired(slot.owner)
                     && !(slot.owner == self.owner && (slot.block == block || slot.generation != generation));
                 if slot.data.is_null() {
                     let size = e.size() as u64;
@@ -244,9 +257,6 @@ impl Stream {
                 } else {
                     stamp
                 };
-                if let Some(word) = self.touched.get(group / 64) {
-                    word.fetch_or(1 << (group % 64), Release);
-                }
             });
             done += e.size();
         }
@@ -287,7 +297,7 @@ unsafe extern "C" fn rb_v13_create(max: u64, block: u32) -> *mut Engine {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rb_engine_destroy(e: *mut Engine) {
     if let Some(engine) = unsafe { e.as_ref() } {
-        engine.trim(None, true);
+        engine.trim(false, true);
         unsafe {
             rb_pool_free(engine.groups.cast());
             rb_pool_free(e.cast());
@@ -301,28 +311,36 @@ unsafe extern "C" fn rb_stream_create(e: *const Engine, _file: u64) -> *mut Stre
     // A reused file-object address must never inherit data from a prior open.
     let mut previous = engine.next.load(Relaxed);
     loop {
-        let Some(next) = previous.checked_add(1) else { return null_mut() };
+        if previous >= u64::MAX / STREAMS as u64 { return null_mut() }
+        let next = previous + 1;
         match engine.next.compare_exchange_weak(previous, next, Relaxed, Relaxed) {
             Ok(_) => break,
             Err(current) => previous = current,
         }
     }
     let s = unsafe { rb_pool_zero(size_of::<Stream>()) }.cast::<Stream>();
-    if !s.is_null() {
-        unsafe {
-            (*s).engine = e;
-            (*s).owner = previous + 1;
-            (*s).generation.store(1, Relaxed);
+    if s.is_null() { return s }
+    for (index, slot) in engine.live.iter().enumerate() {
+        let owner = (previous + 1) * STREAMS as u64 + index as u64;
+        if slot.compare_exchange(0, owner, AcqRel, Relaxed).is_ok() {
+            unsafe {
+                (*s).engine = e;
+                (*s).owner = owner;
+                (*s).generation.store(1, Relaxed);
+            }
+            return s;
         }
     }
-    s
+    unsafe { rb_pool_free(s.cast()) };
+    null_mut()
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rb_stream_destroy(s: *mut Stream) {
     if let Some(stream) = unsafe { s.as_ref() } {
-        // Contended ways may survive until eviction. Owner IDs never repeat.
-        stream.cache().trim(Some(stream), false);
+        // O(1) context cleanup. Entries contain IDs, never stream pointers.
+        // The next owner of this live slot gets a distinct serial.
+        stream.cache().live_owner(stream.owner).store(0, Release);
         unsafe { rb_pool_free(s.cast()) };
     }
 }
@@ -361,7 +379,13 @@ unsafe extern "C" fn rb_engine_set_dynamic_limit(e: &Engine, bytes: u64) {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rb_engine_apply_pressure(e: &Engine, level: i32) -> u64 {
     e.pressure.store(level >= 2, Release);
-    if level >= 2 { e.trim(None, false) } else { 0 }
+    if level >= 2 { e.trim(false, false) } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rb_v13_reclaim(e: &Engine) -> u64 {
+    if e.bytes.load(Relaxed) == 0 { return 0 }
+    e.trim(true, false)
 }
 
 #[unsafe(no_mangle)]

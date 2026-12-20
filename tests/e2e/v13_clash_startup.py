@@ -8,12 +8,15 @@ from ctypes import wintypes as wt
 import json
 import os
 from pathlib import Path
-import statistics
 import subprocess as sp
 import threading
 import time
 import winreg
 import _winapi
+
+from v13_launch_metrics import GuestDisk, capture_image_pages
+from v13_startup_trials import (LEARNED, PREFIX, file_identity, order, summarize,
+                                verify_response, worker_request)
 
 APP_ID = "io.github.clash-verge-rev.clash-verge-rev"
 REG = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
@@ -141,7 +144,8 @@ def send(pipe, line):
     pipe.stdin.flush()
 
 
-def run_one(exe, env, mode, worker, observer, proxy, restore):
+def run_one(exe, env, mode, worker, observer, proxy, restore, disk, *,
+            request=None, training_path=None):
     check_proxy(proxy, "before launch")
     job = K.CreateJobObjectW(None, None)
     checked(job)
@@ -151,10 +155,10 @@ def run_one(exe, env, mode, worker, observer, proxy, restore):
         limits = ct.create_string_buffer(144)
         wt.DWORD.from_buffer(limits, 16).value = 0x2000
         checked(K.SetInformationJobObject(job, 9, limits, len(limits)))
-        request = json.dumps({"path": str(exe)}, ensure_ascii=False).encode()
+        before_bytes, before_ops = disk.sample()
         start = time.perf_counter()
-        if mode == "prefetch":
-            send(worker, request)
+        if request is not None:
+            send(worker, request[0])
         proc, thread, pid, _ = _winapi.CreateProcess(
             str(exe), sp.list2cmdline([str(exe)]), None, None, False,
             4, env, str(exe.parent), sp.STARTUPINFO())  # CREATE_SUSPENDED
@@ -168,19 +172,25 @@ def run_one(exe, env, mode, worker, observer, proxy, restore):
             if time.perf_counter() - start > 20:
                 raise TimeoutError("No responsive window")
         native = time.perf_counter()
+        if training_path:
+            # Training only. Never query page residency during a timed trial.
+            pages = capture_image_pages(proc, training_path)
         send(observer, str(hwnd).encode())
         reply = receive(observer, 20)
         ready = time.perf_counter()
+        after_bytes, after_ops = disk.sample()
         if reply != b"ok":
             raise RuntimeError(f"Home/Settings unavailable: {reply!r}")
         io = (ct.c_ulonglong * 6)()
         checked(K.GetProcessIoCounters(proc, ct.byref(io)))
         report = dict(mode=mode, window_ms=round((native-start)*1000, 2),
                       ui_ms=round((ready-start)*1000, 2), main_read_transfer=io[3])
-        if mode == "prefetch":
+        report.update(guest_read_bytes=after_bytes-before_bytes, guest_read_ops=after_ops-before_ops)
+        if training_path:
+            report["resident_image_pages"] = pages
+        if request is not None:
             response = json.loads(receive(worker, 5))
-            if not response.get("ok") or not response["requested_bytes"]:
-                raise RuntimeError(response)
+            verify_response(response, request[1])
             report["worker"] = response
         time.sleep(1.5)
         current = proxy_state()
@@ -213,10 +223,17 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--pairs", type=int, default=4, choices=range(0, 21))
     parser.add_argument("--mib", type=int, default=16, choices=range(1, 65))
+    parser.add_argument("--planner", type=Path, help="rbc-startup.exe to learn image ranges")
     parser.add_argument("--restore-proxy", action="store_true",
                         help="Allow temporary proxy changes and restore original settings after each run")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
+    planner = args.planner.resolve(strict=True) if args.planner else None
+    if planner and (not args.pairs or args.pairs % 6):
+        parser.error("With --planner use 6, 12 or 18 matched groups (--pairs)")
+    identity = file_identity(exe)
+    budget = args.mib << 20
+    requests = {PREFIX: worker_request(exe, identity[2], budget)}
     if ct.sizeof(ct.c_void_p) != 8 or exe.name.lower() != "clash-verge.exe":
         parser.error("Requires x64 Python and extracted clash-verge.exe")
     active = sp.check_output(["tasklist.exe", "/FO", "CSV", "/NH"]).lower()
@@ -241,31 +258,48 @@ def main():
             "language: en\nenable_tun_mode: false\nenable_system_proxy: false\n"
             "enable_auto_launch: false\nenable_proxy_guard: false\nenable_silent_start: false\n"
             "enable_global_hotkey: false\nauto_check_update: false\n", encoding="utf8")
-        with child(["powershell.exe", "-NoProfile", "-EncodedCommand", code]) as observer, \
+        with GuestDisk() as disk, \
+                child(["powershell.exe", "-NoProfile", "-EncodedCommand", code]) as observer, \
                 child([str(args.worker.resolve(strict=True)), "--worker", "--budget-mib", str(args.mib)]) as worker:
             if receive(observer, 20) != b"ready":
                 raise RuntimeError("UI Automation did not start")
             if json.loads(receive(worker, 10)) != {"ready": True}:
                 raise RuntimeError("Prewarm worker did not start")
-            modes = ["init"]
-            for i in range(args.pairs):
-                modes.extend(["direct", "prefetch"][::1 if i % 2 == 0 else -1])
-            for mode in modes:
-                row = run_one(exe, env, mode, worker, observer, proxy, args.restore_proxy)
+            def measure(mode, group=0, sample=None):
+                if file_identity(exe) != identity:
+                    raise RuntimeError("Executable changed during the batch")
+                row = run_one(exe, env, mode, worker, observer, proxy, args.restore_proxy,
+                              disk, request=requests.get(mode), training_path=sample)
+                row["group"] = group
                 print(json.dumps(row), flush=True)
                 results.append(row)
                 with (out / "runs.jsonl").open("a", encoding="utf8") as log:
                     print(json.dumps(row), file=log)
+            measure("init")
+            if planner:
+                samples = [out / f"sample-{i}.txt" for i in range(1, 4)]
+                for sample in samples:
+                    measure("train", sample=sample)
+                raw = sp.check_output([str(planner), str(exe), str(args.mib), *map(str, samples)],
+                                      timeout=20, creationflags=sp.CREATE_NO_WINDOW)
+                plan = json.loads(raw)
+                if plan.get("sample_count") != len(samples):
+                    raise RuntimeError("Planner did not use all training samples")
+                requests[LEARNED] = worker_request(exe, identity[2], budget, plan)
+                (out / "ranges.json").write_bytes(raw)
+                print(f"Learned {len(plan['ranges'])} ranges, {requests[LEARNED][1]} bytes", flush=True)
+            for i in range(args.pairs):
+                for mode in order(i, planner is not None):
+                    measure(mode, group=i+1)
     finally:
         roaming.rename(out / "roaming")
         if local.exists():
             local.rename(out / "local")
-    for metric in ("window_ms", "ui_ms"):
-        if not args.pairs:
-            break
-        direct, warm = ([r[metric] for r in results if r["mode"] == m] for m in ("direct", "prefetch"))
-        print(metric, "direct", statistics.median(direct), "prefetch", statistics.median(warm),
-              "median paired delta", statistics.median(b-a for a, b in zip(direct, warm)))
+    if args.pairs:
+        report = summarize(results, args.pairs, planner is not None)
+        (out / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf8")
+        for name, metric in report["metrics"].items():
+            print(name, metric["median"])
 
 
 if __name__ == "__main__":

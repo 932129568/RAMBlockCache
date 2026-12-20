@@ -2,6 +2,10 @@
  * RAMBlockCache V12.2 FltMgr Minifilter — 驱动入口、低内存自动收缩、后台刷脏与端口接线
  */
 #include "rb_flt_common.h"
+#ifdef RB_V13_LAB
+rb_u64 rb_v13_reclaim(rb_engine *engine);
+C_ASSERT(RB_FLT_STREAM_LIMIT == 64);
+#endif
 
 RB_FLT_GLOB g_RbFlt = { 0 };
 static HANDLE g_MaintenanceThread;
@@ -122,6 +126,10 @@ static VOID NTAPI RbFltMaintenanceThread(PVOID StartContext)
         } else if (InterlockedExchange(&g_RbFlt.LowMemActive, 0) != 0) {
             rb_engine_set_dynamic_limit(g_RbFlt.Engine, 0);
             rb_engine_apply_pressure(g_RbFlt.Engine, 0);
+#ifdef RB_V13_LAB
+        } else {
+            rb_v13_reclaim(g_RbFlt.Engine);
+#endif
         }
     }
 }
@@ -296,9 +304,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     rb_config ecfg;
 
     RtlZeroMemory(&g_RbFlt, sizeof(g_RbFlt));
-    g_RbFlt.CacheSizeMB         = 2048;
     g_RbFlt.BlockSize           = 4096;
+#ifdef RB_V13_LAB
+    g_RbFlt.CacheSizeMB         = 128;
+    g_RbFlt.FlushIntervalMs     = 500;
+#else
+    g_RbFlt.CacheSizeMB         = 2048;
     g_RbFlt.FlushIntervalMs     = 2000;
+#endif
     g_RbFlt.WriteBackDefault    = FALSE;  /* 安全默认直写（R3 红线） */
     g_RbFlt.ReadEnabledDefault  = TRUE;
     g_RbFlt.WriteEnabledDefault = FALSE;
@@ -342,7 +355,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         }
     }
 
+#ifdef RB_V13_LAB
+    /* The lab cache depends on periodic reclamation and pressure sampling. */
+    {
+#else
     if (RbFltOptionEnabled(RegistryPath, L"EnableMaintenance")) {
+#endif
         st = RbFltStartMaintenance(DriverObject);
         if (!NT_SUCCESS(st)) {
             goto fail;

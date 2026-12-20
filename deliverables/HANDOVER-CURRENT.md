@@ -13,7 +13,14 @@
 
 ## §0 当前工作树（2026-12-20）
 
-当前批次为 V13 13.0.0.2。用户希望集中完成 Rust 迁移后统一验证。入口见 [V13 构建和回放](design/v13-rust-core.md)。第一条命令为 `./build/build.ps1 -Target v13-minifilter`。本机 Rust 工具链在 `%LOCALAPPDATA%/RAMBlockCache-Toolchain/Rust/msvc-1.100.1/bin`，需加入当前进程 PATH。
+当前批次为 V13 13.0.0.3。先读 [V13 构建、回放和实机记录](design/v13-rust-core.md)。用户已允许保存、推送后重启虚拟机。恢复后第一条命令为 `sc.exe query RAMBlockCacheV13Flt`，预期返回 1060。核对服务键和 Driver Store 均无残留、旧 RAMBlockCacheFlt 仍已停止、临时盘已卸载。不要手动删除服务注册表键。本地工作区保留 main 的原有工作状态，远程开发分支为 v13-rust-cache。同步前先核对文件内容，勿覆盖工作区。
+
+- `%LOCALAPPDATA%/RAMBlockCache-Toolchain/V13-ReadPlanning` 下 `lab-03-signed` 为本轮测试签名包，`live-03-01/run.log` 为首次装载记录。未签名 SYS 25,600 字节，SHA-256 `9f3580240149b4407a5b2e20478dba85df6aef7c513dc5dfb7c74abf9ce5c5a9`。签名、目录成员验证和 V 盘手动装载成功，未挂载 C 盘。18 轮内容校验通过，三个文件均被数据映射门拦截，1,200 次读全部缺少上下文，零命中，测试未通过。过滤器已卸载，驱动库包和虚拟盘已移除，但服务项仍为停止、禁用、DeleteFlag=1。
+- 复测脚本已调整为创建样本后重挂临时 NTFS 卷，尚未实跑。先用 `tests/e2e/Invoke-V13VolumeLab.ps1 -Package $signed -Python $python -ExpectedManifest (Get-FileHash "$signed/package.json").Hash -Audit $newAudit` 做预检，使用新证据目录。实际装载需管理员权限与 -Run，不能覆盖已有服务。若仍因数据映射旁路，继续诊断来源，不能放宽一致性条件。
+- Rust 只读引擎新增流身份注销和分批回收，预算 128 MiB。C 适配改为私有回填。已通过 Release 和 ASan 两套宿主各 16,000 次并发操作、2,048 次并发关闭、私有交付回归、读规划差分与稀疏读取测试。Rust 工具链在 `%LOCALAPPDATA%/RAMBlockCache-Toolchain/Rust/msvc-1.100.1/bin`。
+- Clash Verge Rev 热启动三路对照为 `V13-ClashVerge/learn4-r1/summary.json`。直接、固定开头 4 MiB、按样本 4 MiB 的首页中位数分别为 856.02、859.61、879.78 ms。三组来宾机读盘中位数相同，未启用默认预读。代理已逐轮恢复并复核。
+
+### 上一批 13.0.0.2 记录
 
 - 实验包在 `src/minifilter/x64/V13/lab`。独立服务 RAMBlockCacheV13Flt 使用手动挂载。未签名 SYS 25,600 字节，SHA-256 `a7087b1318f478615bcb334a73344b66f79f08c3645f34e517c76c2158f398f2`。此前与 V12 同名的实验输出已移出构建目录。虚拟机 01:53 重启后原服务 RAMBlockCacheFlt 为手动、已停止。
 - 缓存命中、回填、淘汰、失效和压力回收已链接 Rust。保留 C 的 FltMgr 适配和原有准入条件。六项核心宿主运行、20 项桥接测试、41 项状态及启动界面测试通过。尚未实机装载。

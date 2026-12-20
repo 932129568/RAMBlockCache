@@ -303,7 +303,7 @@ def measurement(digest, bytes_read, timed_ns, elapsed_ns):
     }
 
 
-def read_v12_snapshot(command, keys):
+def read_v12_snapshot(command, keys, *, lab_v13=False):
     fltlib = ctypes.WinDLL("fltlib")
     kernel = ctypes.WinDLL("kernel32")
     handle, dword, pointer = wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p
@@ -314,7 +314,8 @@ def read_v12_snapshot(command, keys):
                 pointer, dword, pointer, dword, ctypes.POINTER(dword))
     close = bind(kernel, "CloseHandle", wintypes.BOOL, handle)
     port = handle()
-    status = connect(r"\RAMBlockCacheFltPort", 0, None, 0, None, ctypes.byref(port))
+    name = r"\RAMBlockCacheV13FltPort" if lab_v13 else r"\RAMBlockCacheFltPort"
+    status = connect(name, 0, None, 0, None, ctypes.byref(port))
     if status < 0:
         raise OSError(f"V12 telemetry connection failed: 0x{status & 0xffffffff:08X}")
     try:

@@ -174,6 +174,9 @@ typedef struct _RB_FLT_READ_FILL_CTX {
     ULONG                 FillPrefix;
     ULONG                 FillLength;
     PVOID                 TmpBuf;
+#ifdef RB_V13_LAB
+    PVOID                 OriginalMapping;
+#endif
     PNPAGED_LOOKASIDE_LIST StageList;
 } RB_FLT_READ_FILL_CTX, *PRB_FLT_READ_FILL_CTX;
 

@@ -3,6 +3,9 @@
  */
 #include "rb_flt_common.h"
 #include "../core/read_plan.h"
+#ifdef RB_V13_LAB
+#include "rb_read_delivery.h"
+#endif
 
 static BOOLEAN RbFltStreamActive(PRB_FLT_STREAM_CTX sctx)
 {
@@ -49,8 +52,12 @@ static VOID NTAPI RbFltFillWorker(
     UNREFERENCED_PARAMETER(FltObject);
 
     if (RbFltStreamActive(sctx)) {
+        PUCHAR input = (PUCHAR)fill->TmpBuf;
+#ifdef RB_V13_LAB
+        input += fill->FillPrefix;
+#endif
         rb_read_commit_gen(sctx->Stream, (rb_u64)fill->FillOffset,
-                           fill->TmpBuf, (size_t)fill->FillLength, fill->Gen);
+                           input, (size_t)fill->FillLength, fill->Gen);
     }
 
     RbFltReleaseFill(fill);
@@ -124,6 +131,13 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
     PMDL mdl;
 
     *CompletionContext = NULL;
+#ifdef RB_V13_LAB
+    /* Normal direct I/O only. MDL completion, system buffers and chained
+       layouts have their own ownership and completion contracts. */
+    if (Data->Iopb->MinorFunction != 0 || FLT_IS_SYSTEM_BUFFER(Data)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+#endif
     if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
@@ -167,6 +181,14 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
         FltReleaseContext(sctx);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
+#ifdef RB_V13_LAB
+    mdl = Data->Iopb->Parameters.Read.MdlAddress;
+    if (!mdl || mdl->Next) {
+        RbFltCountAdmission(RbFltDiagReadBuffer);
+        FltReleaseContext(sctx);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+#endif
     buffer = RbFltMapReadBuffer(Data, len);
     if (!buffer) {
         RbFltCountAdmission(RbFltDiagReadBuffer);
@@ -236,6 +258,29 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI RbFltPreRead(
     fill->FillLength = (ULONG)fillLength;
     fill->TmpBuf    = stage;
     fill->StageList = stageList;
+#ifdef RB_V13_LAB
+    /* The original MDL locks pages, not their contents. Read misses into
+       private storage so caller writes can never become cache fills. The
+       length is already a sector multiple. Discard partial hit scratch. */
+    if (((ULONG_PTR)stage & sctx->AlignmentMask) != 0 ||
+        !RbFltReadEligible(sctx, fileObject)) {
+        RbFltReleaseFill(fill);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    mdl = IoAllocateMdl(stage, len, FALSE, FALSE, NULL);
+    if (!mdl) {
+        RbFltReleaseFill(fill);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    RtlZeroMemory(stage, len);
+    MmBuildMdlForNonPagedPool(mdl);
+    fill->OriginalMapping = buffer;
+    /* FltMgr owns the MDL after insertion. We own the stage until delivery
+       and (if queued) the final commit have both completed. */
+    Data->Iopb->Parameters.Read.ReadBuffer = stage;
+    Data->Iopb->Parameters.Read.MdlAddress = mdl;
+    FltSetCallbackDataDirty(Data);
+#endif
     *CompletionContext = fill;
     return FLT_PREOP_SUCCESS_WITH_CALLBACK;
 }
@@ -246,6 +291,30 @@ FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostRead(
 {
     PRB_FLT_READ_FILL_CTX fill = (PRB_FLT_READ_FILL_CTX)CompletionContext;
 
+#ifdef RB_V13_LAB
+    if (fill && !FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING)) {
+        /* Completion must deliver actual bytes even after cache revocation,
+           low-memory transitions or worker allocation failure. */
+        RB_DELIVERY_RESULT result = RbDeliverPrivateRead(
+            fill->OriginalMapping, fill->TmpBuf, fill->ReadLength, Data->IoStatus.Information,
+            NT_SUCCESS(Data->IoStatus.Status) && Data->IoStatus.Status != STATUS_REPARSE,
+            Data->IoStatus.Status == STATUS_BUFFER_OVERFLOW);
+        if (result == RbDeliveryInvalid) {
+            Data->IoStatus.Status = STATUS_DATA_ERROR;
+            Data->IoStatus.Information = 0;
+        } else if (result == RbDeliveryCanFill && RbFltStreamActive(fill->StreamCtx)) {
+            PFLT_GENERIC_WORKITEM workItem = FltAllocateGenericWorkItem();
+            if (workItem) {
+                if (NT_SUCCESS(FltQueueGenericWorkItem(workItem, FltObjects->Instance,
+                                                       RbFltFillWorker,
+                                                       DelayedWorkQueue, fill))) {
+                    return FLT_POSTOP_FINISHED_PROCESSING;
+                }
+                FltFreeGenericWorkItem(workItem);
+            }
+        }
+    }
+#else
     if (fill && !FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING) &&
         NT_SUCCESS(Data->IoStatus.Status) &&
         Data->IoStatus.Information == (ULONG_PTR)fill->ReadLength &&
@@ -265,6 +334,7 @@ FLT_POSTOP_CALLBACK_STATUS FLTAPI RbFltPostRead(
         }
     }
 
+#endif
     if (fill) {
         RbFltReleaseFill(fill);
     }

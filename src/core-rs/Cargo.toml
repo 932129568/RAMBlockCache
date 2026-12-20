@@ -1,6 +1,6 @@
 [package]
 name = "rbc-core"
-version = "13.0.0-dev.2"
+version = "13.0.0-dev.3"
 edition = "2024"
 publish = false
 
@@ -9,6 +9,10 @@ path = "src/lib.rs"
 
 [features]
 replay = []
+
+[[bin]]
+name = "rbc-startup"
+path = "src/startup.rs"
 
 [[bin]]
 name = "rbc-replay"

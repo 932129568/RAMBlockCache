@@ -4,7 +4,7 @@ Windows RAM 缓存项目包含 V11 卷过滤器、V12 文件系统过滤器和 V
 
 ## 当前开发进度
 
-2026-12-20 的 V13 13.0.0.2 已完成只读缓存引擎接入、用户态并发测试和文件内容回放。驱动尚未签名或加载。普通应用启动收益仍需单独测量。
+2026-12-20 的 V13 13.0.0.3 已完成实验室测试签名和隔离卷首次装载。三种读取的内容校验通过，但 Windows 数据映射使全部请求绕过 L1，驱动命中尚未验证。Clash Verge Rev 热启动对照中，4 MiB 预读没有降低读盘量或启动时间，保持默认直接启动。
 
 - [V13 构建、验证记录与 Clash Verge Rev 复现步骤](deliverables/design/v13-rust-core.md)
 - [当前交接](deliverables/HANDOVER-CURRENT.md) 与 [已知问题](KNOWN_ISSUES.md)

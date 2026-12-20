@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "rbc-core"
-version = "13.0.0-dev.2"
+version = "13.0.0-dev.3"

@@ -1014,21 +1014,24 @@ function Build-Minifilter([string]$RustObject) {
         if (-not (Test-Path -LiteralPath $sys)) { Fail "link produced no $image" }
         if ($RustObject) {
             $map = Get-Content -LiteralPath "$outRel\V13.map"
-            foreach ($entry in @('rb_read_try_cache','rb_read_commit_gen','rb_engine_apply_pressure','rb_stream_create','rb_stream_view_gen_bump')) {
+            foreach ($entry in @('rb_read_try_cache','rb_read_commit_gen','rb_engine_apply_pressure','rb_stream_create','rb_stream_view_gen_bump','rb_v13_reclaim')) {
                 if (!($map -match ("\b$entry\s+.*rbc_cache\.obj"))) { Fail "Expected Rust implementation of $entry" }
             }
             if (-not ($map -match 'rb_read_full_blocks\s+.*rbc_plan\.obj')) {
                 Fail 'V13 map does not show the Rust refill planner'
             }
-            $inf = [IO.File]::ReadAllText((Join-Path $wd 'RAMBlockCacheFlt.inf'))
-            $inf = $inf.Replace('RAMBlockCache V12', 'RAMBlockCache V13')
-            $inf = $inf.Replace('RAMBlockCacheFlt', $v.service).Replace('370030', $v.testAltitude)
-            $inf = $inf -replace '(?m)^Instance1.Flags\s*=\s*0x0\s*$', 'Instance1.Flags    = 0x1'
-            if ($inf -match 'RAMBlockCacheFlt' -or $inf -notmatch 'Instance1.Flags\s*=\s*0x1' -or
+            $inf = [IO.File]::ReadAllText((Get-RepoPath $v.infTemplate))
+            $inf = $inf.Replace('@DATE@', $v.driverDate).Replace('@VERSION@', $v.driverVersion)
+            $inf = $inf.Replace('@SERVICE@', $v.service).Replace('@ALTITUDE@', $v.testAltitude)
+            if (!$inf.Contains('HKR,"Parameters","SupportedFeatures"') -or
+                ([regex]::Matches($inf, '(?m)^HKR,"Parameters\\Instances')).Count -ne 3) {
+                Fail 'V13 lab package is missing minifilter Parameters entries'
+            }
+            if ($inf -match 'RAMBlockCacheFlt|@[A-Z]+@' -or !$inf.Contains('"Flags",0x00010001,0x1') -or
                 !$inf.Contains($image) -or !$inf.Contains($v.testAltitude)) {
                 Fail 'V13 lab package must be separate and manually attached'
             }
-            $inf = $inf -replace '(?m)^DriverVer[^\r\n]*', "DriverVer   = $($v.driverDate),$($v.driverVersion)"
+            $inf = $inf -replace "\r?\n", "`r`n"
             [IO.File]::WriteAllText((Join-Path $wd "$outRel\$($v.service).inf"), $inf, [Text.Encoding]::Unicode)
         }
         Write-Host "  BUILD OK"

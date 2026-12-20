@@ -34,6 +34,17 @@ function Test-DriverRunning([string]$Name) {
     $driver = Get-CimInstance Win32_SystemDriver -Filter "Name='$Name'"
     return ($null -ne $driver -and $driver.State -ne 'Stopped')
 }
+function Get-LabInstallationState {
+    $store = Join-Path $env:SystemRoot 'System32/DriverStore/FileRepository'
+    $packages = @(Get-ChildItem -LiteralPath $store -Filter "$service.inf_*" -Directory)
+    $entry = if (Test-Path -LiteralPath $serviceKey) { Get-ItemProperty -LiteralPath $serviceKey }
+    [pscustomobject]@{
+        servicePresent = $null -ne $entry
+        pendingDelete = $entry.DeleteFlag -eq 1
+        startType = $entry.Start
+        packages = $packages.Count
+    }
+}
 function Connect-LabFilter {
     $target = Get-Partition -DriveLetter $part.DriveLetter
     if ($target.DiskNumber -ne (Get-DiskImage -ImagePath $image | Get-Disk).Number -or
@@ -64,9 +75,13 @@ function Assert-LabReady {
         }
         if ($ext -ne 'cat') { Invoke-CheckedNative $verify @('verify','/pa','/c',$catalog,$path) }
     }
-    $folder = Join-Path $env:SystemRoot 'System32/DriverStore/FileRepository'
-    if ((Test-Path -LiteralPath $serviceKey) -or
-        (Get-ChildItem -LiteralPath $folder -Filter "$service.inf_*" -Directory)) {
+    $state = Get-LabInstallationState
+    if ($state.pendingDelete) {
+        $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o')
+        throw ("V13 service pending deletion (DeleteFlag=1, Start=$($state.startType), " +
+               "packages=$($state.packages)). Last Windows boot $boot. Sleep/resume does not restart Windows.")
+    }
+    if ($state.servicePresent -or $state.packages) {
         throw 'V13 already installed or staged. Do not replace an existing installation.'
     }
     if ((Test-DriverRunning 'RAMBlockCacheFlt') -or (Test-DriverRunning 'RAMBlockCache')) {
@@ -94,6 +109,8 @@ Start-Transcript -LiteralPath (Join-Path $Audit 'run.log') | Out-Null
 $id = [guid]::NewGuid().ToString('N')
 $image = Join-Path $Audit "$id.vhdx"
 $created = $mounted = $installed = $attached = $passed = $false
+$reboot = $false
+$remaining = $null
 $clean = $true
 try {
     Assert-LabReady
@@ -242,7 +259,11 @@ try {
                 throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
             }
             for ($i=0; $i -lt 10 -and (Test-Path -LiteralPath $serviceKey); $i++) { Start-Sleep -Milliseconds 300 }
-            if ($reboot -or (Test-Path -LiteralPath $serviceKey)) { throw 'Uninstall pending. No restart performed.' }
+            $remaining = Get-LabInstallationState
+            if ($reboot -or $remaining.servicePresent -or $remaining.packages) {
+                Write-Host ($remaining | ConvertTo-Json -Compress)
+                throw 'Uninstall pending. No restart performed.'
+            }
             Write-Host 'PASS: V13 removed'
         } catch { $clean = $false; Write-Host "Driver cleanup: $_" }
     }
@@ -255,6 +276,7 @@ try {
         }
     } catch { $clean = $false; Write-Host "Image cleanup: $_" }
     Stop-Transcript | Out-Null
-    @{ passed=$passed; cleanup=$clean } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Audit 'result.json')
+    @{ passed=$passed; cleanup=$clean; restartRequestedByInstaller=$reboot; afterUninstall=$remaining } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Audit 'result.json')
 }
 if (!$clean -or !$passed) { exit 1 }

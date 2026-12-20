@@ -15,6 +15,19 @@ $unsigned = Join-Path $build "$name.sys"
 $hash = (Get-FileHash -LiteralPath $unsigned).Hash
 if ($ExpectedUnsignedHash -and $ExpectedUnsignedHash -ne $hash) { throw 'Unexpected unsigned image' }
 if ($LabSigner -and !$ExpectedUnsignedHash) { throw 'Signing requires the reviewed unsigned SYS hash' }
+# Check the linked image, not just the INF version. A stale .4 image after
+# a partial build must never be packaged as the corrected laboratory driver.
+$dumpbin = Join-Path $Msvc 'bin/Hostx64/x64/dumpbin.exe'
+if (!(Test-Path -LiteralPath $dumpbin) -and $env:VCToolsInstallDir) {
+    $dumpbin = Join-Path $env:VCToolsInstallDir 'bin/Hostx64/x64/dumpbin.exe'
+}
+$imports = & $dumpbin /nologo /imports $unsigned
+if ($LASTEXITCODE -ne 0 -or !$imports -or ($imports -match '\bFltLockUserBuffer\s*$')) {
+    throw 'Cannot confirm isolated V13 user MDLs. Refusing to package this image.'
+}
+foreach ($symbol in 'FltGetRequestorProcess','IoAllocateMdl','MmProbeAndLockPages','MmUnlockPages','IoFreeMdl') {
+    if (!($imports -match ("\b" + $symbol + '\s*$'))) { throw "V13 is missing $symbol" }
+}
 $infText = [IO.File]::ReadAllText((Join-Path $build "$name.inf"))
 $expected = [IO.File]::ReadAllText((Get-RepoPath $v.infTemplate))
 $expected = $expected.Replace('@DATE@', $v.driverDate).Replace('@VERSION@', $v.driverVersion)

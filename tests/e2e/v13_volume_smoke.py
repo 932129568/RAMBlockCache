@@ -74,7 +74,7 @@ def verify_admission(reasons, covered):
             and reasons.get("admitted") == 1 and not reasons.get("section_revoked"))
 
 
-def exercise(root, size, count, workers):
+def exercise(root, size, count, workers, *, detached=False):
     path, data = fixture(root, size)
     digest = hashlib.sha256(data).hexdigest()
     before, admission = snap(), snap(7)
@@ -106,7 +106,10 @@ def exercise(root, size, count, workers):
         raise RuntimeError("Missing direct-read pass")
     deltas = check_passes(size, workers, before, samples)
     covered = verify_admission(reasons, complete(size, workers, deltas))
+    if detached and (requests or hits or reasons or any(s["resident"] for s in samples)):
+        raise RuntimeError("Driver activity during detached control")
     report(block=size, workers=workers, requests=requests, hits=hits, hit_bytes=hit_bytes,
+           mode="detached" if detached else "attached",
            hits_by_pass=[h for _, h in deltas], resident=after["resident"],
            reads_by_pass=[n for n, _ in deltas], expected_reads=count * workers * (len(data) // size),
            fully_admitted_and_reused=covered,
@@ -152,6 +155,7 @@ def main():
     phase = parser.add_mutually_exclusive_group()
     phase.add_argument("--prepare", action="store_true", help="write before detaching the new lab VHD")
     phase.add_argument("--writable-control", action="store_true", help="require rejection on writable mount")
+    phase.add_argument("--detached", action="store_true", help="require no activity on the loaded filter")
     args = parser.parse_args()
     root = args.directory.resolve(strict=True)
     if (not root.is_dir() or root.drive.upper() == os.environ["SystemDrive"].upper()
@@ -172,14 +176,14 @@ def main():
             parser.error("Journal cannot be on the lab volume")
         JOURNAL = args.journal.open("x", encoding="utf8")
     try:
-        run_test(root, args.writable_control)
+        run_test(root, args.writable_control, detached=args.detached)
     finally:
         if JOURNAL:
             JOURNAL.close()
             JOURNAL = None
 
 
-def run_test(root, control):
+def run_test(root, control, *, detached=False):
     cfg = read_v12_snapshot(2, ("version_budget", "block_writeback", "l2_read",
                                 "write_prefetch"), lab_v13=True)
     report(config=cfg)
@@ -189,7 +193,9 @@ def run_test(root, control):
     if control:
         writable_control(root)
         return
-    counts = [exercise(root, size, 6, workers) for size, workers in CASES]
+    if not drained(snap(), snap(7)):
+        raise RuntimeError("Resources remaining from previous run")
+    counts = [exercise(root, size, 6, workers, detached=detached) for size, workers in CASES]
     # One 128 MiB sweep spans eight 500 ms ticks. Observe two cycles after
     # the last close without keeping the file handles or port connection open.
     started = time.monotonic()
@@ -203,7 +209,7 @@ def run_test(root, control):
            waited_ms=round(1000 * (time.monotonic() - started)))
     if not drained(final, gauges):
         raise RuntimeError("Cache did not drain after all test files closed")
-    if not all(ok for _, ok in counts):
+    if not detached and not all(ok for _, ok in counts):
         raise RuntimeError(f"Missing admission or reuse on later passes: {counts}")
     report(verified=True, hits=sum(hits for hits, _ in counts))
 

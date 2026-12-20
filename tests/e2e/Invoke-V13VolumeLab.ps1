@@ -7,6 +7,7 @@ param(
     [Parameter(Mandatory)][string]$Python,
     [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedManifest,
     [Parameter(Mandatory)][string]$Audit,
+    [switch]$Compare,
     [switch]$Run
 )
 $ErrorActionPreference = 'Stop'
@@ -177,6 +178,43 @@ try {
     Assert-LabAttachment
     Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root,
         '--journal',(Join-Path $Audit 'measurements.jsonl'))
+    if ($Compare) {
+        # Exclude the initial correctness pass. Pair identical, already prepared
+        # fixtures on one read-only mount. No system cache purge or driver reload.
+        foreach ($pair in 1..4) {
+            $modes = if ($pair % 2) { 'detached','attached' } else { 'attached','detached' }
+            foreach ($mode in $modes) {
+                $diskNow = Get-DiskImage -ImagePath $image | Get-Disk
+                if (!$diskNow.IsReadOnly -or $diskNow.IsBoot -or $diskNow.IsSystem -or
+                    $diskNow.Number -ne $fresh.Number -or $diskNow.Path -ne $fresh.Path -or
+                    (Get-Partition -DriveLetter $letter).DiskNumber -ne $diskNow.Number -or
+                    (Get-Volume -DriveLetter $letter).FileSystemLabel -ne $label) { throw 'Lab volume changed' }
+                $journal = Join-Path $Audit "pair-$pair-$mode.jsonl"
+                $trial = @('-B','-E','-s',$test,$root,'--journal',$journal)
+                if ($mode -eq 'attached') {
+                    if (!$attached) {
+                        Connect-LabFilter
+                        $attached = $true
+                    }
+                    Assert-LabAttachment
+                } else {
+                    if ($attached) {
+                        Invoke-CheckedNative $flt @('detach',$service,$drive)
+                        $attached = $false
+                    }
+                    $instances = @(Invoke-CheckedNative $flt @('instances'))
+                    if (!$instances -or ($instances -match [regex]::Escape($service))) {
+                        throw 'Unexpected instance during detached control'
+                    }
+                    $trial += '--detached'
+                }
+                Write-Host "Pair $pair $mode"
+                Invoke-CheckedNative $Python $trial
+            }
+        }
+        Invoke-CheckedNative $Python @('-B','-E','-s',(Join-Path $PSScriptRoot 'v13_volume_pairs.py'),$Audit) |
+            Tee-Object -FilePath (Join-Path $Audit 'pairs.json')
+    }
     $passed = $true
 } catch {
     Write-Host $_.Exception.Message $_.ScriptStackTrace

@@ -13,18 +13,19 @@
 
 ## §0 当前工作树（2026-12-20）
 
-当前批次为 V13 13.0.0.5。已构建、测试签名并通过预检，尚未加载。**停用 .4，测试期间发生 0x76 蓝屏。** 先读 [实机记录和测试边界](design/v13-rust-core.md)。远程开发分支 v13-rust-cache，本地保留 main 原工作状态，勿覆盖。
+当前批次为 V13 13.0.0.5。隔离卷首次命中验证通过，卸载后服务待删除。**停用 .4，测试期间发生 0x76 蓝屏。** 先读 [实机记录和测试边界](design/v13-rust-core.md)。远程开发分支 v13-rust-cache，本地保留 main 原工作状态，勿覆盖。
 
 - .3 在可写卷重挂后 1,200 次读全部未准入。12:59 已按授权重启，待删除服务清除。13:04 在 V 盘装载 .4，可写负对照零准入，覆盖写后直读与缓冲读通过。只读重挂成功，随后蓝屏，13:05 Windows 自动重启。只读阶段没有可用测量，不能宣称已命中。
 - %LOCALAPPDATA%/RAMBlockCache-Toolchain/V13-ReadPlanning/live-04-01 下保留 run.log、control.jsonl、kd-local.txt、cleanup.log。系统小型转储 122026-9984-01.dmp 显示 python.exe 退出时仍锁 480 页，未记录具体锁页调用栈。已按哈希核对并移除脱机临时 VHDX 与 oem16.inf，未动 .8。服务查询 1060，驱动库无 V13 残留，V 盘不存在，.8 仍停止。未修改启动项或全局跟踪配置。不要再加载 .4。
-- .5 分离用户目标与暂存 MDL，逐轮落盘并检查归零。rev05-build.log 的未签名 SYS 为 27,648 字节，SHA-256 a44da5c106bd9d9dc5c85442ecd8a4746d11e8ffb26530e4decd3520a7efa753。rev05-sign.log 记录独立包 lab-05-signed 验签。Release/ASan 六项宿主、12 项 Python 测试及五项仓库检查通过。需实机确认能否消除蓝屏。
-- 下列命令仅预检。此前蓝屏导致风险变化，重新加载前需确认用户已保存工作并接受再次异常重启的风险。仅新建临时 NTFS 镜像，禁止挂载 C 盘、替换 .8、自动请求重启。完成后须核对控制组、实测组日志、进程退出、服务、驱动库、VHDX 和系统事件。
+- .5 分离用户目标与暂存 MDL，逐轮落盘并检查归零。rev05-build.log 的未签名 SYS 为 27,648 字节，SHA-256 a44da5c106bd9d9dc5c85442ecd8a4746d11e8ffb26530e4decd3520a7efa753。rev05-sign.log 记录独立包 lab-05-signed 验签。Release/ASan 六项宿主、13 项 Python 测试及五项仓库检查通过。打包前检查导入表，已确认 .4 被拒绝，.5 通过。
+- 13:25 复测证据在 live-05-01。可写卷 32 次全部旁路，只读卷 1,003/1,200 次命中，首轮后 1,000/1,000。18 轮摘要通过，所有观测点自有锁页数为零，关闭后 3,518 ms 各资源计数归零。进程已退出，无新增蓝屏事件。独立复核命令 `python -B tests/e2e/v13_volume_report.py "$lab/live-05-01"` 返回 2 表示读通过但清理未完成。驱动包和临时盘已删除，服务仍 STOPPED、Start=4、DeleteFlag=1。不要手动删除键。旧 .8 仍停止。
+- 下一步先检查 `sc.exe query RAMBlockCacheV13Flt` 返回 1060。若仍待删除，重新启动需用户另行授权。下列命令仅预检。使用原 .5 签名包，明确启用 -Compare，实际执行需 UAC 和 -Run。仅新建临时 NTFS 镜像，禁止挂载 C 盘、替换 .8 或自动重启。四对交替同卷对照尚未实跑。完成后核对所有日志、进程退出、服务、驱动库、VHDX 和系统事件。
 
 ```powershell
 $lab = Join-Path $env:LOCALAPPDATA 'RAMBlockCache-Toolchain/V13-ReadPlanning'
 $signed = Join-Path $lab 'lab-05-signed'
 $expected = '634D606569D59F25D863AE156AFC799A218AC7335C306D9CB2C675FFAA4183D0'
-./tests/e2e/Invoke-V13VolumeLab.ps1 -Package $signed -Python (Get-Command python.exe).Source -ExpectedManifest $expected -Audit (Join-Path $lab 'live-05-01')
+./tests/e2e/Invoke-V13VolumeLab.ps1 -Package $signed -Python (Get-Command python.exe).Source -ExpectedManifest $expected -Audit (Join-Path $lab 'live-05-02') -Compare
 ```
 
 - Clash Verge Rev 时机对照见 V13-ClashVerge/timing4-r1/summary.json。18 次正式启动，启动前和窗口后提交的首页配对中位差分别为 +47.925、−13.49 ms。后者在窗口至首页阶段为 +12.97 ms，无稳定改善。代理恢复复核通过。驱动停止期间采集，不能归为驱动加速。

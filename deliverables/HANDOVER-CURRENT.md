@@ -21,7 +21,8 @@
 - 13:25 复测证据在 live-05-01。可写卷 32 次全部旁路，只读卷 1,003/1,200 次命中，首轮后 1,000/1,000。18 轮摘要通过，所有观测点自有锁页数为零，关闭后 3,518 ms 各资源计数归零。进程已退出，无新增蓝屏事件。独立复核命令 `python -B tests/e2e/v13_volume_report.py "$lab/live-05-01"` 返回 2 表示读通过但清理未完成。驱动包和临时盘已删除，服务仍 STOPPED、Start=4、DeleteFlag=1。不要手动删除键。旧 .8 仍停止。
 - 17:03 经授权重启，服务已清除。17:19 至 17:20 使用原签名包在全新 128 MiB 临时 NTFS 卷上运行 -Compare -IncludeTar。证据 live-05-02。可写对照 32 次旁路，只读初验 1,007/1,200 命中，3,775 ms 回收。四对同卷比较另计，挂载组 4,010/4,800 命中，未挂载组计数无变化。Windows tar 的 8 次解压内容全部正确，挂载组累计 options 6、flags 48、准入读和命中均为零。原始日志重算与 pairs.json 完全一致。
 - 17:20 核对 passed=true、cleanup=false。脚本退出 1，安装器未要求重启。V13 已卸载，临时盘、盘符及驱动库包均已移除，服务仍 STOPPED、Start=4、DeleteFlag=1。V12 .8 仍停止。期间系统事件 41、1001、6008、1074 均为零。保留现场，勿强删注册表键。重新启动需用户另行授权。下一次装载前须确认服务查询返回 1060，使用新审计目录。禁止挂载 C 盘或替换 .8。
-- 下一步先离线复核本轮证据。首个命令退出 2 表示读取通过但清理未完成，第二个命令应返回 0。后续聚焦普通应用首次打开，不能将无缓冲热读结果用于应用启动宣传。
+- 17:31 用户态 rbprewarm 增加可选 coalesce_ms 与内存不足回退，不改默认请求。app-prewarm 构建成功，EXE SHA-256 4f4d6a94545f0e315c4e690281932244f9fa7c83de40ff10f739669f451c653a。开启 RBC_TEST_SPARSE_PREFETCH、RBC_TEST_COMPRESSED_PREFETCH、RBC_TEST_LARGE_PREFETCH 后 20 项原生测试通过。V13-ClashVerge/worker-coalesce-01.json 记录 16 段计划三次连续提示从总计 12 MiB 减至 4 MiB，未测物理读盘，未启动应用，未测试真实低内存状态。
+- 离线复核本轮证据。首个命令退出 2 表示读取通过但清理未完成，第二个命令应返回 0。下一步定位 Clash Verge Rev 实际读盘路径，判断启动预读能否覆盖。热启动时整机读盘量不能确定归属。
 
 ```powershell
 $lab = Join-Path $env:LOCALAPPDATA 'RAMBlockCache-Toolchain/V13-ReadPlanning'

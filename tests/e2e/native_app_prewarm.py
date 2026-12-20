@@ -19,6 +19,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -268,6 +269,68 @@ class NativeAppPrewarmTest(unittest.TestCase):
         self.assertEqual(selection, {**full, "requested_bytes": 2 * KIB})
         self.assertEqual(again, full)
         self.assertEqual(large.read_bytes(), bytes(MIB + KIB))
+
+    def test_worker_coalesces_only_matching_opt_in_ranges(self):
+        file = self.fixture("范围.bin", bytes(32 * KIB))
+        plan = dict(path=str(file), size=32*KIB, ranges=[[8*KIB, KIB], [0, KIB]], coalesce_ms=10000)
+        same = dict(plan, ranges=plan["ranges"][::-1])
+        changed = dict(plan, ranges=[[0, KIB], [12*KIB, KIB]])
+        plain = {k: v for k, v in changed.items() if k != "coalesce_ms"}
+        invalid = [dict(plan, coalesce_ms=v) for v in (0, -1, 99, 10001, True, 150.5, "500")]
+        invalid += [dict(plan, size=33*KIB), dict(plan, ranges=[[0, KIB], [0, KIB]])]
+        requests = [plan, same, changed, plain, plain, changed, *invalid]
+        first, duplicate, different, legacy, legacy2, restart, *errors = self.worker(
+            [json.dumps(r).encode() for r in requests])
+        if first.get("skipped") == "memory_guard":
+            self.skipTest("Prewarm memory reserve unavailable")
+        self.assertEqual(first, dict(ok=True, requested_bytes=2*KIB, buffered_bytes=0, mapped_views=1))
+        self.assertEqual(duplicate, dict(ok=True, skipped="recent_request", requested_bytes=0,
+                                         buffered_bytes=0, mapped_views=0))
+        self.assertEqual([different, legacy, legacy2, restart], [first]*4)
+        self.assertTrue(all(not r["ok"] and r["error"] for r in errors))
+
+    def test_worker_tar_reopens_after_same_size_replacement_and_timeout(self):
+        import v13_tar_trial as tar
+        tar.prepare(self.root)
+        archive = self.root / tar.ARCHIVE
+        original = archive.stat()
+        with subprocess.Popen(
+            [*self.commands["native"], "--worker", "--budget-mib", "1"], cwd=self.root,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as proc, ThreadPoolExecutor(max_workers=1) as reader:
+            def response():
+                return json.loads(reader.submit(proc.stdout.readline).result(timeout=5))
+
+            def prewarm(window=10000):
+                frame = json.dumps(dict(path=str(archive), coalesce_ms=window)).encode()
+                proc.stdin.write(frame + b"\n")
+                proc.stdin.flush()
+                return response()
+
+            try:
+                self.assertEqual(response(), {"ready": True})
+                first = prewarm()
+                if first.get("skipped") == "memory_guard":
+                    self.skipTest("Prewarm memory reserve unavailable")
+                self.assertEqual(first["requested_bytes"], original.st_size)
+                self.assertEqual(prewarm()["skipped"], "recent_request")
+                expected = tar.extract(self.root)
+                replacement = self.fixture("replacement.zip", archive.read_bytes())
+                os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+                replacement.replace(archive)
+                self.assertNotEqual(archive.stat().st_ino, original.st_ino)
+                self.assertEqual(prewarm(), first)
+                self.assertEqual(prewarm()["skipped"], "recent_request")
+                time.sleep(0.15)
+                self.assertEqual(prewarm(100), first)
+                self.assertEqual(tar.extract(self.root)["sha256"], expected["sha256"])
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertEqual(proc.stderr.read(), b"")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
 
     def test_worker_rejects_bad_frames_and_recovers(self):
         file = self.fixture("ordinary request.bin", bytes(KIB))

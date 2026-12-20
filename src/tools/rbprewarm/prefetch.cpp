@@ -311,15 +311,54 @@ std::vector<FileResult> PrefetchFiles(std::span<const fs::path> paths, ByteCount
     return files;
 }
 
-FileResult PrefetchLocalFile(const fs::path& path, ByteCount budget, RangePlan* plan) {
+static std::array<ByteCount, 5> Identity(const BY_HANDLE_FILE_INFORMATION& info) {
+    const auto ticks = [](FILETIME time) {
+        return (static_cast<ByteCount>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+    };
+    return {info.dwVolumeSerialNumber,
+            (static_cast<ByteCount>(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+            ticks(info.ftCreationTime), ticks(info.ftLastWriteTime), FileSize(info)};
+}
+
+WorkerResult PrefetchLocalFile(const fs::path& path, ByteCount budget, RangePlan* plan,
+                               RecentRequest& recent, ByteCount window) {
     if (budget == 0) throw std::invalid_argument("prefetch budget must be positive");
     if (plan) NormalizeRanges(*plan);
     const auto source = OpenLocalFile(path);
+    RecentRequest next;
+    if (window) {
+        // Validate the current open handle even when the caller repeats a hint.
+        // Only a completed, unchanged, ordinary file can seed the next decision.
+        const auto info = FileInformation(source.get());
+        if (plan && plan->size != FileSize(info)) throw IoError("range plan size mismatch");
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys < (256ull << 20) + budget) {
+            recent = {};
+            return {FileResult{path}, L"memory_guard"};
+        }
+        if (!(info.dwFileAttributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE))) {
+            next.path = path;
+            next.identity = Identity(info);
+            next.budget = budget;
+            next.window = window;
+            if (plan) next.ranges = plan->ranges;
+            if (recent.window && recent.path.native() == path.native() && recent.identity == next.identity &&
+                recent.budget == budget && recent.ranges == next.ranges &&
+                GetTickCount64() - recent.completed < std::min(recent.window, window))
+                return {FileResult{path}, L"recent_request"};
+        }
+    }
+    recent = {};
     PrefetchBatch batch;
     FileResult result{path};
     AddFile(batch, source.get(), result, plan, budget, MappingGranularity());
     SubmitBatch(batch);
-    return result;
+    if (next.window && result.bytes && next.identity == Identity(FileInformation(source.get()))) {
+        next.completed = GetTickCount64();
+        recent = std::move(next);
+    }
+    return {std::move(result)};
 }
 
 } // namespace rbprewarm

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
 #include <filesystem>
 #include <span>
 #include <stdexcept>
@@ -14,6 +15,7 @@ using ByteCount = std::uint64_t;
 struct Range {
     ByteCount offset;
     ByteCount length;
+    bool operator==(const Range&) const = default;
 };
 
 struct RangePlan {
@@ -47,7 +49,23 @@ void ValidateRangePlan(RangePlan& plan, const std::filesystem::path& firstFile);
 std::vector<FileResult> PrefetchFiles(std::span<const std::filesystem::path> paths, ByteCount budget,
                                       const RangePlan* firstFilePlan = nullptr);
 
+// Only the serial pipe worker owns this record. No file, view or file data is retained.
+struct RecentRequest {
+    std::filesystem::path path;
+    std::array<ByteCount, 5> identity{};
+    std::vector<Range> ranges;
+    ByteCount budget = 0;
+    ByteCount completed = 0;
+    ByteCount window = 0;
+};
+
+struct WorkerResult {
+    FileResult file;
+    const wchar_t* skipped = nullptr;
+};
+
 // The pipe worker accepts a drive-qualified local file and does not follow reparse points.
-FileResult PrefetchLocalFile(const std::filesystem::path& path, ByteCount budget, RangePlan* plan);
+WorkerResult PrefetchLocalFile(const std::filesystem::path& path, ByteCount budget, RangePlan* plan,
+                               RecentRequest& recent, ByteCount window);
 
 } // namespace rbprewarm

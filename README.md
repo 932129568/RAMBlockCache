@@ -9,6 +9,7 @@ Windows RAM 缓存项目包含 V11 卷过滤器、V12 文件系统过滤器和 V
 Windows tar 八次解压内容正确，驱动未接纳这些读取。Clash Verge Rev 的 4 MiB 预读没有稳定改善首页耗时，保持默认直接启动。
 
 - [V13 构建、验证记录与 Clash Verge Rev 复现步骤](deliverables/design/v13-rust-core.md)
+- [用户态预读工具与可选的重复请求合并](deliverables/design/v13-rust-core.md#合并重复预读请求)
 - [当前交接](deliverables/HANDOVER-CURRENT.md) 与 [已知问题](KNOWN_ISSUES.md)
 - [语言选型](deliverables/design/language-strategy.md) 与 [真实应用加速路线](deliverables/design/v12-application-acceleration-roadmap.md)
 

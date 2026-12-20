@@ -31,6 +31,25 @@ foreach ($exe in 'clash-verge.exe','verge-mihomo.exe') {
 
 仅验证用户态核心可用 `-Target v13-core`。构建检查 COFF 外部符号与向量寄存器，并检查链接图中的关键函数。Release 和 ASan 两套宿主各跑 889,598 个读规划差分样本、稀疏读取回归和 16,000 次并发操作。ASan 覆盖 C 宿主与用户态分配器，未对 Rust COFF 或内核插桩。驱动同款 Rust 对象由 C 宿主运行，回放程序通过 Cargo 从同一 Rust 源码单独构建。
 
+## 合并重复预读请求
+
+启动 `rbprewarm.exe --worker --budget-mib 4`，调用方通过继承的私有管道收发单行 UTF-8 JSON。收到 `{"ready":true}` 后可提交如下请求，示例假定普通本地文件长度为 1 MiB。
+
+```json
+{"path":"V:\\sample.bin","size":1048576,"ranges":[[0,65536],[262144,65536]],"coalesce_ms":2000}
+```
+
+`coalesce_ms` 为可选整数，范围 100 至 10,000 ms。省略时保留原行为。启用时仍重新打开文件，校验长度、卷、文件编号、创建及修改时间、路径、预算与排序后的范围。每个工作进程仅记住上一次成功提交的普通文件，不保留句柄、映射或内容。压缩和稀疏文件不参与合并。前后两个窗口取较短值，跳过不会延长时间窗。元数据相同无法保证内容或驻留状态不变，因此这个判断只用于减少提示，应用仍需自行读取和校验内容。
+
+当可用物理内存小于 256 MiB 加本次预算或内存查询失败时，启用合并的请求跳过预读并清空记录。成功跳过时返回 `ok=true`，三个工作量字段均为零，`skipped` 为 `memory_guard` 或 `recent_request`。调用方可以直接继续启动应用。内存门槛为实验取值，未制造系统低内存实测。原有 Clash 计时脚本继续使用不合并的请求，以便保持对照条件。
+
+```powershell
+./build/build.ps1 -Target app-prewarm
+python -B tests/e2e/native_app_prewarm.py src/tools/rbprewarm/build/rbprewarm.exe -v
+```
+
+本机开启三项可选夹具后 20 项测试全部通过。Windows tar 在同路径、同大小、同修改时间的 ZIP 替换前后均提取出正确内容。对照另用 Clash Verge Rev 2.6.0 已验证身份的 EXE 和 16 段计划，向同一工作进程连续提交三次。默认三次各请求 4 MiB，启用 2 秒窗口后三次依次请求 4、0、0 MiB。这一实验没有启动 Clash，也未测量来宾磁盘或宿主机实际读取。
+
 ## 文件内容回放
 
 输入取自 [Clash Verge Rev 2.6.0 官方发布包](https://github.com/clash-verge-rev/clash-verge-rev/releases/tag/v2.6.0)，x64 安装包 SHA-256 为 `11c0acb973993910d49c85a6f8d3039372f4c88ddb64417005afc056656e93c0`。解包后两个文件分别测试。程序把文件读入一次，按 4 KiB 完整块模拟两遍顺序读。第一遍均为零命中，表中是第二遍逐字节验证通过的块数。

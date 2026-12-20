@@ -57,7 +57,8 @@ void PrintHelp() {
               "[--report-json NEWFILE] [--no-prefetch | --overlap] [--run [--] PROGRAM [ARGS...]]");
     std::puts("       rbprewarm --worker [--budget-mib 1..64]");
     std::puts("Worker requires private inherited stdin and stdout pipes. It accepts UTF-8 JSON lines "
-              "with a local file path and optional size and ranges.");
+              "with a local file path and optional size and ranges. Optional coalesce_ms (100..10000) "
+              "skips recent duplicate hints and backs off under low memory.");
 }
 
 [[noreturn]] void FailWin32(std::string_view operation, DWORD code = GetLastError()) {
@@ -314,19 +315,27 @@ JsonObject WorkerError(const winrt::hstring& error) {
     return reply;
 }
 
-JsonObject WorkerRequest(std::string_view line, ByteCount budget) {
+JsonObject WorkerRequest(std::string_view line, ByteCount budget, rbprewarm::RecentRequest& recent) {
     JsonObject request{nullptr};
     if (!JsonObject::TryParse(winrt::to_hstring(line), request)) throw UsageError("expected a JSON object");
     const bool hasPlan = request.HasKey(L"size");
-    if (!request.HasKey(L"path") || request.HasKey(L"ranges") != hasPlan || request.Size() != (hasPlan ? 3u : 1u))
-        throw UsageError("expected a path and optionally both size and ranges");
+    const bool coalesce = request.HasKey(L"coalesce_ms");
+    if (!request.HasKey(L"path") || request.HasKey(L"ranges") != hasPlan ||
+        request.Size() != (hasPlan ? 3u : 1u) + (coalesce ? 1u : 0u))
+        throw UsageError("expected path, optional coalesce_ms and optionally both size and ranges");
+    const auto window = coalesce ? PlanInteger(request.GetNamedValue(L"coalesce_ms")) : 0;
+    if (coalesce && (window < 100 || window > 10000))
+        throw UsageError("coalesce_ms must be an integer from 100 to 10000");
     if (request.GetNamedValue(L"path").ValueType() != JsonValueType::String)
         throw UsageError("path must be a string");
     const fs::path path{std::wstring_view(request.GetNamedString(L"path"))};
     std::optional<RangePlan> plan;
     if (hasPlan) plan = ParseRanges(request.GetNamedValue(L"size"), request.GetNamedValue(L"ranges"));
-    const auto result = rbprewarm::PrefetchLocalFile(path, budget, plan ? &*plan : nullptr);
+    const auto outcome = rbprewarm::PrefetchLocalFile(path, budget, plan ? &*plan : nullptr, recent, window);
+    const auto& result = outcome.file;
     JsonObject reply;
+    if (outcome.skipped)
+        reply.SetNamedValue(L"skipped", JsonValue::CreateStringValue(outcome.skipped));
     reply.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
     reply.SetNamedValue(L"requested_bytes", JsonValue::CreateNumberValue(static_cast<double>(result.bytes)));
     reply.SetNamedValue(L"buffered_bytes", JsonValue::CreateNumberValue(static_cast<double>(result.bufferedBytes)));
@@ -349,6 +358,7 @@ int RunWorker(ByteCount budget) {
     JsonObject ready;
     ready.SetNamedValue(L"ready", JsonValue::CreateBooleanValue(true));
     if (!SendWorkerReply(ready)) return 0;
+    rbprewarm::RecentRequest recent;
     constexpr size_t maxRequest = 16 * 1024;
     for (;;) {
         std::string line;
@@ -365,7 +375,7 @@ int RunWorker(ByteCount budget) {
         }
         JsonObject reply{nullptr};
         try {
-            reply = tooLong ? WorkerError(L"worker request exceeds 16 KiB") : WorkerRequest(line, budget);
+            reply = tooLong ? WorkerError(L"worker request exceeds 16 KiB") : WorkerRequest(line, budget, recent);
         } catch (const winrt::hresult_error& error) {
             reply = WorkerError(error.message());
         } catch (const std::exception& error) {

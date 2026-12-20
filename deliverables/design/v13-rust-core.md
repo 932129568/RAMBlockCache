@@ -85,6 +85,27 @@ python -B tests/e2e/native_app_prewarm.py src/tools/rbprewarm/build/rbprewarm.ex
 python -B tests/e2e/v13_clash_startup.py "$bin/clash-verge.exe" src/tools/rbprewarm/build/rbprewarm.exe "$env:TEMP/verge-pairs-01" --pairs 6 --mib 16
 ```
 
+## 按文件核对启动读盘
+
+`tests/e2e/v13_clash_startup.py` 在每次启动的 runs.jsonl 中记录主进程 main_pid。旧文件缺失 PID 时不能用于此分析。在独立的 Windows 记录器会话中使用 DiskIO.Light 与 FileIO.Light，覆盖一次初始化和一对直接、预读启动。只给记录器提权。应用使用普通用户的新配置，遵守前述代理恢复约束。原始 ETL 和导出文件含其他进程及路径，仅限本机。诊断轮不计入正式性能对比。
+
+下面只导出并分析已完成的本机录制。将 disk.etl 和应用输出目录 runs 放在同一新目录下，以下命令在仓库根目录执行。需要 Windows Performance Toolkit。
+
+```powershell
+$trace = Join-Path $env:LOCALAPPDATA 'RAMBlockCache-Toolchain/V13-ClashVerge/disktrace-01'
+foreach ($spec in 'tracestats,tracestats','tree,process,-tree','detail,diskio,-detail') {
+    $name, $action, $extra = $spec.Split(',')
+    $params = @('-i', "$trace/disk.etl", '-a', $action)
+    if ($extra) { $params += $extra }
+    $report = & xperf.exe @params
+    if ($LASTEXITCODE) { throw "xperf failed for $name" }
+    $report | Set-Content -LiteralPath "$trace/$name.txt" -Encoding utf8
+}
+python -B tests/e2e/v13_startup_trace.py $trace
+```
+
+分析器核对丢失缓冲区、丢失事件、主进程 PID 和生命周期。根据进程创建时间、恢复线程和首页识别耗时估算边界。read_bytes 和 read_ops 只统计落在内部区间的完整磁盘请求，boundary_bytes 单列进程创建前可能的预读、首页边界附近的请求及跨界读取。按文件名或目录识别主映像、核心、用户配置及 WebView2，无法解析路径的请求单列。统计涵盖整台来宾机，同名文件及并行进程可能混入。不能据此判断某个进程必然等待了该请求，也不能折算宿主机实际读盘。
+
 ## 4 MiB 启动对照
 
 独立批次使用一次初始化、三次训练和六组三路交叉对照。每种顺序出现一次。训练只记录窗口首次响应时主程序映像的驻留页号，三个样本各为 2,050、1,883 和 1,904 页。Rust 工具按 PE 节表换算文件偏移，按重合字节和出现次数平方评分，合并 64 KiB 块，最终选定 34 段。训练时间不计入对照。驻留信号只反映 [QueryWorkingSetEx](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingsetex) 的采样时刻，不代表物理文件访问轨迹。

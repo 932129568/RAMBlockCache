@@ -187,7 +187,7 @@ def run_one(exe, env, mode, worker, observer, proxy, restore, disk, *,
             raise RuntimeError(f"Home/Settings unavailable: {reply!r}")
         io = (ct.c_ulonglong * 6)()
         checked(K.GetProcessIoCounters(proc, ct.byref(io)))
-        report = dict(mode=mode, window_ms=round((native-start)*1000, 2),
+        report = dict(mode=mode, main_pid=pid, window_ms=round((native-start)*1000, 2),
                       resume_ms=round((resumed-start)*1000, 2),
                       resume_to_window_ms=round((native-resumed)*1000, 2),
                       window_to_ui_ms=round((ready-native)*1000, 2),

@@ -7,6 +7,8 @@ import os
 import time
 from random import Random
 
+import v13_tar_trial
+
 from prepare_v12_readstage_fixture import DirectWriter
 from v12_read_benchmark import read_passes, read_v12_snapshot
 
@@ -152,11 +154,19 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("--journal", type=Path, help="new local evidence file outside the lab volume")
+    parser.add_argument("--pair", type=int, choices=range(1, 5))
+    parser.add_argument("--tar", action="store_true", help="include Windows tar ordinary reads")
     phase = parser.add_mutually_exclusive_group()
     phase.add_argument("--prepare", action="store_true", help="write before detaching the new lab VHD")
     phase.add_argument("--writable-control", action="store_true", help="require rejection on writable mount")
     phase.add_argument("--detached", action="store_true", help="require no activity on the loaded filter")
     args = parser.parse_args()
+    if args.tar and not (args.prepare or args.pair):
+        parser.error("--tar requires preparation or a matched trial")
+    if args.pair and (args.prepare or args.writable_control or not args.journal):
+        parser.error("--pair requires a read trial and a journal")
+    if args.detached and not args.pair:
+        parser.error("--detached requires --pair")
     root = args.directory.resolve(strict=True)
     if (not root.is_dir() or root.drive.upper() == os.environ["SystemDrive"].upper()
             or root.parent != Path(root.anchor) or not root.name.startswith("RBC-V13-")
@@ -169,21 +179,23 @@ def main():
         for size, _ in (*CASES, (32768, 1)):
             path, data = fixture(root, size)
             writer.fixture(path, data, verify_path=False)
-        report(fixtures=len(CASES) + 1)
+        if args.tar:
+            v13_tar_trial.prepare(root)
+        report(fixtures=len(CASES) + 1 + int(args.tar))
         return
     if args.journal:
         if args.journal.resolve().drive.upper() == root.drive.upper():
             parser.error("Journal cannot be on the lab volume")
         JOURNAL = args.journal.open("x", encoding="utf8")
     try:
-        run_test(root, args.writable_control, detached=args.detached)
+        run_test(root, args.writable_control, detached=args.detached, pair=args.pair, tar=args.tar)
     finally:
         if JOURNAL:
             JOURNAL.close()
             JOURNAL = None
 
 
-def run_test(root, control, *, detached=False):
+def run_test(root, control, *, detached=False, pair=None, tar=False):
     cfg = read_v12_snapshot(2, ("version_budget", "block_writeback", "l2_read",
                                 "write_prefetch"), lab_v13=True)
     report(config=cfg)
@@ -193,8 +205,12 @@ def run_test(root, control, *, detached=False):
     if control:
         writable_control(root)
         return
-    if not drained(snap(), snap(7)):
+    baseline, gauges = snap(), snap(7)
+    if not drained(baseline, gauges):
         raise RuntimeError("Resources remaining from previous run")
+    if pair:
+        report(pair=pair, mode="detached" if detached else "attached", fixture_id=root.name,
+               started_ns=time.monotonic_ns(), baseline=baseline)
     counts = [exercise(root, size, 6, workers, detached=detached) for size, workers in CASES]
     # One 128 MiB sweep spans eight 500 ms ticks. Observe two cycles after
     # the last close without keeping the file handles or port connection open.
@@ -212,6 +228,11 @@ def run_test(root, control, *, detached=False):
     if not detached and not all(ok for _, ok in counts):
         raise RuntimeError(f"Missing admission or reuse on later passes: {counts}")
     report(verified=True, hits=sum(hits for hits, _ in counts))
+    if pair:
+        archive = v13_tar_trial.measure(root, snap) if tar else None
+        report(finished_ns=time.monotonic_ns(), final=final, tar=archive)
+        if tar and not drained(archive["after"], snap(7)):
+            raise RuntimeError("Live cache resources after tar exit")
 
 
 if __name__ == "__main__":

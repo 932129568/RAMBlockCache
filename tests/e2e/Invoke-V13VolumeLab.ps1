@@ -8,10 +8,14 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedManifest,
     [Parameter(Mandatory)][string]$Audit,
     [switch]$Compare,
+    [switch]$IncludeTar,
     [switch]$Run
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if ($IncludeTar -and (!$Compare -or !(Test-Path -LiteralPath "$env:SystemRoot/System32/tar.exe"))) {
+    throw 'IncludeTar requires Compare and the Windows tar executable'
+}
 $service = 'RAMBlockCacheV13Flt'
 $serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$service"
 $pkg = (Resolve-Path -LiteralPath $Package).Path
@@ -131,7 +135,9 @@ try {
     Write-Host "Created isolated volume $drive"
     # Keep the writable control on its own file. After the control, detach
     # this image and remount it read-only without purging global caches.
-    Invoke-CheckedNative $Python @('-B','-E','-s',$test,$root,'--prepare')
+    $prepare = @('-B','-E','-s',$test,$root,'--prepare')
+    if ($IncludeTar) { $prepare += '--tar' }
+    Invoke-CheckedNative $Python $prepare
     $reboot = $false
     if (![LabDriverPackage]::DiInstallDriverW([IntPtr]::Zero,$inf,0,[ref]$reboot)) {
         throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
@@ -190,7 +196,8 @@ try {
                     (Get-Partition -DriveLetter $letter).DiskNumber -ne $diskNow.Number -or
                     (Get-Volume -DriveLetter $letter).FileSystemLabel -ne $label) { throw 'Lab volume changed' }
                 $journal = Join-Path $Audit "pair-$pair-$mode.jsonl"
-                $trial = @('-B','-E','-s',$test,$root,'--journal',$journal)
+                $trial = @('-B','-E','-s',$test,$root,'--journal',$journal,'--pair',"$pair")
+                if ($IncludeTar) { $trial += '--tar' }
                 if ($mode -eq 'attached') {
                     if (!$attached) {
                         Connect-LabFilter
@@ -212,7 +219,9 @@ try {
                 Invoke-CheckedNative $Python $trial
             }
         }
-        Invoke-CheckedNative $Python @('-B','-E','-s',(Join-Path $PSScriptRoot 'v13_volume_pairs.py'),$Audit) |
+        $analysis = @('-B','-E','-s',(Join-Path $PSScriptRoot 'v13_volume_pairs.py'),$Audit)
+        if ($IncludeTar) { $analysis += '--tar' }
+        Invoke-CheckedNative $Python $analysis |
             Tee-Object -FilePath (Join-Path $Audit 'pairs.json')
     }
     $passed = $true

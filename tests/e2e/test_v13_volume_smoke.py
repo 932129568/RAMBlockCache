@@ -3,6 +3,7 @@ from copy import deepcopy
 import hashlib
 import json
 import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 import v13_volume_smoke as smoke
@@ -17,6 +18,19 @@ def stats(n, hits, size=65536, dirty=0):
 
 
 class Admission(unittest.TestCase):
+    def test_tar_fixture_is_reproducible_and_cannot_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tar = smoke.v13_tar_trial
+            tar.prepare(root)
+            with self.assertRaises(FileExistsError):
+                tar.prepare(root)
+            with tar.zipfile.ZipFile(root / tar.ARCHIVE) as archive:
+                self.assertEqual(archive.namelist(), [tar.MEMBER])
+                data = archive.read(tar.MEMBER)
+                self.assertEqual(len(data), 524288)
+                self.assertEqual(hashlib.sha256(data).hexdigest(), pairs.TAR_DIGEST)
+
     def test_independent_report_checks_raw_counters_and_cleanup(self):
         control = [dict(config=audit.CONFIG),
                    dict(requests=0, writable_control=dict(disk_rejected=1, no_context=32)),
@@ -46,9 +60,17 @@ class Admission(unittest.TestCase):
         report = audit.verify(control, rows, result)
         self.assertEqual((report["hits"], report["reads"], report["cleanup"]), (1000, 1200, False))
         trials = []
+        current = dict(reads=reads, hits=hits, hit_bytes=hit_bytes, resident=0, dirty=0)
         for pair, mode in pairs.schedule():
             trial = deepcopy(rows)
             for r in trial:
+                if "stats" in r:
+                    if mode == "attached":
+                        for k in ("reads", "hits", "hit_bytes"):
+                            r["stats"][k] += current[k]
+                    else:
+                        r["stats"] = current.copy()
+                        r["admission_snapshot"].update(streams_now=0, fill_bytes_now=0)
                 if "block" in r:
                     r.update(mode=mode, read_us_by_pass=[10]+[2]*5)
                     if mode == "detached":
@@ -56,15 +78,50 @@ class Admission(unittest.TestCase):
                                  hits_by_pass=[0]*6, fully_admitted_and_reused=False, read_us_by_pass=[9]*6)
             if mode == "detached":
                 trial[-1]["hits"] = 0
+            start = len(trials)*10 + 1
+            trial.insert(1, dict(pair=pair, mode=mode, started_ns=start,
+                                 fixture_id="fixture1", baseline=current.copy()))
+            if mode == "attached":
+                current["reads"] += reads
+                current["hits"] += hits
+                current["hit_bytes"] += hit_bytes
+            trial.append(dict(finished_ns=start+1, final=current.copy()))
             trials.append((pair, mode, trial))
-        timing = pairs.summarize(trials)[65536]
+        timing = pairs.summarize(trials, rows)[65536]
         self.assertEqual(timing["first_us"]["paired_delta"], 1)
         self.assertEqual(timing["repeat_median_us"]["paired_delta"], -7)
         self.assertEqual(timing["six_pass_sum_us"]["paired_delta"], -34)
         with self.assertRaises(ValueError):
-            pairs.summarize(trials[:-1])
-        with patch.dict(trials[0][2][7], requests=1), self.assertRaises(ValueError):
-            pairs.summarize(trials)
+            pairs.summarize(trials[:-1], rows)
+        detached, attached = trials[0][2], trials[1][2]
+        for target, change in (
+                (detached[8], dict(requests=1)),
+                (detached[3]["stats"], dict(reads=reads+1)),
+                (detached[5]["admission_snapshot"], dict(streams_now=1)),
+                (attached[1], dict(started_ns=2)),
+                (attached[1], dict(pair=3)),
+                (attached[1], dict(fixture_id="other")),
+                (attached[1]["baseline"], dict(hits=0)),
+                (attached[2]["stats"], dict(hits=hits+1)),
+                (attached[4]["stats"], dict(hit_bytes=0)),
+                (attached[-1]["final"], dict(reads=0))):
+            with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
+                pairs.summarize(trials, rows)
+        with self.assertRaises(ValueError):
+            pairs.summarize(trials, rows, tar=True)
+        for _, mode, trial in trials:
+            state = trial[-1]["final"]
+            trial[-1]["tar"] = dict(size=524288, sha256=pairs.TAR_DIGEST, before=state,
+                                    after=state.copy(), admission={},
+                                    elapsed_ns=20000 if mode == "attached" else 30000)
+        metrics = pairs.summarize(trials, rows, tar=True)["tar"]
+        self.assertEqual(metrics["elapsed_us"]["paired_delta"], -10)
+        self.assertEqual(len(metrics["observations"]), 8)
+        control_tar = detached[-1]["tar"]
+        for target, change in ((control_tar, dict(sha256="bad")), (control_tar, dict(elapsed_ns=-1)),
+                               (control_tar["after"], dict(reads=reads+1))):
+            with patch.dict(target, change), self.assertRaises(ValueError):
+                pairs.summarize(trials, rows, tar=True)
         for bad in (rows[:-1], rows[:1]+rows[1:7][::-1]+rows[7:]):
             with self.assertRaises(ValueError):
                 audit.verify(control, bad, result)

@@ -18,6 +18,14 @@ def stats(n, hits, size=65536, dirty=0):
 
 
 class Admission(unittest.TestCase):
+    def test_pair_ratios_and_volume_evidence(self):
+        result = pairs.paired([1, 30, 100], [1, 3, 100], ratios=True)
+        self.assertEqual(result["median_detached_over_attached"], 1)
+        obs = dict(mode="attached", reads=2, hits=0, hit_bytes=0, admission={"flags": 12})
+        self.assertEqual(pairs.application_window([obs])["evidence"], "no_hits")
+        obs.update(hits=1, hit_bytes=4096)
+        self.assertEqual(pairs.application_window([obs])["evidence"], "unattributed_volume_hits")
+
     def test_tar_fixture_is_reproducible_and_cannot_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -117,6 +125,16 @@ class Admission(unittest.TestCase):
         metrics = pairs.summarize(trials, rows, tar=True)["tar"]
         self.assertEqual(metrics["elapsed_us"]["paired_delta"], -10)
         self.assertEqual(len(metrics["observations"]), 8)
+        attached[-1]["tar"]["admission"] = {"options": 1, "flags": 12}
+        detailed = pairs.summarize(trials, rows, tar=True, detail=True)
+        self.assertEqual(detailed["attached_direct"]["later_hits"], 4000)
+        self.assertEqual(detailed["attached_direct"]["reads"], 4800)
+        self.assertEqual(detailed["tar"]["elapsed_us"]["faster_pairs"], 4)
+        self.assertEqual(detailed["tar"]["attached_window"], dict(
+            reads=0, hits=0, hit_bytes=0, admission={"options": 1, "flags": 12}, evidence="no_admitted_reads"))
+        for bad in ({"flags": -1}, {"options": True}, {"streams_now": 1}, []):
+            with patch.dict(attached[-1]["tar"], admission=bad), self.assertRaises(ValueError):
+                pairs.summarize(trials, rows, tar=True)
         control_tar = detached[-1]["tar"]
         for target, change in ((control_tar, dict(sha256="bad")), (control_tar, dict(elapsed_ns=-1)),
                                (control_tar["after"], dict(reads=reads+1))):

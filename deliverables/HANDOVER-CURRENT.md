@@ -13,22 +13,23 @@
 
 ## §0 当前工作树（2026-12-20）
 
-当前批次为 V13 13.0.0.5。隔离卷首次命中验证通过，卸载后服务待删除。**停用 .4，测试期间发生 0x76 蓝屏。** 先读 [实机记录和测试边界](design/v13-rust-core.md)。远程开发分支 v13-rust-cache，本地保留 main 原工作状态，勿覆盖。
+当前批次为 V13 13.0.0.5。隔离卷四对实测通过，重复直读 3,999/4,000 次命中，Windows tar 零准入。卸载后服务待删除。**停用 .4，测试期间发生 0x76 蓝屏。** 先读 [实机记录和测试边界](design/v13-rust-core.md)。远程开发分支 v13-rust-cache，本地保留 main 原工作状态，勿覆盖。
 
 - .3 在可写卷重挂后 1,200 次读全部未准入。12:59 已按授权重启，待删除服务清除。13:04 在 V 盘装载 .4，可写负对照零准入，覆盖写后直读与缓冲读通过。只读重挂成功，随后蓝屏，13:05 Windows 自动重启。只读阶段没有可用测量，不能宣称已命中。
 - %LOCALAPPDATA%/RAMBlockCache-Toolchain/V13-ReadPlanning/live-04-01 下保留 run.log、control.jsonl、kd-local.txt、cleanup.log。系统小型转储 122026-9984-01.dmp 显示 python.exe 退出时仍锁 480 页，未记录具体锁页调用栈。已按哈希核对并移除脱机临时 VHDX 与 oem16.inf，未动 .8。服务查询 1060，驱动库无 V13 残留，V 盘不存在，.8 仍停止。未修改启动项或全局跟踪配置。不要再加载 .4。
 - .5 分离用户目标与暂存 MDL，逐轮落盘并检查归零。rev05-build.log 的未签名 SYS 为 27,648 字节，SHA-256 a44da5c106bd9d9dc5c85442ecd8a4746d11e8ffb26530e4decd3520a7efa753。rev05-sign.log 记录独立包 lab-05-signed 验签。Release/ASan 六项宿主、13 项 Python 测试及五项仓库检查通过。打包前检查导入表，已确认 .4 被拒绝，.5 通过。
 - 13:25 复测证据在 live-05-01。可写卷 32 次全部旁路，只读卷 1,003/1,200 次命中，首轮后 1,000/1,000。18 轮摘要通过，所有观测点自有锁页数为零，关闭后 3,518 ms 各资源计数归零。进程已退出，无新增蓝屏事件。独立复核命令 `python -B tests/e2e/v13_volume_report.py "$lab/live-05-01"` 返回 2 表示读通过但清理未完成。驱动包和临时盘已删除，服务仍 STOPPED、Start=4、DeleteFlag=1。不要手动删除键。旧 .8 仍停止。
-- 下一步先检查 `sc.exe query RAMBlockCacheV13Flt` 返回 1060。若仍待删除，重新启动需用户另行授权。下列命令仅预检。使用原 .5 签名包，明确启用 -Compare，实际执行需 UAC 和 -Run。仅新建临时 NTFS 镜像，禁止挂载 C 盘、替换 .8 或自动重启。四对交替同卷对照尚未实跑。完成后核对所有日志、进程退出、服务、驱动库、VHDX 和系统事件。
+- 17:03 经授权重启，服务已清除。17:19 至 17:20 使用原签名包在全新 128 MiB 临时 NTFS 卷上运行 -Compare -IncludeTar。证据 live-05-02。可写对照 32 次旁路，只读初验 1,007/1,200 命中，3,775 ms 回收。四对同卷比较另计，挂载组 4,010/4,800 命中，未挂载组计数无变化。Windows tar 的 8 次解压内容全部正确，挂载组累计 options 6、flags 48、准入读和命中均为零。原始日志重算与 pairs.json 完全一致。
+- 17:20 核对 passed=true、cleanup=false。脚本退出 1，安装器未要求重启。V13 已卸载，临时盘、盘符及驱动库包均已移除，服务仍 STOPPED、Start=4、DeleteFlag=1。V12 .8 仍停止。期间系统事件 41、1001、6008、1074 均为零。保留现场，勿强删注册表键。重新启动需用户另行授权。下一次装载前须确认服务查询返回 1060，使用新审计目录。禁止挂载 C 盘或替换 .8。
+- 下一步先离线复核本轮证据。首个命令退出 2 表示读取通过但清理未完成，第二个命令应返回 0。后续聚焦普通应用首次打开，不能将无缓冲热读结果用于应用启动宣传。
 
 ```powershell
 $lab = Join-Path $env:LOCALAPPDATA 'RAMBlockCache-Toolchain/V13-ReadPlanning'
-$signed = Join-Path $lab 'lab-05-signed'
-$expected = '634D606569D59F25D863AE156AFC799A218AC7335C306D9CB2C675FFAA4183D0'
-./tests/e2e/Invoke-V13VolumeLab.ps1 -Package $signed -Python (Get-Command python.exe).Source -ExpectedManifest $expected -Audit (Join-Path $lab 'live-05-02') -Compare -IncludeTar
+python -B tests/e2e/v13_volume_report.py "$lab/live-05-02"
+python -B tests/e2e/v13_volume_pairs.py "$lab/live-05-02" --tar --detail
 ```
 
-- 13:54 复查 .5 服务仍待删除，预检按预期拒绝，未重启。四对比较已增加跨进程原始计数及顺序核对，拒绝只改汇总伪造的未挂载对照。可选的 Windows tar 流程用真实 tar.exe 在临时目录解压 8 次，输出全部正确，驱动计数为模拟。15 项 Python 回归和 5 项仓库检查通过。真实对照仍需清除待删除服务及 UAC。只读卷对照不代表系统盘或应用启动提速。
+- --detail 按每对比值取中位，分开报告应用耗时与卷计数，16 项 Python 回归通过。第三对双读者第 6 轮 63/64，不能仅凭总计推断全命中或确定未命中原因。
 - Clash Verge Rev 分段对照见 V13-ClashVerge/compact16-r1/summary.json。4 MiB 原方案 35 段和限制 16 段相对直接启动的首页配对中位差为 +5.640、−11.725 ms，均仅 3/6 更快。来宾机读取中位数均为 752,128 字节、28 次。未加载驱动，代理复核通过。Rust 新增 --max-ranges 与 --holdout，4 项规划器测试、14 项 Python 回归、五项仓库检查通过，18 个留一结果与独立计算一致。保持默认直接启动。
 - Clash Verge Rev 时机对照见 V13-ClashVerge/timing4-r1/summary.json。18 次正式启动，启动前和窗口后提交的首页配对中位差分别为 +47.925、−13.49 ms。后者在窗口至首页阶段为 +12.97 ms，无稳定改善。代理恢复复核通过。驱动停止期间采集，不能归为驱动加速。
 - Rust 只读引擎新增流身份注销和分批回收，预算 128 MiB。C 适配改为私有回填。已通过 Release 和 ASan 两套宿主各 16,000 次并发操作、2,048 次并发关闭、私有交付回归、读规划差分与稀疏读取测试。Rust 工具链在 `%LOCALAPPDATA%/RAMBlockCache-Toolchain/Rust/msvc-1.100.1/bin`。
